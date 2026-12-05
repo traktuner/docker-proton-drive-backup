@@ -23,6 +23,7 @@ interface Proxy {
 }
 let CryptoProxy: Proxy;
 let cryptoKeyCount: () => number;
+let KEY_METHODS: readonly string[];
 
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc') as () => void;
@@ -37,7 +38,7 @@ beforeAll(async () => {
   if (!fs.existsSync(path.join(ROOT, 'dist-proton/runtime.mjs')))
     execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
   const mod = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href);
-  ({ CryptoProxy, cryptoKeyCount } = mod);
+  ({ CryptoProxy, cryptoKeyCount, KEY_METHODS } = mod);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdb-ks-'));
   await mod.createRuntime({ sessionDir: dir, appVersion: '1.2.3', clientUid: 'x', baseUrl: '127.0.0.1:9' }); // sets the endpoint
 }, 120_000);
@@ -68,4 +69,17 @@ describe('crypto key store', () => {
     expect(sig).toContain('BEGIN PGP SIGNATURE');
     expect(gen._idx).not.toBe(kept._idx);
   }, 60_000);
+
+  it('covers every endpoint method that adds a key to the store (checked on each SDK update)', () => {
+    const src = fs.readFileSync(path.join(ROOT, 'node_modules/@protontech/crypto/src/proxy/endpoint/api.ts'), 'utf8');
+    const adding = new Set<string>();
+    let method = '';
+    for (const line of src.split('\n')) {
+      const m = line.match(/^ {4}async (\w+)/);
+      if (m) method = m[1];
+      if (line.includes('this.keyStore.add(')) adding.add(method);
+    }
+    expect(adding.size).toBeGreaterThan(0);
+    expect([...adding].sort()).toEqual([...KEY_METHODS].sort());
+  });
 });

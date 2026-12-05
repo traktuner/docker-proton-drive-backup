@@ -35,6 +35,8 @@ jobs:
 
       - name: Detect
         id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           CURRENT=$(node -p "require('./package.json').dependencies['@protontech/drive-sdk']")
@@ -45,8 +47,17 @@ jobs:
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
           BRANCH="deps/proton-sdk-$TARGET"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          if [ "$TARGET" = "$CURRENT" ] || git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
+          if [ "$TARGET" = "$CURRENT" ]; then
             echo "update=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
+            # Done before: fine only if that run also opened the PR. A branch without
+            # a PR means the update is waiting unseen, so this run fails every day.
+            if [ -n "$(gh pr list --head "$BRANCH" --state all --json number --jq '.[].number')" ]; then
+              echo "update=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::SDK $TARGET is prepared on branch $BRANCH but has no pull request. Open it: https://github.com/${{ github.repository }}/compare/main...$BRANCH"
+              exit 1
+            fi
           else
             echo "update=true" >> "$GITHUB_OUTPUT"
           fi
@@ -103,4 +114,9 @@ jobs:
           } > /tmp/body.md
           DRAFT=""
           [ "${{ steps.gates.outputs.failed }}" = "true" ] && DRAFT="--draft"
-          gh pr create $DRAFT --base main --head "$BRANCH" --title "Update Proton Drive SDK to $TO" --body-file /tmp/body.md
+          if ! gh pr create $DRAFT --base main --head "$BRANCH" --title "Update Proton Drive SDK to $TO" --body-file /tmp/body.md; then
+            # Usually the repository setting "Allow GitHub Actions to create and approve
+            # pull requests" (Settings → Actions → General) is off.
+            echo "::error::Could not open the PR for SDK $TO. Open it by hand: https://github.com/${{ github.repository }}/compare/main...$BRANCH"
+            exit 1
+          fi

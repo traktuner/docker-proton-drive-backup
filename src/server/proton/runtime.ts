@@ -37,6 +37,7 @@ import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telem
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
 import { SessionFile } from './session-store';
+import { sdkHttpClient } from './http-client';
 import {
   DriveError,
   type AccountInfo,
@@ -201,11 +202,17 @@ function toRemote(n: NodeEntity): RemoteNode {
 
 const READ_CHUNK = 1 << 20; // 1 MiB; the SDK encrypts in 4 MiB blocks
 
-function fileStream(abs: string, opts: UploadOptions, hash: Hash): ReadableStream<Uint8Array> {
+/**
+ * The file as a pull-driven stream, plus close(): closes the file whatever the
+ * stream's state. stream.cancel() alone cannot: while the SDK still holds a reader
+ * on it (SDK 0.23 kept it after an upload stopped early), cancel() rejects and the
+ * file stayed open.
+ */
+export function fileStream(abs: string, opts: UploadOptions, hash: Hash): { stream: ReadableStream<Uint8Array>; close(): void } {
   const rs = fs.createReadStream(abs, { highWaterMark: READ_CHUNK });
   const it = rs[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
   let read = 0;
-  return new ReadableStream<Uint8Array>(
+  const stream = new ReadableStream<Uint8Array>(
     {
       async pull(ctrl) {
         const { value, done } = await it.next();
@@ -225,6 +232,7 @@ function fileStream(abs: string, opts: UploadOptions, hash: Hash): ReadableStrea
     },
     { highWaterMark: 0 }, // pull-driven: nothing is read ahead of what the SDK asks for
   );
+  return { stream, close: () => void rs.destroy() };
 }
 
 /**
@@ -249,7 +257,7 @@ export function scopedSignal(parent?: AbortSignal): { signal: AbortSignal; dispo
  * so once that object is garbage collected nothing can use the key any more: then
  * it is removed from the store. Keys the SDK still holds (cache, running work) stay.
  */
-const KEY_METHODS = ['generateKey', 'reformatKey', 'importPrivateKey', 'importPublicKey', 'cloneKeyAndChangeUserIDs'] as const;
+export const KEY_METHODS = ['generateKey', 'reformatKey', 'importPrivateKey', 'importPublicKey', 'cloneKeyAndChangeUserIDs'] as const;
 
 class CryptoEndpoint extends CryptoApi {
   private readonly unused = new FinalizationRegistry<number>((idx) => {
@@ -524,26 +532,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     accountUrl: baseUrl.startsWith('drive-api.') ? baseUrl.replace(/^drive-api\./, 'account.') : undefined,
   });
 
-  const httpClient = {
-    fetchJson: (o: { url: string; method: string; json?: unknown; body?: BodyInit; headers?: Headers; timeoutMs?: number; signal?: AbortSignal }) =>
-      apiClient.authenticatedRequest(o.url, {
-        method: o.method,
-        ...(o.json !== undefined ? { json: o.json } : o.body !== undefined ? { body: o.body } : {}),
-        headers: o.headers,
-        timeout: o.timeoutMs,
-        signal: o.signal,
-        throwHttpErrors: false,
-      }),
-    fetchBlob: (o: { url: string; method: string; body?: BodyInit; headers?: Headers; timeoutMs?: number; signal?: AbortSignal }) =>
-      apiClient.authenticatedRequest(o.url, {
-        method: o.method,
-        body: o.body,
-        headers: o.headers,
-        timeout: o.timeoutMs,
-        signal: o.signal,
-        throwHttpErrors: false,
-      }),
-  };
+  const httpClient = sdkHttpClient(apiClient);
 
   let latestEvent: string | null = null;
   // Bounded: memory does not grow with the number of Drive items a run touches.
@@ -730,7 +719,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     // ~4 MB/min in production. Unlinked here, each upload is collectable when done.
     const local = scopedSignal(o.signal);
     const hash = createHash('sha1');
-    const stream = fileStream(file.abs, o, hash);
+    const { stream, close } = fileStream(file.abs, o, hash);
     try {
       const uploader = await getUploader(meta, local.signal);
       const ctrl = await uploader.uploadFromStream(stream, thumbs);
@@ -738,7 +727,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1: hash.digest('hex') };
     } finally {
       local.dispose();
-      await stream.cancel().catch(() => {}); // closes the fd if the SDK stopped early
+      close(); // also when the SDK stopped early and still holds a reader
     }
   };
 

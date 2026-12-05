@@ -1,9 +1,9 @@
 {
-  "sdkVersion": "0.23.0",
-  "tag": "js/v0.23.0",
-  "commit": "8a44654aece1609f0f7218be51c205103945abd8",
+  "sdkVersion": "0.24.0",
+  "tag": "js/v0.24.0",
+  "commit": "b2c4de3df454c55db714964f159dbafe901b6adf",
   "repository": "https://github.com/ProtonDriveApps/sdk",
-  "crypto": "2.0.0",
+  "crypto": "2.2.0",
   "ky": "1.14.3",
   "accountModule": {
     "path": "incubating/account/js/src",

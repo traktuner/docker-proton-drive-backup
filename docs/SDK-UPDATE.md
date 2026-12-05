@@ -28,6 +28,11 @@ Automatic: the **Check Proton Drive SDK update** workflow runs daily. When npm
 has a newer SDK, it runs the command below and opens a PR with the gate results.
 A failing gate opens a draft PR.
 
+The workflow can open the PR only if **Settings → Actions → General → Allow
+GitHub Actions to create and approve pull requests** is on. If it cannot, the
+run fails and prints a link to open the PR by hand. It keeps failing every day
+until that PR exists.
+
 Manual:
 
 ```bash
@@ -57,7 +62,19 @@ The engine and the API routes only use that contract.
   site. Type errors inside upstream sources (`node_modules`, the vendored module)
   are reported but do not fail the check.
 - **Behaviour change:** the regression suite (`src/server/engine.test.ts`) and
-  the upgrade test exercise the contract.
+  the upgrade test exercise the contract. Both use a fake Drive, so they do not
+  reach the HTTP layer. Three tests do:
+  - `test/http-client.test.ts`: the SDK's HTTP path over the vendored account
+    module and ky against a local server, including the request the account
+    module repeats after a token refresh (status as a Response, timeout, body);
+  - `test/proton-runtime.test.ts`: one real round trip through the runtime (hook,
+    stats, app header) and the upload file stream;
+  - `test/crypto-keystore.test.ts`: patch 8 still covers every crypto method that
+    stores a key.
+- **Dependency majors:** when `ky` or `@protontech/crypto` changes its major
+  version, read its changelog. SDK 0.25.0 moved the account module to ky 2, which
+  breaks the token-refresh repeat (see `PROJECT-TRAPS.md`); this app stays on 0.24.0
+  until that is solved.
 - **Real Proton:** `test/live/live.sh` runs the live round trip against a
   dedicated test account (see its header).
 

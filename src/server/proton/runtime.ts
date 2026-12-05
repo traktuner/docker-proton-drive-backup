@@ -37,6 +37,7 @@ import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telem
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
 import { SessionFile } from './session-store';
+import { sdkHttpClient } from './http-client';
 import {
   DriveError,
   type AccountInfo,
@@ -495,8 +496,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     logger,
     headers: { 'x-pm-drive-sdk-version': SDK_VERSION },
     afterResponseHooks: [
-      // ky 2 passes one object. A hook that throws fails the request itself: keep it total.
-      ({ request: req, response: res }) => {
+      (req, _o, res) => {
         stats.total++;
         stats.byStatus[res.status] = (stats.byStatus[res.status] ?? 0) + 1; // 429 = Proton rate limit
         if (res.status === 429) last429At = Date.now();
@@ -532,26 +532,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     accountUrl: baseUrl.startsWith('drive-api.') ? baseUrl.replace(/^drive-api\./, 'account.') : undefined,
   });
 
-  const httpClient = {
-    fetchJson: (o: { url: string; method: string; json?: unknown; body?: BodyInit; headers?: Headers; timeoutMs?: number; signal?: AbortSignal }) =>
-      apiClient.authenticatedRequest(o.url, {
-        method: o.method,
-        ...(o.json !== undefined ? { json: o.json } : o.body !== undefined ? { body: o.body } : {}),
-        headers: o.headers,
-        timeout: o.timeoutMs,
-        signal: o.signal,
-        throwHttpErrors: false,
-      }),
-    fetchBlob: (o: { url: string; method: string; body?: BodyInit; headers?: Headers; timeoutMs?: number; signal?: AbortSignal }) =>
-      apiClient.authenticatedRequest(o.url, {
-        method: o.method,
-        body: o.body,
-        headers: o.headers,
-        timeout: o.timeoutMs,
-        signal: o.signal,
-        throwHttpErrors: false,
-      }),
-  };
+  const httpClient = sdkHttpClient(apiClient);
 
   let latestEvent: string | null = null;
   // Bounded: memory does not grow with the number of Drive items a run touches.

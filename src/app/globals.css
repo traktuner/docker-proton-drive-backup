@@ -449,3 +449,28 @@ input[type='number']::-webkit-outer-spin-button {
     animation: proton-modal-in 0.18s ease-out both;
   }
 }
+
+/* Sign-in card: a short shake on a wrong password (feedback, kept for reduce-motion
+   as a tiny nudge only). */
+@keyframes pd-shake {
+  0%,
+  100% {
+    transform: none;
+  }
+  20%,
+  60% {
+    transform: translateX(-6px);
+  }
+  40%,
+  80% {
+    transform: translateX(6px);
+  }
+}
+.pd-shake {
+  animation: pd-shake 0.32s var(--ease-out-cubic);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pd-shake {
+    animation: none;
+  }
+}

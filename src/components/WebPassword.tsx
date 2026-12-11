@@ -3,11 +3,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import PasswordField from './PasswordField';
 import { useToast } from './Toast';
+import { WEB_AUTH_CHANGED } from './WebSignOut';
 
 interface State {
   enabled: boolean;
   managedByEnv: boolean;
-  signedIn: boolean;
   minLength: number;
   sessionDays: number;
 }
@@ -109,16 +109,12 @@ export default function WebPassword() {
       );
       open('view');
       load();
+      window.dispatchEvent(new Event(WEB_AUTH_CHANGED));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
-  };
-
-  const signOut = async () => {
-    await fetch('/api/web-auth/logout', { method: 'POST' }).catch(() => {});
-    window.location.assign('/login');
   };
 
   const on = state.enabled;
@@ -148,7 +144,7 @@ export default function WebPassword() {
               ? 'Anyone who can open this page can browse your files, run or delete backups and sign out your Proton account. Set a password if other people or devices can reach it.'
               : state.managedByEnv
                 ? 'The password comes from the container configuration. Change or remove it there and restart the container.'
-                : `Browsers stay signed in for ${state.sessionDays} days and renew while in use. Scripts can use HTTP Basic auth with any user name.`}
+                : `Browsers stay signed in for ${state.sessionDays} days and renew while in use. Sign out with the button next to the settings gear. Scripts can use HTTP Basic auth with any user name.`}
           </p>
         </div>
       </div>
@@ -164,11 +160,6 @@ export default function WebPassword() {
           {on && !state.managedByEnv && (
             <button onClick={() => open('change')} className="pbtn bg-[color:var(--panel-2)] px-4 py-2 text-sm hover:bg-[color:var(--background-strong)]">
               Change password
-            </button>
-          )}
-          {on && state.signedIn && (
-            <button onClick={signOut} className="pbtn pbtn--ghost px-4 py-2 text-sm">
-              Sign out of this browser
             </button>
           )}
           {on && !state.managedByEnv && (
@@ -205,7 +196,7 @@ export default function WebPassword() {
           )}
           {mode === 'set' && (
             <p className="text-xs leading-relaxed text-[color:var(--muted)]">
-              This browser stays signed in. If you forget the password, delete <span className="font-mono">web-auth.json</span> in the data folder.
+              This browser stays signed in. If you forget the password, see “Web password” in the README to reset it.
             </p>
           )}
           {mode === 'change' && <p className="text-xs leading-relaxed text-[color:var(--muted)]">Other browsers and devices must sign in again.</p>}

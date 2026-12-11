@@ -137,7 +137,7 @@ export interface WebAuthState {
   damaged: boolean;
 }
 
-const DAMAGED = 'The password file web-auth.json in the data folder is damaged. Delete it, then reload the page.';
+const DAMAGED = 'The password file is damaged. See “Web password” in the README to reset it.';
 
 export function webAuthState(): WebAuthState {
   if (envPassword()) return { enabled: true, managedByEnv: true, damaged: false };

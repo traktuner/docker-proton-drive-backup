@@ -496,7 +496,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     logger,
     headers: { 'x-pm-drive-sdk-version': SDK_VERSION },
     afterResponseHooks: [
-      (req, _o, res) => {
+      ({ request: req, response: res }) => {
         stats.total++;
         stats.byStatus[res.status] = (stats.byStatus[res.status] ?? 0) + 1; // 429 = Proton rate limit
         if (res.status === 429) last429At = Date.now();
@@ -532,7 +532,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     accountUrl: baseUrl.startsWith('drive-api.') ? baseUrl.replace(/^drive-api\./, 'account.') : undefined,
   });
 
-  const httpClient = sdkHttpClient(apiClient);
+  const httpClient = sdkHttpClient(apiClient, credentials);
 
   let latestEvent: string | null = null;
   // Bounded: memory does not grow with the number of Drive items a run touches.
@@ -643,7 +643,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   const account = async (force = false): Promise<AccountInfo | null> => {
     if (!credentials.isLoggedIn()) return null;
     if (!force && accountCache && Date.now() - accountCache.at < 60_000) return accountCache.value;
-    const res = await apiClient.authenticatedRequest.get(`${apiClient.baseUrlWithProtocol}/core/v4/users`, { throwHttpErrors: false });
+    const res = await httpClient.fetchJson({ url: `${apiClient.baseUrlWithProtocol}/core/v4/users`, method: 'GET', timeoutMs: 30_000 });
     if (res.status === 401 || res.status === 403 || !credentials.isLoggedIn()) {
       // The refresh hook already tried; a 4xx refresh rejection signed us out.
       if (!credentials.isLoggedIn()) return null;
@@ -859,7 +859,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       accountCache = null;
       // Revoke the session server-side (best-effort), then forget it locally.
       try {
-        if (credentials.isLoggedIn()) await apiClient.authenticatedRequest.delete(`${apiClient.baseUrlWithProtocol}/auth/v4`, { throwHttpErrors: false, timeout: 10_000 });
+        if (credentials.isLoggedIn()) await httpClient.fetchJson({ url: `${apiClient.baseUrlWithProtocol}/auth/v4`, method: 'DELETE', timeoutMs: 10_000 });
       } catch {
         /* offline logout still removes the local session */
       }

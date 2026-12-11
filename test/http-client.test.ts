@@ -10,8 +10,9 @@ import { sdkHttpClient } from '@/server/proton/http-client';
  * refresh the session and repeat the request. The repeat must behave like the
  * first try: a 4xx/5xx comes back as a Response (the SDK reads the status itself),
  * the SDK's timeout still applies, a body is sent again, and it is sent once.
- * ky 2 broke the first two (the repeat threw, and fell back to 10 s), which made
- * the SDK send POSTs twice. The fake Drive of the engine tests never gets here.
+ * With ky 2 the account module's own refresh hook breaks the first two (the repeat
+ * throws, and falls back to 10 s), which made the SDK send POSTs twice; sdkHttpClient
+ * therefore does the repeat itself. The fake Drive of the engine tests never gets here.
  */
 class MemoryCredentials implements SessionCredentials {
   info: SessionInfo = { uid: 'uid-1', accessToken: 'access-OLD', refreshToken: 'refresh-OLD' };
@@ -51,11 +52,13 @@ type Reply = { status: number; delayMs?: number; body?: string };
 let replyAfterRefresh: Reply;
 const hits: { method: string; url: string; token: string; body: string }[] = [];
 let base = '';
+let lastHeaders: http.IncomingHttpHeaders = {};
 const server = http.createServer(async (req, res) => {
   let body = '';
   for await (const c of req) body += c;
   const token = (req.headers.authorization ?? '').replace('Bearer ', '');
   hits.push({ method: req.method!, url: req.url!, token, body });
+  lastHeaders = req.headers;
   const send = (r: Reply) => setTimeout(() => res.writeHead(r.status, { 'content-type': 'application/json' }).end(r.body ?? `{"Code":${r.status}}`), r.delayMs ?? 0);
   if (req.url === '/auth/v4/refresh') return send({ status: 200, body: '{"Code":1000,"UID":"uid-1","AccessToken":"access-NEW","RefreshToken":"refresh-NEW"}' });
   if (token === 'access-OLD') return send({ status: 401 });
@@ -75,7 +78,7 @@ beforeEach(() => {
   hits.length = 0;
   creds = new MemoryCredentials();
   const api = new ApiClient({ baseUrl: base, appVersion: 'external-drive-test@1.0.0', credentials: creds, logger: { debug: noop, info: noop, warn: noop, error: noop } } as never);
-  client = sdkHttpClient(api);
+  client = sdkHttpClient(api, creds);
 });
 // What the SDK sends with every request (apiService.makeRequest / makeStorageRequest).
 const sdkHeaders = () => new Headers({ Accept: 'application/vnd.protonmail.v1+json', 'x-pm-drive-sdk-version': 'js@0.24.0' });
@@ -120,5 +123,20 @@ describe('SDK HTTP path: the request repeated after a token refresh', () => {
     expect(uploads).toHaveLength(2);
     const block = '\x07'.repeat(64 * 1024);
     for (const u of uploads) expect(u.body).toContain(block); // the whole block, both times
+  });
+
+  it('refreshes once for concurrent 401s and repeats each request once', async () => {
+    replyAfterRefresh = { status: 200 };
+    const res = await Promise.all([1, 2, 3].map((n) => client.fetchJson({ url: `${base}/drive/p${n}`, method: 'GET', headers: sdkHeaders(), timeoutMs: 30_000 })));
+    expect(res.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(calls().filter((c) => c.startsWith('POST /auth/v4/refresh'))).toHaveLength(1);
+    for (const n of [1, 2, 3]) expect(calls().filter((c) => c.startsWith(`GET /drive/p${n} `))).toEqual([`GET /drive/p${n} access-OLD`, `GET /drive/p${n} access-NEW`]);
+  });
+
+  it('sends the session headers and the app headers', async () => {
+    replyAfterRefresh = { status: 200 };
+    await creds.setSessionInfo({ uid: 'uid-1', accessToken: 'access-NEW', refreshToken: 'refresh-NEW' });
+    await client.fetchJson({ url: `${base}/drive/h`, method: 'GET', headers: sdkHeaders(), timeoutMs: 30_000 });
+    expect(lastHeaders).toMatchObject({ 'x-pm-uid': 'uid-1', authorization: 'Bearer access-NEW', 'x-pm-appversion': 'external-drive-test@1.0.0', 'x-pm-drive-sdk-version': 'js@0.24.0' });
   });
 });

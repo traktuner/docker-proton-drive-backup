@@ -64,17 +64,20 @@ The engine and the API routes only use that contract.
 - **Behaviour change:** the regression suite (`src/server/engine.test.ts`) and
   the upgrade test exercise the contract. Both use a fake Drive, so they do not
   reach the HTTP layer. Three tests do:
-  - `test/http-client.test.ts`: the SDK's HTTP path over the vendored account
-    module and ky against a local server, including the request the account
-    module repeats after a token refresh (status as a Response, timeout, body);
+  - `test/http-client.test.ts`: the SDK's HTTP path (`sdkHttpClient` over ky and
+    the vendored account module's refresh) against a local server, including the
+    request repeated after a token refresh (status as a Response, timeout, body,
+    one refresh for concurrent 401s, session headers);
   - `test/proton-runtime.test.ts`: one real round trip through the runtime (hook,
     stats, app header) and the upload file stream;
   - `test/crypto-keystore.test.ts`: patch 8 still covers every crypto method that
     stores a key.
 - **Dependency majors:** when `ky` or `@protontech/crypto` changes its major
-  version, read its changelog. SDK 0.25.0 moved the account module to ky 2, which
-  breaks the token-refresh repeat (see `PROJECT-TRAPS.md`); this app stays on 0.24.0
-  until that is solved.
+  version, read its changelog. The app keeps its own surface small on purpose: the
+  SDK's HTTP path uses only ky's request call and the account module's public
+  `unauthenticatedRequest`, `refreshSessionIfPossible` and credentials, and does
+  the refresh repeat itself (patch 9 in `src/server/proton/PATCHES.md`), so changes
+  to the account module's refresh hook or to ky's hook options do not reach it.
 - **Real Proton:** `test/live/live.sh` runs the live round trip against a
   dedicated test account (see its header).
 

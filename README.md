@@ -21,14 +21,46 @@ nothing. Rollback works too. See [docs/UPGRADE.md](docs/UPGRADE.md).
 
 ## Security
 
-### No built-in authentication
+### Web password (optional)
 
-The web UI and all API routes have no authentication. Anyone who can reach the
-port can browse your local files, browse and trash Drive files, create and run
-backups, and sign the app out of Proton. Run it on a trusted network or behind a
-reverse proxy that enforces its own login (nginx, Traefik, Caddy, Cloudflare).
-Do not expose the port to the internet. If in doubt, bind it to localhost or a
-private interface, for example `127.0.0.1:3005:3000`.
+By default the web UI and the API have no login. Anyone who can reach the port
+can browse your local files, browse and trash Drive files, create and run
+backups, and sign the app out of Proton.
+
+To require a password, open **Settings → Security → Set a password**. One
+password protects the whole app; there are no user accounts. Or set
+`WEB_PASSWORD` in the container environment: it takes precedence, and the UI then
+cannot change or turn it off.
+
+- Browsers sign in on a sign-in page and stay signed in for 30 days. The session
+  renews while you use the app. To sign out, click the sign-out button next to the
+  settings gear. Changing or removing the password signs out every browser.
+- Scripts can send HTTP Basic auth with any user name and the password, for
+  example `curl -u admin:PASSWORD http://host:3005/api/backup-sets`.
+- `/api/health` stays open for the container healthcheck.
+- After 5 wrong passwords from one address, and after 20 wrong passwords from all
+  addresses together, sign-in waits before it accepts the next try. The wait
+  starts at 2 s, doubles with each further wrong password, and stops at 5 minutes.
+- The password is stored as a scrypt hash in `/data/web-auth.json` (mode 0600).
+
+**Reset a forgotten password.** The sign-in page does not show how, on purpose.
+Delete `web-auth.json` from the data volume, then reload the page. The app is
+open again and you can set a new password in Settings. You do not need to restart
+the container:
+
+```sh
+docker exec proton-drive-backup rm /data/web-auth.json   # use your container name
+# or delete it on the host, in the folder you mount as /data
+```
+
+Do the same if the sign-in page says the password file is damaged: the app stays
+locked until the file is gone. With `WEB_PASSWORD`, change the variable and
+restart the container instead.
+
+The password protects the app on your network. It does not replace TLS. Do not
+expose the port to the internet. If you need access from outside, use a VPN or a
+reverse proxy with HTTPS (nginx, Traefik, Caddy, Cloudflare). Behind HTTPS
+(`X-Forwarded-Proto: https`), the session cookie is marked `Secure`.
 
 ### Session at rest
 
@@ -268,6 +300,9 @@ web UI, and applies a change within a second, also to a running backup. The
 
 **Display → Text size** scales the whole interface. It is stored per browser.
 
+**Security → Web password** turns the optional password on or off, changes it,
+and signs this browser out. See [Web password](#web-password-optional).
+
 **System** shows the app, image and SDK versions, whether a newer release is
 available, the timezone and the mount paths.
 
@@ -298,6 +333,7 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PROTON_DRIVE_CACHE_DIR` | `/data/proton` | Holds the session file `auth-session.json`; must persist |
 | `HOME` | `/data/proton` | Kept on the writable `/data` volume so a read-only root and a non-root user both work |
 | `PUID` / `PGID` | unset | If set and the container starts as root, chown `/data` and drop to this user and group |
+| `WEB_PASSWORD` | unset | Password for the web UI and API. If set, it takes precedence over the password set in Settings, and the UI cannot change it. See [Web password](#web-password-optional) |
 | `GITHUB_REPO` | `traktuner/docker-proton-drive-backup` | Repository for the update check; change it if you run a fork |
 | `PROTON_DRIVE_BASE_URL` | SDK default | Proton API host. Do not change |
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
@@ -388,7 +424,9 @@ version. The 0.x releases were tagged `<cliVersion>-<revision>`, for example
 
 ## API
 
-All routes are unauthenticated; see [Security](#security).
+Without a [web password](#web-password-optional), all routes are unauthenticated.
+With one, every route except `/api/health` and the sign-in routes needs the session
+cookie or HTTP Basic auth.
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -420,7 +458,11 @@ All routes are unauthenticated; see [Security](#security).
 | GET | `/api/quota` | Drive storage use |
 | GET | `/api/version` | App, image and SDK version |
 | GET | `/api/diagnostics` | Memory, request and cache counters (no secrets) |
-| GET | `/api/health` | Health check used by the image |
+| GET | `/api/health` | Health check used by the image (always open) |
+| GET | `/api/web-auth` | `{ enabled, managedByEnv, signedIn }` (always open) |
+| POST | `/api/web-auth/login` | Sign in with `{ password }`; sets the session cookie (always open) |
+| POST | `/api/web-auth/logout` | Sign this browser out |
+| POST/DELETE | `/api/web-auth/password` | Set or change the password `{ password, current }`, or turn it off `{ current }` |
 
 ## Troubleshooting
 

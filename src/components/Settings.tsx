@@ -4,6 +4,7 @@ import type { UploadConfig } from '@/server/upload-config';
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatBytes } from '@/lib/format';
+import WebPassword from './WebPassword';
 import { TEXT_SIZES, TEXT_SIZE_KEY, DEFAULT_TEXT_SIZE, applyTextSize, type TextSize } from '@/lib/text-size';
 
 interface Info {
@@ -66,6 +67,7 @@ const TABS = [
   { id: 'backup', label: 'Backup', hint: 'Uploads, Mirror safety' },
   { id: 'display', label: 'Display', hint: 'Text size' },
   { id: 'account', label: 'Account', hint: 'Sign-in, storage' },
+  { id: 'security', label: 'Security', hint: 'Web password' },
   { id: 'system', label: 'System', hint: 'Updates, paths, about' },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
@@ -486,6 +488,11 @@ export default function Settings() {
             )}
 
                     </>
+                  )}
+                  {tab === 'security' && (
+                    <Section title="Web password">
+                      <WebPassword />
+                    </Section>
                   )}
                   {tab === 'system' && (
                     <>

@@ -106,8 +106,7 @@ export default function Login() {
 
           {phase === 'damaged' && (
             <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2.5 text-sm leading-relaxed text-red-200">
-              The password file <span className="font-mono">web-auth.json</span> in the data folder is damaged. Delete it, then reload this
-              page. The web interface is then open again and you can set a new password in Settings.
+              The password file is damaged, so nobody can sign in. The README section “Web password” explains how to reset it.
             </div>
           )}
 
@@ -149,17 +148,11 @@ export default function Login() {
                   'Unlock'
                 )}
               </button>
-              <p className="text-center text-xs leading-relaxed text-[color:var(--muted)]">
-                {managedByEnv ? (
-                  <>
-                    The password is the <span className="font-mono">WEB_PASSWORD</span> value in the container configuration.
-                  </>
-                ) : (
-                  <>
-                    Forgot it? Delete <span className="font-mono">web-auth.json</span> in the data folder, then reload this page.
-                  </>
-                )}
-              </p>
+              {managedByEnv && (
+                <p className="text-center text-xs leading-relaxed text-[color:var(--muted)]">
+                  The password is set in the container configuration.
+                </p>
+              )}
             </form>
           )}
         </div>

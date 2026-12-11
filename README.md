@@ -33,8 +33,8 @@ password protects the whole app; there are no user accounts. Or set
 cannot change or turn it off.
 
 - Browsers sign in on a sign-in page and stay signed in for 30 days. The session
-  renews while you use the app. Changing or removing the password signs out every
-  browser.
+  renews while you use the app. To sign out, click the sign-out button next to the
+  settings gear. Changing or removing the password signs out every browser.
 - Scripts can send HTTP Basic auth with any user name and the password, for
   example `curl -u admin:PASSWORD http://host:3005/api/backup-sets`.
 - `/api/health` stays open for the container healthcheck.
@@ -42,9 +42,20 @@ cannot change or turn it off.
   addresses together, sign-in waits before it accepts the next try. The wait
   starts at 2 s, doubles with each further wrong password, and stops at 5 minutes.
 - The password is stored as a scrypt hash in `/data/web-auth.json` (mode 0600).
-  **Forgot it?** Delete that file. The app is then open again; you do not need to
-  restart the container. If the file is damaged, the app stays locked until you
-  delete it.
+
+**Reset a forgotten password.** The sign-in page does not show how, on purpose.
+Delete `web-auth.json` from the data volume, then reload the page. The app is
+open again and you can set a new password in Settings. You do not need to restart
+the container:
+
+```sh
+docker exec proton-drive-backup rm /data/web-auth.json   # use your container name
+# or delete it on the host, in the folder you mount as /data
+```
+
+Do the same if the sign-in page says the password file is damaged: the app stays
+locked until the file is gone. With `WEB_PASSWORD`, change the variable and
+restart the container instead.
 
 The password protects the app on your network. It does not replace TLS. Do not
 expose the port to the internet. If you need access from outside, use a VPN or a

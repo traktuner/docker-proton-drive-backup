@@ -7,6 +7,7 @@ import BackupSets from '@/components/BackupSets';
 import Footer from '@/components/Footer';
 import StorageBar from '@/components/StorageBar';
 import Settings from '@/components/Settings';
+import WebSignOut from '@/components/WebSignOut';
 import { useToast } from '@/components/Toast';
 import { useAuth } from '@/components/AuthProvider';
 import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
@@ -461,7 +462,10 @@ export default function FilesPage() {
               <span className="hidden sm:inline">Connected</span>
             </span>
           )}
-          <Settings />
+          <div className="flex items-center gap-1.5">
+            <Settings />
+            <WebSignOut />
+          </div>
         </div>
       </header>
 

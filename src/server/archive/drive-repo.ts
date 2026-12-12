@@ -163,6 +163,17 @@ export class DriveRepo {
     archiveSets.setLayout(this.setId, this.layout, this.folderUid);
   }
 
+  /** Bookkeeping values kept with the layout (catalogComplete, ownerWrittenAt). */
+  getMark(k: string): string | undefined {
+    return this.layout[k];
+  }
+
+  setMark(k: string, v: string | null): void {
+    if (v === null) delete this.layout[k];
+    else this.layout[k] = v;
+    this.saveLayout();
+  }
+
   /**
    * Hold the request through transient Proton errors (rate limit, network, 5xx):
    * restic ignores Retry-After and gives up after 15 minutes of its own backoff, so
@@ -302,7 +313,7 @@ export class DriveRepo {
     while (grew) {
       grew = false;
       for (const k of Object.keys(this.layout)) {
-        if (gone.has(k) || k.startsWith('owner') || k === 'warn' || k === 'keyfile') continue;
+        if (gone.has(k) || k.startsWith('owner') || k.startsWith('warn') || k.startsWith('keyfile') || k === 'catalogComplete') continue;
         try {
           if (gone.has(this.parentOf(k)[0])) {
             gone.add(k);
@@ -795,6 +806,7 @@ export class DriveRepo {
       for (const n of await list(uid)) put('data', n, uid);
       onProgress?.(++done, total);
     }
+    this.setMark('catalogComplete', '1');
     return { files };
   }
 }

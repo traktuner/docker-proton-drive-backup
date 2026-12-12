@@ -253,13 +253,19 @@ shows "Preparing" with progress.
 | `--compression` | auto | Default |
 | Parent version | `--parent <ID from DB>` | Independent of hostname and path set. New source folders would otherwise force a complete re-read. |
 | Labels | `--host pdb --tag set=<id>` | Stable across container restarts |
-| Retention | `forget --group-by '' --tag set=<id>` | Rules apply to all versions of the set, even when source folders change |
+| Retention | `forget --group-by ''` | Rules apply to all versions of the set, even when source folders change |
 | Paths | relative to `LOCAL_ROOT`, working directory `LOCAL_ROOT` | Needed for `--skip-if-unchanged` |
 | `--ignore-inode` | on cifs, smb3, fuse.* and 9p | These filesystems have no stable inodes. Not on NFS, because the flag also ignores ctime. |
 | `--skip-if-unchanged` | on | No empty version |
 | Excludes, hidden files | from the set settings | Passed as `--exclude` |
 | `GOMAXPROCS` | cores − 1, only without a CPU limit | With a CPU limit Go handles it itself |
 | Environment | `TMPDIR`, `RESTIC_CACHE_DIR`, `HOME` under `/data/archive/<set>/` | Read-only root |
+
+**Deviation (retention):** the concept filtered `forget` with `--tag set=<id>`. An
+imported set (after a lost `/data`, or on another installation) gets a new set ID
+while its versions keep the old tag, so the filter would hide every earlier
+version. One repository holds exactly one set, so `forget` and `snapshots` run
+without a tag filter. New versions are still tagged `set=<id>` as a label.
 
 ## 7. Flows
 

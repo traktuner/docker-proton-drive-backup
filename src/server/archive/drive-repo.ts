@@ -510,6 +510,41 @@ export class DriveRepo {
     return f;
   }
 
+  /**
+   * Upload a file that is not a repository file (parity, manifest) into a layout
+   * folder; returns its node uid. A leftover with the same name (an interrupted
+   * update) is replaced.
+   */
+  async uploadAux(folderKey: string, name: string, file: string, signal?: AbortSignal): Promise<string> {
+    const d = this.o.drive;
+    const size = fs.statSync(/*turbopackIgnore: true*/ file).size;
+    let replaced = false;
+    const r = await this.hold(
+      `upload ${name.slice(0, 12)}`,
+      async () => {
+        const parent = await this.folder(folderKey);
+        try {
+          return await d.uploadNew(parent, name, { abs: file, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false, signal, throttle: this.o.throttle });
+        } catch (e) {
+          if (driveErrorCode(e) === 'NAME_CONFLICT' && !replaced && (e as DriveError).existingUid) {
+            replaced = true;
+            await this.trashAndDelete([(e as DriveError).existingUid!]);
+            throw new DriveError('NETWORK', 'replaced a leftover');
+          }
+          if (driveErrorCode(e) === 'NOT_FOUND') {
+            this.forgetFolder(parent);
+            throw new DriveError('NETWORK', 'target folder recreated');
+          }
+          throw e;
+        }
+      },
+      signal,
+    );
+    this.counters.uploads++;
+    this.counters.uploadBytes += size;
+    return r.nodeUid;
+  }
+
   /* ------------------------------------------------------------ deletion */
 
   /** Trash, then delete permanently (§4). NOT_FOUND counts as done. */

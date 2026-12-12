@@ -3,8 +3,8 @@ import type { RepoFile } from './catalog';
 import type { Protection } from './sets';
 
 /**
- * The parity worker's interface to the runner and the adapter (§9). Phase 1 runs
- * without parity: every hook is a no-op until parity.ts registers itself.
+ * The parity worker's interface to the runner and the adapter (§9), implemented
+ * in parity.ts.
  */
 export interface ParityHooks {
   addPack(setId: string, protection: Protection, name: string, spoolPath: string, size: number, log: (m: string) => void): Promise<void>;
@@ -19,13 +19,15 @@ export interface ParityHooks {
 }
 
 export const parity: ParityHooks = {
-  async addPack() {},
-  async seal() {},
-  async compact() {},
-  async recover() {},
-  async rebuild() {
-    return false;
-  },
-  isMember: () => false,
-  bytes: () => 0,
+  addPack: (...a) => impl().addPack(...a),
+  seal: (...a) => impl().seal(...a),
+  compact: (...a) => impl().compact(...a),
+  recover: (...a) => impl().recover(...a),
+  rebuild: (...a) => impl().rebuild(...a),
+  isMember: (...a) => impl().isMember(...a),
+  bytes: (...a) => impl().bytes(...a),
+  summary: (...a) => impl().summary(...a),
 };
+
+import { parityImpl } from './parity';
+const impl = () => parityImpl;

@@ -675,7 +675,8 @@ async function backup(
   archiveSets.setSourceMarks(set.id, marksNow, { files: record.files });
 
   // 4. Parity: upload the open groups as a new generation, so young data is protected too.
-  if (set.protection !== 'off') await parity.seal(set.id, s.repo, log);
+  // A failure here keeps the previous generation valid; the next run uploads it again.
+  if (set.protection !== 'off') await parity.seal(set.id, s.repo, log).catch((e) => log(`parity upload deferred: ${(e as Error).message}`));
 
   // 5. Retention, never after a failed or skipped run, and never during a repair.
   const ret = retentionArgs(set);
@@ -747,7 +748,7 @@ async function maintenance(
       return record;
     }
     await s.adapter.flushRetired();
-    if (set.protection !== 'off') await parity.compact(set.id, s.repo, log, signal);
+    await parity.compact(set.id, s.repo, log, signal).catch((e) => log(`parity clean-up deferred: ${(e as Error).message}`));
     await syncVersions(s, signal);
     archiveSets.markMaintenance(set.id, { cleaned: true });
     messages.push('cleaned up');

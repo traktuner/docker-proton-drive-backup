@@ -26,6 +26,14 @@ async function readsBack(s: Session, f: { name: string; size: number; nodeUid: s
   }
 }
 
+/** A local file whose SHA-256 is its name (a verified rebuilt block). */
+async function fileMatches(file: string, name: string): Promise<boolean> {
+  if (!fs.existsSync(/*turbopackIgnore: true*/ file)) return false;
+  const h = createHash('sha256');
+  for await (const c of fs.createReadStream(/*turbopackIgnore: true*/ file)) h.update(c as Buffer);
+  return h.digest('hex') === name;
+}
+
 /**
  * The repair chain (docs/design/versioned-backup.md §9, §12.6). Steps 1–3 (move
  * back, restore from the trash, rebuild from parity) run automatically whenever a
@@ -82,6 +90,17 @@ export async function repair(
   let fixed = 0;
   for (const f of todo) {
     if (signal.aborted) break;
+    // A verified rebuilt copy left by an attempt whose upload failed: put it on Drive.
+    const fresh = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `rebuilt-${f.name}`);
+    if (f.type === 'data' && (await fileMatches(fresh, f.name))) {
+      if (f.nodeUid) await s.repo.trashAndDelete([f.nodeUid]);
+      repoCatalog.setNode(id, 'data', f.name, null, f.parentUid);
+      await s.repo.upload('data', f.name, fresh, fs.statSync(/*turbopackIgnore: true*/ fresh).size);
+      repoCatalog.setState(id, 'data', f.name, 'ok');
+      fs.rmSync(/*turbopackIgnore: true*/ fresh, { force: true });
+      fixed++;
+      continue;
+    }
     try {
       let cur = await s.repo.locate(f);
       // Reported damaged by verify: read it again, fully verified (§9 repair chain).
@@ -92,16 +111,13 @@ export async function repair(
           // Still damaged: rebuild it from the extra protection into the spool first
           // (checked against its name). Only a good copy replaces the damaged one;
           // without one the damaged block stays (restic may still read parts of it).
-          const fresh = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `rebuilt-${cur.name}`);
-          try {
-            if (!(await parity.rebuild(id, s.repo, cur, fresh))) throw new HttpError(404, `data/${cur.name}: damaged, not rebuildable`, 'GONE');
-            if (cur.nodeUid) await s.repo.trashAndDelete([cur.nodeUid]);
-            repoCatalog.setNode(id, 'data', cur.name, null, cur.parentUid);
-            await s.repo.upload('data', cur.name, fresh, cur.size);
-            repoCatalog.setState(id, 'data', cur.name, 'ok');
-          } finally {
-            fs.rmSync(/*turbopackIgnore: true*/ fresh, { force: true });
-          }
+          fs.rmSync(/*turbopackIgnore: true*/ fresh, { force: true });
+          if (!(await parity.rebuild(id, s.repo, cur, fresh))) throw new HttpError(404, `data/${cur.name}: damaged, not rebuildable`, 'GONE');
+          if (cur.nodeUid) await s.repo.trashAndDelete([cur.nodeUid]);
+          repoCatalog.setNode(id, 'data', cur.name, null, cur.parentUid);
+          await s.repo.upload('data', cur.name, fresh, fs.statSync(/*turbopackIgnore: true*/ fresh).size);
+          repoCatalog.setState(id, 'data', cur.name, 'ok');
+          fs.rmSync(/*turbopackIgnore: true*/ fresh, { force: true }); // only once it is on Drive
         }
       } else if (cur.state === 'check') repoCatalog.setState(id, cur.type, cur.name, 'ok');
       fixed++;
@@ -134,6 +150,12 @@ export async function repair(
     lost.push(f);
   }
   log(`repair: ${fixed} file(s) put back or rebuilt, ${lost.length} lost`);
+  // Saved rebuilt copies of blocks that no longer need one (/data is not a store).
+  for (const name of fs.readdirSync(/*turbopackIgnore: true*/ s.dirs.spool)) {
+    if (!name.startsWith('rebuilt-')) continue;
+    const row = repoCatalog.get(id, 'data', name.slice('rebuilt-'.length));
+    if (!row || (row.state !== 'check' && row.state !== 'missing')) fs.rmSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ s.dirs.spool, name), { force: true });
+  }
   const lostData = lost.filter((f) => f.type === 'data');
   if (!lostData.length && lost.length === 0) {
     const c = await engine(s, ['check', '--json'], signal);
@@ -183,15 +205,41 @@ export async function repair(
   return record;
 }
 
+/**
+ * Damaged blocks the rebuild step could not rebuild (still on Drive, state 'check',
+ * named in the repair report): the next steps treat them like lost blocks.
+ */
+function damagedLeft(id: string): RepoFile[] {
+  const names = new Set(readRepairReport(id)?.packs ?? []);
+  return repoCatalog.byState(id, 'check').filter((f) => f.type === 'data' && names.has(f.name));
+}
+
+/** After a step no longer needs them: the damaged copies leave Drive and the catalog. */
+async function dropDamaged(s: Session, files: RepoFile[], log: (m: string) => void) {
+  if (!files.length) return;
+  try {
+    const uids = files.map((f) => f.nodeUid).filter((u): u is string => !!u);
+    if (uids.length) await s.repo.trashAndDelete(uids);
+    for (const f of files) repoCatalog.remove(s.set.id, 'data', f.name);
+  } catch (e) {
+    log(`repair: damaged data blocks stay on Drive for now (${(e as Error).message})`); // they stay 'gone'
+  }
+}
+
 async function reupload(s: Session, record: Record_, log: (m: string) => void, signal: AbortSignal): Promise<Record_> {
   const id = s.set.id;
-  const lost = repoCatalog.byState(id, 'missing');
+  const damaged = damagedLeft(id);
+  const lost = [...repoCatalog.byState(id, 'missing'), ...damaged];
   // The index forgets the lost data blocks: they leave the listing first ('gone'),
   // so `repair index` rebuilds the index from the blocks that exist.
   for (const f of lost) if (f.type === 'data') repoCatalog.setState(id, 'data', f.name, 'gone');
+  const undo = () => {
+    for (const f of damaged) repoCatalog.setState(id, 'data', f.name, 'check');
+  };
   const ri = await engine(s, ['repair', 'index', '--json'], signal);
   record.exitCode = ri.code;
   if (ri.code !== 0) {
+    undo();
     finish(id, record, outcomeOf(ri.code, s.adapter.stats, ri.stderr, { stopped: signal.aborted }), signal.aborted);
     return record;
   }
@@ -203,6 +251,7 @@ async function reupload(s: Session, record: Record_, log: (m: string) => void, s
   record.exitCode = b.code;
   const out = outcomeOf(b.code, s.adapter.stats, b.stderr, { stopped: signal.aborted });
   if (!out.ok) {
+    undo(); // a new attempt finds them again (the next "repair index" leaves them out again)
     finish(id, record, out, signal.aborted);
     return record;
   }
@@ -214,7 +263,8 @@ async function reupload(s: Session, record: Record_, log: (m: string) => void, s
     if (newest) archiveSets.setParent(id, newest.id);
   }
   const c = await engine(s, ['check', '--json'], signal);
-  for (const f of lost) if (f.type === 'data') repoCatalog.remove(id, 'data', f.name);
+  for (const f of lost) if (f.type === 'data' && f.state === 'missing') repoCatalog.remove(id, 'data', f.name);
+  await dropDamaged(s, damaged, log);
   if (c.code === 0) {
     writeReport(id, null);
     archiveSets.mergeStats(id, { missingPacks: 0, unrecoverablePacks: 0 });
@@ -233,15 +283,20 @@ async function reupload(s: Session, record: Record_, log: (m: string) => void, s
 
 async function forget(s: Session, record: Record_, log: (m: string) => void, signal: AbortSignal): Promise<Record_> {
   const id = s.set.id;
-  const lost = [...repoCatalog.byState(id, 'missing'), ...repoCatalog.byState(id, 'gone')];
+  const damaged = damagedLeft(id);
+  const lost = [...repoCatalog.byState(id, 'missing'), ...repoCatalog.byState(id, 'gone'), ...damaged];
   if (lost.some((f) => f.type === 'data')) {
     for (const f of lost) if (f.type === 'data') repoCatalog.setState(id, 'data', f.name, 'gone');
     const ri = await engine(s, ['repair', 'index', '--json'], signal);
     if (ri.code !== 0) {
+      for (const f of damaged) repoCatalog.setState(id, 'data', f.name, 'check');
       finish(id, record, outcomeOf(ri.code, s.adapter.stats, ri.stderr, { stopped: signal.aborted }), signal.aborted);
       return record;
     }
-    for (const f of lost) if (f.type === 'data') repoCatalog.remove(id, 'data', f.name);
+    // Gone rows that still have a node are damaged copies an earlier step hid: delete them now.
+    const withNode = lost.filter((f) => f.type === 'data' && f.nodeUid);
+    for (const f of lost) if (f.type === 'data' && !f.nodeUid) repoCatalog.remove(id, 'data', f.name);
+    await dropDamaged(s, withNode, log);
   }
   const r = await engine(s, ['repair', 'snapshots', '--forget'], signal);
   record.exitCode = r.code;

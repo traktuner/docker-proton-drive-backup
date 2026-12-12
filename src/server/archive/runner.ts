@@ -86,6 +86,8 @@ const deps = () => st.deps ?? defaultDeps;
 interface Queued {
   kind: RunKind;
   stopped: boolean;
+  /** Options of a Run click that re-armed it. */
+  extra?: RunOptions;
 }
 const gq = globalThis as unknown as { __pdArchiveQueue?: Map<string, Queued>; __pdArchiveShutdown?: { on: boolean } };
 const queued: Map<string, Queued> = gq.__pdArchiveQueue ?? (gq.__pdArchiveQueue = new Map());
@@ -541,11 +543,15 @@ export function archiveQueueState(id: string): 'queued' | 'stopped' | null {
   return q ? (q.stopped ? 'stopped' : 'queued') : null;
 }
 
-/** Run again on a backup stopped while it waited: it runs after all (user only). */
-export function rearmQueued(id: string, kind: RunKind): boolean {
+/**
+ * Run again on a backup stopped while it waited: it runs after all (user only),
+ * with the options of this click added (confirm sources, take over).
+ */
+export function rearmQueued(id: string, kind: RunKind, opts: RunOptions = {}): boolean {
   const q = queued.get(id);
   if (!q?.stopped || q.kind !== kind) return false;
   q.stopped = false;
+  q.extra = opts;
   return true;
 }
 
@@ -569,28 +575,35 @@ export function trackRun(id: string, kind: RunKind) {
   };
 }
 
-async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void> {
+async function doRun(id: string, kind: RunKind, opts0: RunOptions): Promise<void> {
   // Same tick: off the queue and registered as running, so a Stop reaches one of them.
   const q = queued.get(id);
   queued.delete(id);
+  const opts: RunOptions = q?.extra ? { ...opts0, confirmSources: opts0.confirmSources || q.extra.confirmSources, takeOver: opts0.takeOver || q.extra.takeOver } : opts0;
   if (shutdown.on) return; // the container is stopping: it runs after the start
   const set0 = archiveSets.get(id);
   if (!set0) return;
   if (q?.stopped) {
-    // Stopped while it waited: it takes its slot, so the scheduler does not queue it again at once.
-    if (kind === 'maintenance') archiveSets.noteMaintenanceAttempt(id);
-    archiveSets.updateStatus(id, 'cancelled', 'Stopped before it started.', kind === 'backup');
+    stoppedBeforeStart(id, kind, 'Stopped before it started.');
     return;
   }
   const startedAt = Date.now();
   const ctrl = new AbortController();
   const running: Running = { kind, ctrl };
   st.running.set(id, running);
-  const blocked = await deps().writeGate();
+  let blocked: string | null;
+  try {
+    blocked = await deps().writeGate();
+  } catch (e) {
+    st.running.delete(id);
+    throw e;
+  }
   if (blocked || ctrl.signal.aborted) {
     st.running.delete(id);
     if (blocked) archiveSets.updateStatus(id, 'error', blocked, false);
-    else archiveSets.updateStatus(id, 'cancelled', MSG.stopped, false);
+    else if (running.stopReason === 'shutdown') {
+      if (kind === 'backup') archiveSets.markInterrupted(id); // runs again after the start
+    } else stoppedBeforeStart(id, kind, MSG.stopped);
     return;
   }
   if (kind === 'maintenance') archiveSets.noteMaintenanceAttempt(id); // the weekly slot is taken, whatever happens
@@ -692,14 +705,8 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
     record.requests = reqAfter - reqBefore;
     record.finishedAt = Date.now();
     const cur = archiveSets.get(id);
-    if (kind === 'maintenance' && cur) {
-      // Not finished (stopped for a backup, or failed): continue the next night, at most 3 times.
-      if (cur.lastStatus === 'success') archiveSets.mergeStats(id, { maintRetryAt: undefined, maintRetries: 0 });
-      else {
-        const n = (cur.stats.maintRetries ?? 0) + 1;
-        archiveSets.mergeStats(id, n <= 3 ? { maintRetryAt: Date.now() + 20 * 3600_000, maintRetries: n } : { maintRetryAt: undefined, maintRetries: 0 });
-      }
-    }
+    // Not finished (stopped for a backup, or failed): continue the next night, at most 3 times.
+    if (kind === 'maintenance' && cur) noteMaintenanceResult(id, cur.lastStatus === 'success');
     if (cur && cur.lastStatus !== 'running') {
       record.status = cur.lastStatus === 'success' ? 'success' : cur.lastStatus === 'cancelled' ? 'cancelled' : cur.lastStatus === 'skipped' ? 'skipped' : 'error';
       record.message = cur.lastMessage;
@@ -710,6 +717,35 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
     st.running.delete(id);
     st.progress.delete(id);
     setBackupRunning(false);
+  }
+}
+
+/**
+ * A run stopped before its engine started: it takes its slot (and ends a pending
+ * retry), so the scheduler does not queue it again at the next tick.
+ */
+function stoppedBeforeStart(id: string, kind: RunKind, message: string) {
+  if (kind === 'backup') {
+    archiveSets.updateStatus(id, 'cancelled', message, true);
+    archiveSets.setRetry(id, 0, null);
+    if (archiveSets.get(id)?.state === 'waiting') archiveSets.setState(id, 'healthy');
+    return;
+  }
+  if (kind === 'maintenance') {
+    archiveSets.noteMaintenanceAttempt(id);
+    noteMaintenanceResult(id, false);
+  }
+  archiveSets.updateStatus(id, 'cancelled', message, false);
+}
+
+/** Maintenance not finished: continue the next night, at most 3 times in a row. */
+function noteMaintenanceResult(id: string, ok: boolean) {
+  const cur = archiveSets.get(id);
+  if (!cur) return;
+  if (ok) archiveSets.mergeStats(id, { maintRetryAt: undefined, maintRetries: 0 });
+  else {
+    const n = (cur.stats.maintRetries ?? 0) + 1;
+    archiveSets.mergeStats(id, n <= 3 ? { maintRetryAt: Date.now() + 20 * 3600_000, maintRetries: n } : { maintRetryAt: undefined, maintRetries: 0 });
   }
 }
 

@@ -23,9 +23,13 @@ fs.mkdirSync(process.env.LOCAL_ROOT, { recursive: true });
 
 // Remove the temp dir when the file's tests are done: the Versioned tests write
 // sources, caches and restores of several hundred MB each.
-afterAll(() => {
+// A Versioned run still finishing (started without await) would write below the
+// removed dir again: wait for it first, at most 30 s.
+afterAll(async () => {
+  const g = globalThis as unknown as { __pdArchive?: { running: Map<string, unknown> }; __pdArchiveQueue?: Map<string, unknown> };
+  for (let i = 0; i < 300 && ((g.__pdArchive?.running.size ?? 0) > 0 || (g.__pdArchiveQueue?.size ?? 0) > 0); i++) await new Promise((r) => setTimeout(r, 100));
   fs.rmSync(dir, { recursive: true, force: true });
-});
+}, 40_000);
 
 // Expose the temp root for tests that need to create fixture files.
 (globalThis as unknown as { __TEST_DIR__: string }).__TEST_DIR__ = dir;

@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable } from 'node:stream';
 import fs from 'node:fs';
 import os from 'node:os';
 import type { SetDirs } from './paths';
@@ -85,9 +86,9 @@ export function runRestic(args: string[], o: ResticOptions): Promise<ResticResul
     for (const d of [o.dirs.tmp, o.dirs.home, o.dirs.cache]) fs.mkdirSync(d, { recursive: true });
     const child = spawn(RESTIC_BIN(), [...globalFlags(), ...args], {
       cwd: o.cwd ?? o.dirs.root,
-      env: resticEnv(o),
+      env: resticEnv(o) as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    }) as ChildProcessByStdio<null, Readable, Readable>;
     let stderr = '';
     let last: Record<string, unknown> | null = null;
     let buf = '';

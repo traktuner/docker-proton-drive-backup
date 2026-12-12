@@ -45,6 +45,8 @@ export interface AdapterOptions {
   isStripeMember?: (pack: string) => boolean;
   /** Called for every confirmed pack (parity worker); the spool file is removed after it returns. */
   onPackStored?: (name: string, spoolPath: string, size: number) => Promise<void>;
+  /** A condition restic cannot recover from by retrying (session lost): the runner stops it. */
+  onFatal?: (code: string) => void;
 }
 
 export interface AdapterStats {
@@ -208,6 +210,7 @@ export class RestAdapter {
       const code = driveErrorCode(e);
       const status = he?.status ?? (code === 'QUOTA' ? 507 : code === 'UNAUTHENTICATED' || code === 'RATE_LIMITED' || code === 'NETWORK' || code === 'SERVER' ? 503 : 500);
       if (status === 507) this.stats.quota = true;
+      if (code === 'UNAUTHENTICATED' || code === 'ACCOUNT_MISMATCH') this.o.onFatal?.(code);
       if (status === 503) this.stats.unavailable = true;
       if (he?.code === 'GONE') this.stats.gone.push(he.message);
       this.stats.lastError = `${code ?? he?.code ?? ''} ${(e as Error).message}`.trim().slice(0, 300);

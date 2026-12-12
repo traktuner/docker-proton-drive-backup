@@ -34,6 +34,8 @@ export interface ResticOptions {
   onStdout?: (chunk: Buffer) => void | Promise<void>;
   /** Extra environment (tests: RESTIC_* overrides). */
   env?: Record<string, string>;
+  /** The engine's process id, once started (tests, RAM measurements). */
+  onSpawn?: (pid: number) => void;
   /** Password file override (import: a key the user typed). */
   passwordFile?: string;
 }
@@ -89,6 +91,7 @@ export function runRestic(args: string[], o: ResticOptions): Promise<ResticResul
       env: resticEnv(o) as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     }) as ChildProcessByStdio<null, Readable, Readable>;
+    if (child.pid) o.onSpawn?.(child.pid);
     let stderr = '';
     let last: Record<string, unknown> | null = null;
     let buf = '';

@@ -12,7 +12,8 @@ export interface ParityHooks {
   seal(setId: string, repo: DriveRepo, log: (m: string) => void): Promise<void>;
   compact(setId: string, repo: DriveRepo, log: (m: string) => void, signal: AbortSignal): Promise<void>;
   recover(setId: string, repo: DriveRepo, log: (m: string) => void): Promise<void>;
-  rebuild(setId: string, repo: DriveRepo, f: RepoFile): Promise<boolean>;
+  /** keepAt: leave the rebuilt target at this local path instead of uploading it. */
+  rebuild(setId: string, repo: DriveRepo, f: RepoFile, keepAt?: string): Promise<boolean>;
   isMember(setId: string, pack: string): boolean;
   bytes(setId: string): number;
   /** Groups and generations for the diagnostics export. */

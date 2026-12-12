@@ -79,15 +79,24 @@ const defaultDeps: Deps = {
 };
 const deps = () => st.deps ?? defaultDeps;
 /**
- * Queued runs changed before they began: null = stopped (it does not start); a
- * value = stopped, then Run again (it starts as that run).
+ * Runs waiting in the backup queue: added when queued, removed in the same tick
+ * the run registers as running (doRun), so Stop always reaches one or the other.
+ * stopped: the user stopped it before it began; it records "stopped" and does not run.
  */
-const gq = globalThis as unknown as { __pdArchiveQueued?: Map<string, { kind: RunKind; opts: RunOptions } | null> };
-const queuedChange: Map<string, { kind: RunKind; opts: RunOptions } | null> = gq.__pdArchiveQueued ?? (gq.__pdArchiveQueued = new Map());
+interface Queued {
+  kind: RunKind;
+  stopped: boolean;
+}
+const gq = globalThis as unknown as { __pdArchiveQueue?: Map<string, Queued>; __pdArchiveShutdown?: { on: boolean } };
+const queued: Map<string, Queued> = gq.__pdArchiveQueue ?? (gq.__pdArchiveQueue = new Map());
+const shutdown: { on: boolean } = gq.__pdArchiveShutdown ?? (gq.__pdArchiveShutdown = { on: false });
+/** The container is stopping: no new Versioned run starts. */
+export const archiveShuttingDown = () => shutdown.on;
 
 /** Tests: run against a fake Drive without a runtime. */
 export function setArchiveDepsForTests(d: Partial<Deps> | undefined) {
   st.deps = d ? { ...defaultDeps, ...d } : undefined;
+  shutdown.on = false; // a test that simulated a container stop
 }
 
 export function setSpawnHook(fn: State['spawnHook']) {
@@ -253,6 +262,18 @@ async function prepare(s: Session, opts: { takeOver?: boolean }, progress: (p: P
   const staged = readInitFiles(s.dirs);
   // The catalog is complete once it was built from Drive (or the repository is new).
   const fresh = s.repo.getMark('catalogComplete') !== '1';
+  // A new set whose folder already holds another backup (same name and target as a
+  // removed set, or /data lost and the set created again instead of imported):
+  // checked before anything is written there, and the folder is forgotten.
+  if (staged && (await s.repo.open(false))) {
+    const onDrive = await s.repo.peekConfig(signal);
+    if (onDrive && !onDrive.equals(staged.config)) {
+      repoCatalog.clear(set.id);
+      archiveSets.setLayout(set.id, {}, null);
+      s.repo.forgetAll();
+      return { ok: false, retry: false, state: null, message: MSG.existing };
+    }
+  }
   const exists = await s.repo.open(!!staged);
   if (!exists) return { ok: false, retry: false, state: null, message: MSG.noRepo };
   await s.repo.ensureWarning();
@@ -460,12 +481,8 @@ export interface RunOptions {
 
 /** Queue a run. Returns false when the set is already queued or running. */
 export function startArchiveRun(id: string, kind: RunKind, opts: RunOptions = {}): boolean {
-  // Stopped while queued, then Run again: the queued run starts after all.
-  if (!st.running.has(id) && queuedChange.has(id) && queuedChange.get(id) === null) {
-    queuedChange.set(id, { kind, opts });
-    return true;
-  }
-  if (!claimBackupSet(id)) return false;
+  if (shutdown.on || !claimBackupSet(id)) return false;
+  queued.set(id, { kind, stopped: false });
   void enqueueRun(() => doRun(id, kind, opts))
     .catch((e) => console.error('[archive] run failed', e))
     .finally(() => releaseBackupSet(id));
@@ -474,7 +491,8 @@ export function startArchiveRun(id: string, kind: RunKind, opts: RunOptions = {}
 
 /** Same, awaited (scheduler, tests). */
 export async function runArchive(id: string, kind: RunKind, opts: RunOptions = {}): Promise<void> {
-  if (!claimBackupSet(id)) return;
+  if (shutdown.on || !claimBackupSet(id)) return;
+  queued.set(id, { kind, stopped: false });
   try {
     await enqueueRun(() => doRun(id, kind, opts));
   } finally {
@@ -485,9 +503,10 @@ export async function runArchive(id: string, kind: RunKind, opts: RunOptions = {
 export function stopArchiveRun(id: string, reason: Running['stopReason'] = 'user'): boolean {
   const r = st.running.get(id);
   if (!r) {
-    // Queued behind another run: it does not start.
-    if (reason !== 'user' || !isBackupSetBusy(id)) return false;
-    queuedChange.set(id, null);
+    // Waiting in the queue: it records "stopped" when its turn comes, and does not run.
+    const q = queued.get(id);
+    if (!q || reason !== 'user') return false;
+    q.stopped = true;
     return true;
   }
   r.stopReason = reason;
@@ -501,11 +520,13 @@ export function stopArchiveRun(id: string, reason: Running['stopReason'] = 'user
  * cut short this way is "Interrupted by a restart" and runs again after the start.
  */
 export async function stopAllArchiveRuns(ms: number): Promise<number> {
-  const ids = [...st.running.keys()];
-  for (const id of ids) stopArchiveRun(id, 'shutdown');
+  shutdown.on = true; // queued runs return at once; the scheduler starts nothing
   const end = Date.now() + ms;
-  while (st.running.size && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
-  return st.running.size;
+  for (;;) {
+    for (const [id, r] of st.running) if (!r.ctrl.signal.aborted) stopArchiveRun(id, 'shutdown');
+    if (!st.running.size || Date.now() >= end) return st.running.size;
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 /** A scheduled backup ends a running verify/clean-up cleanly (§7: maintenance yields). */
@@ -514,8 +535,19 @@ export function yieldMaintenance(): void {
 }
 
 export const isArchiveBusy = (id: string) => isBackupSetBusy(id);
-/** Waiting behind another run, and not stopped. */
-export const archiveQueued = (id: string) => !st.running.has(id) && isBackupSetBusy(id) && queuedChange.get(id) !== null;
+/** Waiting in the queue: 'queued', or 'stopped' (it will not run); null otherwise. */
+export function archiveQueueState(id: string): 'queued' | 'stopped' | null {
+  const q = queued.get(id);
+  return q ? (q.stopped ? 'stopped' : 'queued') : null;
+}
+
+/** Run again on a backup stopped while it waited: it runs after all (user only). */
+export function rearmQueued(id: string, kind: RunKind): boolean {
+  const q = queued.get(id);
+  if (!q?.stopped || q.kind !== kind) return false;
+  q.stopped = false;
+  return true;
+}
 
 /**
  * A run outside the backup queue that still shows in the set row (restore to
@@ -537,26 +569,30 @@ export function trackRun(id: string, kind: RunKind) {
   };
 }
 
-async function doRun(id: string, kind0: RunKind, opts0: RunOptions): Promise<void> {
-  let kind = kind0;
-  let opts = opts0;
-  if (queuedChange.has(id)) {
-    const change = queuedChange.get(id);
-    queuedChange.delete(id);
-    if (!change) return; // stopped while queued
-    ({ kind, opts } = change);
-  }
+async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void> {
+  // Same tick: off the queue and registered as running, so a Stop reaches one of them.
+  const q = queued.get(id);
+  queued.delete(id);
+  if (shutdown.on) return; // the container is stopping: it runs after the start
   const set0 = archiveSets.get(id);
   if (!set0) return;
-  const blocked = await deps().writeGate();
-  if (blocked) {
-    archiveSets.updateStatus(id, 'error', blocked, false);
+  if (q?.stopped) {
+    // Stopped while it waited: it takes its slot, so the scheduler does not queue it again at once.
+    if (kind === 'maintenance') archiveSets.noteMaintenanceAttempt(id);
+    archiveSets.updateStatus(id, 'cancelled', 'Stopped before it started.', kind === 'backup');
     return;
   }
   const startedAt = Date.now();
   const ctrl = new AbortController();
   const running: Running = { kind, ctrl };
   st.running.set(id, running);
+  const blocked = await deps().writeGate();
+  if (blocked || ctrl.signal.aborted) {
+    st.running.delete(id);
+    if (blocked) archiveSets.updateStatus(id, 'error', blocked, false);
+    else archiveSets.updateStatus(id, 'cancelled', MSG.stopped, false);
+    return;
+  }
   if (kind === 'maintenance') archiveSets.noteMaintenanceAttempt(id); // the weekly slot is taken, whatever happens
   let sessionLost = false;
   const prog: ArchiveProgress = {
@@ -692,8 +728,10 @@ export function finish(id: string, r: Omit<ArchiveRun, 'id'>, out: Outcome, stop
   }
   if (stopped) {
     archiveSets.updateStatus(id, 'cancelled', out.message, ran);
-    archiveSets.setRetry(id, 0, null); // a stopped set is not "due again" in a minute
-    if (set.state === 'preparing' || set.state === 'waiting') archiveSets.setState(id, 'healthy');
+    // A stopped backup is not "due again" in a minute. A stopped verify or clean-up
+    // keeps a pending backup retry (and its "waiting" state).
+    if (ran) archiveSets.setRetry(id, 0, null);
+    if (set.state === 'preparing' || (ran && set.state === 'waiting')) archiveSets.setState(id, 'healthy');
     return;
   }
   if (out.retry && ran && set.retryCount < 4) {

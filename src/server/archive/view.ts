@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { lastOccurrence, computeNextRun } from '../scheduler';
 import type { BackupSet } from '../db';
 import { archiveSets, archiveRuns, type ArchiveSet } from './sets';
-import { archiveProgress, archiveQueued, archiveRunning, detectNetworkShare } from './runner';
+import { archiveProgress, archiveQueueState, archiveRunning, detectNetworkShare } from './runner';
 import { readPasswordFile } from './keys';
 import { setDirs } from './paths';
 import { cachedFolderSize } from '../folder-size';
@@ -84,8 +84,8 @@ export function archiveView(s: ArchiveSet) {
     lastVerifiedAt: s.lastVerifiedAt,
     lastCleanupAt: s.lastCleanupAt,
     running,
-    /** Waiting behind another run (it can be stopped before it starts). */
-    queued: !running && archiveQueued(s.id),
+    /** Waiting behind another run: 'queued' (Stop), 'stopped' (Run re-arms it), or null. */
+    queue: running ? null : archiveQueueState(s.id),
     progress: archiveProgress(s.id),
     nextRunAt: computeNextRun(asSchedule(s)),
     nextMaintAt: computeNextRun(maintSchedule(s)),

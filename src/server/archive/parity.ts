@@ -467,22 +467,26 @@ const inRebuild = ps.inRebuild;
  * upload. Rebuilds every lost member of that group in one pass. Concurrent
  * callers wait for the running rebuild and then look again.
  */
-async function rebuild(setId: string, repo: DriveRepo, f: RepoFile): Promise<boolean> {
+async function rebuild(setId: string, repo: DriveRepo, f: RepoFile, keepAt?: string): Promise<boolean> {
   if (inRebuild.getStore()) return false;
   const run = ps.current.catch(() => {}).then(async () => {
     // Rebuilt meanwhile by the rebuild another request started?
     const now = repoCatalog.get(setId, 'data', f.name);
-    if (now?.nodeUid && now.nodeUid !== f.nodeUid && now.state !== 'missing') {
+    if (!keepAt && now?.nodeUid && now.nodeUid !== f.nodeUid && now.state !== 'missing') {
       const node = await repo.drive.getNode(now.nodeUid).catch(() => null);
       if (node && !node.trashed) return true;
     }
-    return inRebuild.run(true, () => rebuildNow(setId, repo, f));
+    return inRebuild.run(true, () => rebuildNow(setId, repo, f, keepAt));
   });
   ps.current = run;
   return run;
 }
 
-async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile): Promise<boolean> {
+/**
+ * keepAt: the target is not uploaded but left at this path (verified against its
+ * name), so the caller can replace a damaged copy only once a good one exists.
+ */
+async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile, keepAt?: string): Promise<boolean> {
   const work = path.join(/*turbopackIgnore: true*/ repo.dirs.tmp, `rebuild-${randomBytes(4).toString('hex')}`);
   fs.mkdirSync(/*turbopackIgnore: true*/ work, { recursive: true });
   try {
@@ -559,6 +563,11 @@ async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile): Promise<
         if (sha !== mem.pack) continue; // never upload a wrongly rebuilt pack
         const before = repoCatalog.get(setId, 'data', mem.pack);
         if (!before) continue; // deleted for good meanwhile
+        if (keepAt && mem.pack === f.name) {
+          fs.renameSync(/*turbopackIgnore: true*/ out, keepAt);
+          rebuiltTarget = true;
+          continue;
+        }
         await repo.upload('data', mem.pack, out, mem.length);
         if (before.state === 'retired') repoCatalog.setState(setId, 'data', mem.pack, 'retired');
         if (mem.pack === f.name) rebuiltTarget = true;

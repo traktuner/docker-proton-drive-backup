@@ -82,6 +82,8 @@ export class RestAdapter {
   private readonly inflight = new Map<string, AbortController>();
   private lockListAt = 0;
   private readonly closing = new AbortController();
+  /** Data blocks found damaged in this session (answered 404 from then on). */
+  private readonly damagedNow = new Set<string>();
   private readonly expectedAuth: Buffer;
 
   constructor(private readonly o: AdapterOptions) {
@@ -129,7 +131,6 @@ export class RestAdapter {
 
   /** Delete retired packs that no parity group needs (no protection, or never a member). */
   async flushRetired(): Promise<number> {
-    await this.o.repo.flushMetaCopies();
     const retired = repoCatalog.byState(this.setId, 'retired').filter((f) => f.type === 'data' && !this.o.isStripeMember?.(f.name));
     if (!retired.length) return 0;
     const uids = retired.map((f) => f.nodeUid).filter((u): u is string => !!u);
@@ -302,6 +303,9 @@ export class RestAdapter {
     send: (s: number, b?: string | Buffer, h?: Record<string, string | number>) => void,
     f: RepoFile,
   ) {
+    // Found damaged earlier in this session: restic's retries get the answer at once
+    // instead of downloading the block again.
+    if (f.type === 'data' && this.damagedNow.has(f.name)) return send(404);
     try {
       return await this.getInner(req, res, send, f);
     } catch (e) {
@@ -310,7 +314,11 @@ export class RestAdapter {
       // restic see it as unreadable now.
       // From Proton (DriveError) or from the adapter's own check (size, SHA-256 of the name).
       const code = driveErrorCode(e) ?? (e instanceof HttpError ? e.code : null);
-      if (f.type === 'data' && (code === 'INTEGRITY' || code === 'DECRYPTION')) {
+      // A request restic gave up on (or the adapter closing) may end in a short read:
+      // never a sign of damage.
+      const aborted = this.closing.signal.aborted || res.destroyed; // (req.destroyed is true for any fully read GET)
+      if (f.type === 'data' && !aborted && (code === 'INTEGRITY' || code === 'DECRYPTION')) {
+        this.damagedNow.add(f.name);
         repoCatalog.setState(this.setId, 'data', f.name, 'check');
         this.stats.damaged = (this.stats.damaged ?? 0) + 1;
         throw new HttpError(404, `data/${f.name}: damaged on Drive`, code);
@@ -456,10 +464,12 @@ export class RestAdapter {
       repoCatalog.setState(this.setId, type, name, 'retired');
       return send(200);
     }
-    if (type === 'snapshots') this.o.repo.retireMetaCopy(type, name); // first: a forgotten version never comes back
+    // The copy under parity/meta/ first: Drive never keeps a copy of a version restic
+    // deleted (a cold start would put it back). If that fails, so does this DELETE,
+    // and the version stays whole (file and copy) until restic deletes it again.
+    if (type === 'snapshots') await this.o.repo.dropMetaCopy(type, name);
     if (f.nodeUid) await this.o.repo.trashAndDelete([f.nodeUid]);
     repoCatalog.remove(this.setId, type, name);
-    if (type === 'snapshots') await this.o.repo.dropMetaCopy(type, name).catch((e) => this.log(`meta copy stays for now: ${(e as Error).message}`));
     if (type === 'locks') lockCatalog.remove(this.setId, name);
     this.o.repo.dropMeta(type, name);
     send(200);

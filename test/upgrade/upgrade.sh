@@ -175,14 +175,16 @@ check "…and no new file, no deletion" eq "$(( $(ops sdk uploadNew "$M1") + $(o
 mv "$TARGET" "${TARGET%.jpg}-renamed.jpg"
 M1B=$(mark)
 check "new: run after renaming ONE file succeeds" eq "$(run_set Photos)" success
-check "…the rename is one server-side move" eq "$(ops sdk move "$M1B")" 1
+# Same folder: a rename on Drive (another folder would be a move).
+check "…the rename is one server-side rename" eq "$(( $(ops sdk move "$M1B") + $(ops sdk rename "$M1B") ))" 1
+check "…of the same Drive node, under the new name" eq "$(jq -r --arg u "$UID_BEFORE" '.nodes[$u].name' "$W/fake-drive/state.json")" "IMG_202203_2-renamed.jpg"
 check "…with no upload and no trash" eq "$(( $(ops sdk uploadNew "$M1B") + $(ops sdk uploadRevision "$M1B") + $(ops sdk trash "$M1B") ))" 0
 # A CLI-era row has no SHA-1 to prove the content: such a rename is uploaded (and the
 # old one trashed by Mirror), never guessed.
 mv "$W/sources/photos/2021/01/IMG_202101_1.jpg" "$W/sources/photos/2021/01/IMG_202101_1-renamed.jpg"
 M1C=$(mark)
 check "new: run after renaming a CLI-era file succeeds" eq "$(run_set Photos)" success
-check "…it is uploaded, not moved" eq "$(ops sdk uploadNew "$M1C"):$(ops sdk move "$M1C")" 1:0
+check "…it is uploaded, not moved" eq "$(ops sdk uploadNew "$M1C"):$(( $(ops sdk move "$M1C") + $(ops sdk rename "$M1C") ))" 1:0
 check "session token was refreshed by the new image" bash -c "jq -e '.session.accessToken != \"at-0\" and .cachePassword == \"cp\"' '$W/data/proton/auth-session.json' >/dev/null"
 check "session file stays private (0600)" eq "$(stat -c %a "$W/data/proton/auth-session.json")" 600
 

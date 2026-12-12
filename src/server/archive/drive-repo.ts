@@ -37,11 +37,15 @@ backup set in the app. Emptying the Drive trash removes this safety net.
 
 To restore files, use the app: Backup sets → this set → Versions.
 
-Without the app (for example after a disk failure):
-  The data is a standard restic repository (https://restic.net) in
-  "backup data - do not modify/repo". You need the recovery key or the
-  recovery file of this backup set. See "Restore without the app" in the README:
-  https://github.com/traktuner/docker-proton-drive-backup
+Without the app (for example after a disk failure), you need the recovery key
+or the recovery file of this backup set, and one of these two ways:
+  1. Rescue mode: start the image with "rescue", sign in, import this folder,
+     restore. See "Restore without the app" in the README.
+  2. Download the folder "backup data - do not modify/repo" with the Proton
+     Drive web app or desktop app, then run restic (https://restic.net) on the
+     copy: restic -r ./repo --no-lock restore latest --target ./restored
+     The recovery key is the password.
+README: https://github.com/traktuner/docker-proton-drive-backup
 `;
 
 /** An HTTP status for restic plus a plain message. */

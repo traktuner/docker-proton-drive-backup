@@ -48,7 +48,7 @@ recommendation. **The owner accepted all eight recommendations.**
 | 3 | Warning file | The set folder holds exactly two entries: `! DO NOT TOUCH - READ ME.txt` and the folder `backup data - do not modify`. The warning is visible in every sort order. |
 | 4 | Copy of the recovery key on Drive | On by default. The modal says that sharing the folder also shares the key. |
 | 5 | May the warning file name restic? | Yes. It is not part of the app UI, and whoever restores in an emergency needs the name. |
-| 6 | Rescue mode in the image as the first emergency path | Yes. rclone stays as the second path. |
+| 6 | Rescue mode in the image as the first emergency path | Yes. rclone stays as the second path. (Later replaced by "download with Proton's apps + restic", see §11.) |
 | 7 | Structure check after every run? | No, weekly together with the data check. |
 | 8 | Optional `/restore` volume | Yes, optional, documented in the compose file. Without this volume there is only the download. |
 
@@ -176,6 +176,9 @@ Without the app (for example after a disk failure):
   recovery file of this backup set. See "Restore without the app" in the README:
   https://github.com/traktuner/docker-proton-drive-backup
 ```
+
+**Deviation (warning file):** the shipped text names both emergency paths (rescue
+mode; download `repo` with Proton's apps and run restic), see §11.
 
 ## 4. REST adapter
 
@@ -452,17 +455,21 @@ docker run --rm -it -p 3005:3005 -v ./restore:/restore \
 # pick a version, restore to /restore.
 ```
 
-Second path: restic and rclone. The README describes it under "Restore without
-the app". rclone's Proton backend is unofficial and marked beta; the spike checks
-it against the current API. Locks are always skipped.
+Second path: download `backup data - do not modify/repo` with Proton's official
+clients (Drive web download or desktop sync), then run plain restic on the local
+copy. Locks are always skipped.
 
 ```bash
-rclone serve restic --addr 127.0.0.1:8000 \
-  "protondrive:<target folder>/<set name> (versioned)/backup data - do not modify/repo"
-# second terminal:
-restic -r rest:http://127.0.0.1:8000/ --no-lock snapshots
-restic -r rest:http://127.0.0.1:8000/ --no-lock restore latest --target ./restored
+restic -r ./repo --no-lock snapshots
+restic -r ./repo --no-lock restore latest --target ./restored
 ```
+
+**Deviation (second path):** the concept used rclone's Proton backend
+(`rclone serve restic`). rclone signs in with the account password, which hits
+Proton's CAPTCHA (code 9001) for the test account, and its backend is unofficial.
+The owner dropped it: the second path is now a download with Proton's own apps
+plus plain restic, tested offline in CI (`test/archive/emergency.test.ts`). The
+README mentions rclone only as "may work but not supported".
 
 ## 12. User interface
 
@@ -658,7 +665,7 @@ upload the sources 1:1 into the Versioned folder. Therefore:
 | Engine RAM | 400,000 files, extrapolated to 1 TB | Document the minimum RAM | pending |
 | Does the trash count toward the quota and the folder limit? | `usedSpace` before and after moving to the trash | Shorter period, dissolve groups faster | pending |
 | Small-file path in the SDK | Count requests per upload of a small file | Adjust the budget in section 8 | pending |
-| Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | pending |
+| Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | Dropped by the owner (CAPTCHA 9001 on password login); replaced by "download `repo` with Proton's apps + restic", tested offline |
 | Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | pending |
 | Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | pending |
 

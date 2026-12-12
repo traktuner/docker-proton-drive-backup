@@ -418,7 +418,11 @@ The check runs **in the background on the server**:
   checked set (or of a set whose folder lies inside it, or contains it), it first
   lists the folders it was working on again, since the run may have changed them.
   (A single folder so large that listing it takes longer than the time between
-  two runs of the set is only checked once the runs leave it enough time.) When Proton asks the
+  two runs of the set is only checked once the runs leave it enough time.)
+  Each folder is checked as it is when the check reaches it: what a run adds,
+  renames or moves into folders the check has already passed is checked by the
+  next check. A folder a run sends to the trash is never checked in the trash; a
+  folder created again under the same name is checked from the start. When Proton asks the
   app to slow down (429 or server errors), the check pauses and then checks one
   item at a time for a while. While Proton cannot be reached at all, the check
   waits and tries again (for about 2 hours) instead of reporting

@@ -119,7 +119,8 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
         }
         onVerify?.(c.uid);
         if (hold) await hold;
-        if (c.uid in waitFor) await waitFor[c.uid];
+        // A held item gives way when the check is aborted (as an SDK download does), so a failed test leaves nothing running.
+        if (c.uid in waitFor) await Promise.race([waitFor[c.uid], new Promise((r) => o.signal?.addEventListener('abort', r, { once: true }))]);
         if (throwsOn.has(c.uid)) throw new TypeError("Cannot read properties of undefined (reading 'x')");
         await new Promise((r) => setTimeout(r, 1));
         const n = byUid.get(c.uid) ?? {
@@ -1386,6 +1387,183 @@ describe('Check on Drive: the background job', () => {
     await finished();
     expect(p3).toBe(4);
     expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { decrypt: 1 }, checkedNodes: nodesIn(tree) });
+  });
+
+  describe('runs that change the tree during the check (review 5)', () => {
+    const SHA = (c: string) => c.repeat(40);
+    const rowState = (rel: string) => (getDb().prepare('SELECT state FROM drive_check_folders WHERE rel = ?').get(rel) as { state: string } | undefined)?.state;
+    /** <relParent>/<name>/f.txt on Drive and in the record. */
+    const addDir = (s: { id: string }, parent: TNode, relParent: string, name: string, sha: string | null = null, uid = name) => {
+      const t = Date.now();
+      catalog.upsertDir(s.id, `${relParent}/${name}`, t, uid);
+      catalog.upsertFile(s.id, `${relParent}/${name}/f.txt`, 1, t, sha, t, `${uid}-f`);
+      const n: TNode = { uid, name, folder: true, children: [{ uid: `${uid}-f`, name: 'f.txt', folder: false, size: 1, sha1: sha ?? undefined }] };
+      parent.children!.push(n);
+      return n;
+    };
+
+    it('a folder in work that a run trashed and created again is walked from the start in the new folder', async () => {
+      const s = makeSet(20);
+      onVerify = (uid) => {
+        if (uid === 'p15') {
+          onVerify = null;
+          claimRun(s.id);
+        }
+      };
+      startCheck(s.id, 'quick');
+      await until(() => checkProgress(s.id)?.paused === 'backup' && active === 0);
+      const old = byUid.get('photos')!;
+      old.trashed = true;
+      tree.children = tree.children!.filter((c) => c !== old);
+      const again: TNode = {
+        uid: 'photos2',
+        name: 'photos',
+        folder: true,
+        children: old.children!.map((c) => ({ ...c, uid: `q${c.uid.slice(1)}`, sha1: c.uid === 'p0' ? SHA('x') : c.sha1 })),
+      };
+      tree.children.push(again);
+      index(tree);
+      releaseBackupSet(s.id);
+      await finished();
+      expect(again.children!.every((c) => verifies.includes(c.uid))).toBe(true);
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['photos/p0.jpg'] } });
+      expect([...held.entries()]).toEqual([]);
+    });
+
+    it('subfolders of a folder a run trashed and created again are not walked inside the trash', async () => {
+      const s = makeSet(1);
+      const t = Date.now();
+      catalog.upsertDir(s.id, 'Chk/par', t, 'par');
+      const par: TNode = { uid: 'par', name: 'par', folder: true, children: [] };
+      tree.children!.push(par);
+      for (const k of ['k1', 'k2', 'k3', 'k4']) addDir(s, par, 'Chk/par', k, SHA('k'));
+      byUid = new Map();
+      index(tree);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      waitFor = { 'k1-f': g, 'k2-f': g, 'k3-f': g };
+      startCheck(s.id, 'quick');
+      await until(() => rowState('par') === 'done' && rowState('') === 'done' && active === 3);
+      expect(rowState('par/k4')).toBe('pending');
+      claimRun(s.id);
+      par.trashed = true; // Proton marks the folder itself; its children keep their own state
+      tree.children = tree.children!.filter((c) => c !== par);
+      const par2: TNode = {
+        uid: 'par2',
+        name: 'par',
+        folder: true,
+        children: ['k1', 'k2', 'k3', 'k4'].map((k) => ({
+          uid: `${k}b`,
+          name: k,
+          folder: true,
+          children: [{ uid: `${k}b-f`, name: 'f.txt', folder: false, size: 1, sha1: k === 'k4' ? SHA('x') : SHA('k') }],
+        })),
+      };
+      tree.children.push(par2);
+      index(tree);
+      releaseBackupSet(s.id);
+      open();
+      await finished();
+      expect(verifies).not.toContain('k4-f');
+      for (const k of ['k1', 'k2', 'k3', 'k4']) expect(verifies).toContain(`${k}b-f`);
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['par/k4/f.txt'] } });
+      expect([...held.entries()]).toEqual([]);
+    });
+
+    it('a waiting folder renamed by a run is not walked under its old name (no misleading "not in the record")', async () => {
+      const s = makeSet(1);
+      addDir(s, tree, 'Chk', 'aaa');
+      addDir(s, tree, 'Chk', 'mmm');
+      const zmove = addDir(s, tree, 'Chk', 'zmove', SHA('d'));
+      byUid = new Map();
+      index(tree);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      waitFor = { a: g, 'mmm-f': g, p0: g };
+      startCheck(s.id, 'quick');
+      await until(() => rowState('') === 'done' && active === 3);
+      expect(rowState('zmove')).toBe('pending');
+      claimRun(s.id);
+      zmove.name = 'zren';
+      const t = Date.now();
+      getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel LIKE 'Chk/zmove%'").run(s.id);
+      catalog.upsertDir(s.id, 'Chk/zren', t, 'zmove');
+      catalog.upsertFile(s.id, 'Chk/zren/f.txt', 1, t, SHA('d'), t, 'zmove-f');
+      releaseBackupSet(s.id);
+      open();
+      await finished();
+      expect(verifies).not.toContain('zmove-f');
+      expect(lastCheck(s.id)!.counts).toEqual({});
+    });
+
+    it('a parent that is gone for good when a waiting subfolder looks for it does not end the check', async () => {
+      const s = makeSet(1);
+      const t = Date.now();
+      catalog.upsertDir(s.id, 'Chk/par', t, 'par');
+      const par: TNode = { uid: 'par', name: 'par', folder: true, children: [] };
+      tree.children!.push(par);
+      for (const k of ['k1', 'k2', 'k3', 'k4']) addDir(s, par, 'Chk/par', k, SHA('k'));
+      byUid = new Map();
+      index(tree);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      waitFor = { 'k1-f': g, 'k2-f': g, 'k3-f': g };
+      startCheck(s.id, 'quick');
+      await until(() => rowState('par') === 'done' && rowState('') === 'done' && active === 3);
+      claimRun(s.id);
+      // A Mirror run moved k4 up and removed par (trash emptied).
+      const k4 = byUid.get('k4')!;
+      tree.children = tree.children!.filter((c) => c !== par);
+      tree.children.push(k4);
+      byUid.delete('par');
+      for (const k of ['k1', 'k2', 'k3']) (byUid.delete(k), byUid.delete(`${k}-f`));
+      index(tree);
+      getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel LIKE 'Chk/par%'").run(s.id);
+      catalog.upsertDir(s.id, 'Chk/k4', t, 'k4');
+      catalog.upsertFile(s.id, 'Chk/k4/f.txt', 1, t, SHA('k'), t, 'k4-f');
+      releaseBackupSet(s.id);
+      open();
+      await finished();
+      expect(lastCheck(s.id)!.error).toBeUndefined();
+    });
+
+    it('a folder named "#…" that a run trashed and created again is found again', async () => {
+      const s = makeSet(1);
+      const snap = addDir(s, tree, 'Chk', '#snapshot', SHA('d'), 'h2');
+      byUid = new Map();
+      index(tree);
+      onVerify = (uid) => {
+        if (uid === 'h2-f') {
+          onVerify = null;
+          claimRun(s.id); // the run starts while the folder's only file is checked
+        }
+      };
+      startCheck(s.id, 'quick');
+      await until(() => checkProgress(s.id)?.paused === 'backup' && active === 0);
+      snap.trashed = true;
+      tree.children = tree.children!.filter((c) => c !== snap);
+      const again: TNode = { uid: 'h3', name: '#snapshot', folder: true, children: [{ uid: 'h3-f', name: 'f.txt', folder: false, size: 1, sha1: SHA('d') }] };
+      tree.children.push(again);
+      index(tree);
+      releaseBackupSet(s.id);
+      await finished();
+      expect(verifies).toContain('h3-f');
+      expect(lastCheck(s.id)).toMatchObject({ ok: true });
+      expect(lastCheck(s.id)!.counts).toEqual({});
+    });
+
+    it('the set folder sent to the trash after its own row is done ends the check with an error', async () => {
+      const s = makeSet(1);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      waitFor = { a: g, p0: g };
+      startCheck(s.id, 'quick');
+      await until(() => rowState('') === 'done' && active === 2);
+      tree.trashed = true;
+      open();
+      await finished();
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringMatching(/in the trash/) });
+    });
   });
 
   it('describes every category', () => {

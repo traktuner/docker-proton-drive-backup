@@ -118,6 +118,14 @@ flowchart LR
   only while less than 40 MiB are in flight (`upload/queue.ts`). One large pack
   therefore blocks everything else. So exactly one pack upload runs at a time,
   plus one slot for small files such as locks, index and snapshot.
+**Deviation (parallel pack uploads):** the spike measured one pack upload at a
+time at 4.0 MB/s against 4.9 MB/s for the file mode on the same 2 GB. The SDK's
+queue admits a second upload while less than 40 MiB are in flight, so a second
+32 MiB pack can run next to the first. Two at a time reached 5.0 MB/s. The adapter
+therefore runs two pack uploads plus one slot for small files
+(`-o rest.connections=3`; `PDB_PACK_UPLOADS` 1–3 overrides). Peak memory of the
+app rose from 408 to 569 MiB in that run.
+
 - Queue: backup runs of all sets share one queue. Verify and clean-up yield: a
   scheduled backup run ends them cleanly, and they continue the next night.
 
@@ -241,7 +249,7 @@ toward container memory, so never write there.
 | Parity buffer | Running sums of the open groups, with journal | m × pack size per size class | Recomputed from the packs |
 | Block cache | Decrypted 4 MiB blocks, LRU | default 2 GiB | not needed |
 | Versions index | File tree of the newest and most recently opened versions | ~150 B per entry | Engine cache |
-| Engine temp | Packs before sending: pack size × (connections + 1) | 96 MiB at 32 MiB × 3 | not needed |
+| Engine temp | Packs before sending: pack size × (connections + 1) | 128 MiB at 32 MiB × 4 | not needed |
 
 Cold start (new volume, cache deleted): catalog from the Drive folders, parity
 bookkeeping from the manifests, then the engine reloads its metadata. The set row
@@ -253,7 +261,7 @@ shows "Preparing" with progress.
 |---|---|---|
 | Repository format | v2 | Compression |
 | `--pack-size` | 32 MiB | Fits the SDK's 40 MiB budget. Packs can get larger ("created pack files may be larger"); the last ones of a run are smaller. Final value from the spike. |
-| `-o rest.connections` | 2 | One pack and one small file at the same time |
+| `-o rest.connections` | 3 (deviation, see §2) | Two packs and one small file at the same time |
 | `--stuck-request-timeout` | 60m | The adapter detects stuck transfers |
 | `--compression` | auto | Default |
 | Parent version | `--parent <ID from DB>` | Independent of hostname and path set. New source folders would otherwise force a complete re-read. |
@@ -663,10 +671,10 @@ upload the sources 1:1 into the Versioned folder. Therefore:
 
 | Question | Measurement | If it turns out badly | Result |
 |---|---|---|---|
-| Throughput at 16, 32 and 64 MiB | 50 GB against a test account, compared with the file mode | Adjust the pack size | pending |
+| Throughput at 16, 32 and 64 MiB | 50 GB against a test account, compared with the file mode | Adjust the pack size | 2 GB each, host uplink ≈ 5 MB/s: 16 MiB 2.9 MB/s (1,579 requests), 32 MiB 4.0 MB/s (1,162), 64 MiB 4.3 MB/s (939), file mode 4.9 MB/s (786), 32 MiB with two parallel uploads 5.0 MB/s (1,124). **32 MiB stays, with two pack uploads at a time.** 50 GB run: see the PR |
 | Engine RAM | 400,000 files, extrapolated to 1 TB | Document the minimum RAM | pending |
-| Does the trash count toward the quota and the folder limit? | `usedSpace` before and after moving to the trash | Shorter period, dissolve groups faster | pending |
-| Small-file path in the SDK | Count requests per upload of a small file | Adjust the budget in section 8 | pending |
+| Does the trash count toward the quota and the folder limit? | `usedSpace` before and after moving to the trash | Shorter period, dissolve groups faster | **Yes for the quota**: `usedSpace` stays after trashing and drops after the permanent delete. The adapter always deletes permanently; retired packs count until compaction (§9) |
+| Small-file path in the SDK | Count requests per upload of a small file | Adjust the budget in section 8 | Normal path 5–6 requests, ≈ 1.6 s. With the SDK's small-file upload (on since this release, §8): 1 request, ≈ 1.0 s for files under 128 KiB. A run without changes: **12 requests, 5 s** |
 | Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | Dropped by the owner (CAPTCHA 9001 on password login); replaced by "download `repo` with Proton's apps + restic", tested offline |
 | Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | pending |
 | Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | Done (owner, web app): folders first, warning file second; layout stays |

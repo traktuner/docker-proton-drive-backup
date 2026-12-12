@@ -5,6 +5,7 @@ import { cachedFolderSize, refreshFolderSize, FOLDER_SIZE_TTL } from './folder-s
 import { archiveSets } from './archive/sets';
 import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
 import { yieldMaintenance } from './archive/runner';
+import { resumeChecks } from './drive-check';
 
 /**
  * Minimal in-process scheduler. Ticks once a minute and runs any backup set
@@ -19,6 +20,11 @@ export function startScheduler() {
   reconcileInterrupted(); // resume runs killed mid-flight by the previous shutdown
   setInterval(tick, 60_000);
   setTimeout(tick, 10_000); // first check shortly after boot (catches up missed runs)
+  // "Check on Drive": continue a check that a restart or a sign-out interrupted.
+  // Its own timer: a tick can run a backup for hours (the check waits for it anyway).
+  const resume = () => void resumeChecks().catch((e) => console.error('[scheduler] drive check resume', e));
+  setInterval(resume, 60_000);
+  setTimeout(resume, 15_000);
   console.log('[scheduler] started (tz=%s)', process.env.TZ || 'UTC');
 }
 

@@ -34,3 +34,18 @@ export function sanitizeSegment(name: string): string {
   const seg = (name || '').replace(/[/\\\x00-\x1f]+/g, '-').replace(/^[.\s]+|[.\s]+$/g, '');
   return seg || 'set';
 }
+
+/** A rough duration in words: "2 min", "5 h 20 min", "4.5 days". */
+export function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 60) return 'under a minute';
+  const min = Math.round(sec / 60);
+  if (min < 90) return `${min} min`;
+  const h = sec / 3600;
+  if (h < 48) {
+    const whole = Math.floor(h);
+    const rest = Math.round((h - whole) * 6) * 10;
+    return rest === 60 ? `${whole + 1} h` : rest ? `${whole} h ${rest} min` : `${whole} h`;
+  }
+  const d = h / 24;
+  return `${d < 10 ? (Math.round(d * 2) / 2).toString() : Math.round(d)} days`;
+}

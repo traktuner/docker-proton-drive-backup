@@ -126,6 +126,13 @@ describe('build patches', () => {
     expect(bundle).not.toMatch(/MAX_BUFFERED_BLOCKS\s*=\s*15/);
   });
 
+  it('patch 11: the per-node checks that Check on Drive walks with still exist in the SDK', () => {
+    const proto = DiagnosticBaseForTests.prototype as unknown as Record<string, unknown>;
+    expect(typeof proto.verifyNode).toBe('function');
+    expect(typeof proto.verifyExpectedNodeChildren).toBe('function');
+    expect(typeof proto.verifyContentPeak).toBe('function');
+  });
+
   it('patch 10: the Quick check gives every download slot back (12 files through 5 slots)', async () => {
     // Same contract as the SDK's download queue: 5 slots per client; a slot comes
     // back when the seekable stream ends, is cancelled, or via onFinish.

@@ -261,10 +261,65 @@ async function driveCheck([rel = 'check1k', count = '1000']: string[]) {
     let tick = 0;
     while (runningCheck()) {
       await new Promise((x) => setTimeout(x, 1000));
-      if (++tick % 30 === 0) console.error(`[spike] ${level} after ${tick} s: ${JSON.stringify(runningCheck()?.progress ?? null)}`);
+      if (++tick % 30 === 0) console.error(`[spike] ${level} after ${tick} s: ${JSON.stringify(runningCheck() ?? null)}`);
     }
     const res = lastCheck(set.id)!;
     out({ test: `drive-check-${level}`, files: Number(count), seconds: Math.round((Date.now() - t0) / 1000), requests: res.requests, checkedNodes: res.checkedNodes, ok: res.ok, messages: res.messages, per1000: { requests: Math.round((res.requests / Number(count)) * 1000), seconds: Math.round(((Date.now() - t0) / 1000 / Number(count)) * 1000) } });
+  }
+}
+
+/** Check on Drive with K nodes at a time (own walk over openCheck): time, requests, 429/5xx. */
+async function checkPar([rel = 'check1kb', ks = '1,2,4,8', level = 'quick']: string[]) {
+  const set = backupSets.all().find((x) => x.name === `check-${rel}`);
+  if (!set?.folderUid) throw new Error(`no uploaded set check-${rel}`);
+  const rt = await runtime();
+  const { expectedTree } = await import('@/server/drive-check');
+  const expected = expectedTree(set.id, set.targetSubfolder);
+  const status = () => ({ ...(rt.requestStats().byStatus ?? {}) }) as Record<string, number>;
+  for (const k of ks.split(',').map(Number)) {
+    const s = rt.openCheck!({ content: level === 'full' ? true : 'peakOnly' });
+    const before = rt.requestStats().total;
+    const st0 = status();
+    const t0 = Date.now();
+    let checked = 0;
+    let findings = 0;
+    let active = 0;
+    const waiters: (() => void)[] = [];
+    const slot = async () => {
+      while (active >= k) await new Promise<void>((r) => waiters.push(r));
+      active++;
+    };
+    const free = () => {
+      active--;
+      waiters.shift()?.();
+    };
+    const walk = async (uid: string, exp: typeof expected | undefined): Promise<void> => {
+      const folder = await s.node(uid);
+      const kids = await s.children(folder);
+      if (exp) findings += (await s.compare(folder, kids, exp)).length;
+      const subs: Promise<void>[] = [];
+      await Promise.all(
+        kids.map(async (c) => {
+          const e = exp?.children?.find((x) => x.name === c.name);
+          await slot();
+          try {
+            findings += (await s.verify(c, e)).length;
+            checked++;
+          } finally {
+            free();
+          }
+          if (c.folder) subs.push(walk(c.uid, e));
+        }),
+      );
+      await Promise.all(subs);
+    };
+    await walk(set.folderUid, expected);
+    s.dispose();
+    const st1 = status();
+    const diff: Record<string, number> = {};
+    for (const [c, v] of Object.entries(st1)) if (v - (st0[c] ?? 0) && c !== '200') diff[c] = v - (st0[c] ?? 0);
+    const secs = (Date.now() - t0) / 1000;
+    out({ test: 'check-parallel', level, k, nodes: checked, findings, seconds: Math.round(secs), perFile: +(secs / checked).toFixed(3), requests: rt.requestStats().total - before, nonOk: diff });
   }
 }
 
@@ -296,6 +351,7 @@ async function moveMeasure([count = '100']: string[]) {
 const commands: Record<string, (args: string[]) => Promise<void>> = {
   'move-measure': moveMeasure,
   'drive-check': driveCheck,
+  'check-par': checkPar,
   login,
   account,
   'trash-quota': trashQuota,

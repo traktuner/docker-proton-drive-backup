@@ -11,7 +11,7 @@ import { useAuth } from './AuthProvider';
 import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER, pad } from '@/lib/schedule';
 import VersionedRow from './versioned/VersionedRow';
-import DriveCheck from './DriveCheck';
+import DriveCheck, { checkProgressLine, type CheckProgress } from './DriveCheck';
 import type { VersionedSet } from './versioned/types';
 
 /** A set as GET /api/backup-sets returns it: the stored set plus live status. */
@@ -24,6 +24,11 @@ interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   progress?: Progress | null;
   /** Proton's size of the set's folder (cached, trashed items included). */
   driveSize?: { size: number; descendants: number; at: number } | null;
+  /** "Check on Drive" (background job on the server): progress, or the last result. */
+  check?: {
+    progress: CheckProgress | null;
+    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; problems: number; checkedNodes: number; total: number | null } | null;
+  };
 }
 
 /** The list also holds Versioned sets (mode 'versioned', own table); they render in VersionedRow. */
@@ -176,6 +181,13 @@ export default function BackupSets({
         // Toast when a run finishes (running → terminal).
         for (const n of next) {
           const prev = allSets.find((s) => s.id === n.id);
+          // "Check on Drive" finished (progress → result).
+          if (prev && !isVersioned(prev) && !isVersioned(n) && prev.check?.progress && !n.check?.progress && n.check?.last) {
+            const l = n.check.last;
+            if (l.ok) toast(`“${n.name}” checked on Drive: everything matches`, 'success');
+            else if (l.cancelled) toast(`Check of “${n.name}” stopped`, 'info');
+            else toast(`Check of “${n.name}” found problems. Open Check on Drive for details.`, 'error');
+          }
           if (prev?.lastStatus === 'running' && n.lastStatus !== 'running') {
             if (n.lastStatus === 'success') toast(isVersioned(n) ? versionedToast(n) : `“${n.name}” finished — ${n.lastMessage ?? 'done'}`, 'success');
             else if (n.lastStatus === 'error') {
@@ -203,7 +215,7 @@ export default function BackupSets({
   }, [refreshKey]);
 
   useEffect(() => {
-    if (!allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing'))) return;
+    if (!allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing') || (!isVersioned(s) && s.check?.progress))) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') load();
     }, 1500);
@@ -257,6 +269,11 @@ export default function BackupSets({
   // Restore test: download a sample of backed-up files and compare them with the originals.
   const [restoring, setRestoring] = useState<Set<string>>(new Set());
   const [checking, setChecking] = useState<{ id: string; name: string } | null>(null);
+  const stopCheck = async (id: string) => {
+    await fetch(`/api/backup-sets/${id}/drive-check`, { method: 'DELETE' });
+    load();
+  };
+
   const testRestore = async (id: string) => {
     const name = sets.find((s) => s.id === id)?.name;
     setRestoring((prev) => new Set(prev).add(id));
@@ -811,6 +828,43 @@ export default function BackupSets({
                     s.lastMessage && (
                       <p className="clip mt-1 text-[0.8125rem] text-[color:var(--muted)]" title={s.lastMessage}>
                         {s.lastMessage}
+                      </p>
+                    )
+                  )}
+
+                  {/* "Check on Drive": a background job on the server; shown like a run. */}
+                  {s.check?.progress ? (
+                    <div className="mt-1.5" role="status">
+                      <div className="relative h-1 w-full overflow-hidden rounded-full bg-[color:var(--panel-2)]">
+                        <div
+                          className="h-full rounded-full bg-[color:var(--signal-info)] transition-all"
+                          style={{ width: `${Math.min(100, (s.check.progress.checked / Math.max(1, s.check.progress.total)) * 100)}%`, opacity: s.check.progress.paused || s.check.progress.waiting ? 0.5 : 1 }}
+                        />
+                      </div>
+                      <p className="tnum mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[color:var(--muted)]">
+                        <button type="button" className="hover:underline" onClick={() => setChecking({ id: s.id, name: s.name })}>
+                          {checkProgressLine(s.check.progress)}
+                        </button>
+                        <button type="button" className="hover:underline" style={{ color: 'var(--signal-danger)' }} onClick={() => stopCheck(s.id)}>
+                          Stop check
+                        </button>
+                      </p>
+                    </div>
+                  ) : (
+                    s.check?.last && (
+                      <p className="mt-1 text-xs">
+                        <button
+                          type="button"
+                          className="hover:underline"
+                          style={{ color: s.check.last.ok || s.check.last.cancelled ? 'var(--muted)' : 'var(--signal-danger)' }}
+                          onClick={() => setChecking({ id: s.id, name: s.name })}
+                        >
+                          {s.check.last.ok
+                            ? `Checked on Drive ${relTime(s.check.last.at)}: everything matches`
+                            : s.check.last.cancelled
+                              ? `Check on Drive stopped ${relTime(s.check.last.at)} after ${s.check.last.checkedNodes.toLocaleString('en')} of ${(s.check.last.total ?? s.check.last.checkedNodes).toLocaleString('en')} items`
+                              : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
+                        </button>
                       </p>
                     )
                   )}

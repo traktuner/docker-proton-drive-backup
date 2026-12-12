@@ -233,8 +233,11 @@ export interface ProtonRuntime {
   requestStats(): { total: number; byEndpoint: Record<string, number>; byStatus?: Record<string, number> };
   /** The SDK's telemetry metrics, aggregated (uploads, downloads, crypto, errors). */
   sdkMetrics?(): Record<string, unknown>;
-  /** "Check on Drive": the SDK diagnostic walk of a folder (see VerifyTreeResult). */
-  verifyTree?(folderUid: string, o: VerifyTreeOptions): AsyncIterable<VerifyTreeResult>;
+  /**
+   * "Check on Drive" as single steps (the SDK diagnostic's per-node checks), so the
+   * app walks the tree itself: checkpoints, pauses, several nodes at a time.
+   */
+  openCheck?(o: { content: 'peakOnly' | true; signal?: AbortSignal }): CheckSession;
   dispose(): Promise<void>;
 }
 
@@ -263,12 +266,25 @@ export interface ExpectedNode {
   children?: ExpectedNode[];
 }
 
-export interface VerifyTreeOptions {
-  /** 'peakOnly': the first block of each file; true: every byte. */
-  content: 'peakOnly' | true;
-  expected?: ExpectedNode;
-  signal?: AbortSignal;
-  onProgress?: (p: { allNodesLoaded: boolean; loadedNodes: number; checkedNodes: number }) => void;
+/** A node seen by a check session (the SDK node stays inside the runtime). */
+export interface CheckNode {
+  uid: string;
+  /** null when the name cannot be decrypted. */
+  name: string | null;
+  folder: boolean;
+}
+
+/** One fresh SDK client without an entity cache: every node comes from the server. */
+export interface CheckSession {
+  node(uid: string, signal?: AbortSignal): Promise<CheckNode>;
+  children(folder: CheckNode, signal?: AbortSignal): Promise<CheckNode[]>;
+  /** Structure findings of a folder: missing and unexpected children. */
+  compare(folder: CheckNode, children: CheckNode[], expected: ExpectedNode): Promise<VerifyTreeResult[]>;
+  /** Signatures, metadata, expected name/size/SHA-1 and content (first block or all). */
+  verify(node: CheckNode, expected?: ExpectedNode, signal?: AbortSignal): Promise<VerifyTreeResult[]>;
+  /** The walk is done with these nodes (memory). */
+  release(nodes: CheckNode[]): void;
+  dispose(): void;
 }
 
 /** One finding of the SDK diagnostic, reduced to safe fields. */

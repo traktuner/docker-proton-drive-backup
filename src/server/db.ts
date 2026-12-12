@@ -247,6 +247,18 @@ function ensureIndexes(db: DatabaseSync) {
   // "Moved or renamed locally": files by size and modification time (partial: files only).
   db.exec(`CREATE INDEX IF NOT EXISTS idx_catalog_shape ON backup_catalog (set_id, size, mtime_ms) WHERE kind = 'file'`);
   db.exec('DROP INDEX IF EXISTS idx_catalog_size'); // its predecessor in development builds
+  // "Check on Drive" as a background job: the folders of a running check and how
+  // far each got (checkpoints, so a restart continues). Older images ignore it.
+  db.exec(`CREATE TABLE IF NOT EXISTS drive_check_folders (
+    set_id   TEXT    NOT NULL,
+    rel      TEXT    NOT NULL,
+    node_uid TEXT    NOT NULL,
+    state    TEXT    NOT NULL,       -- 'pending' | 'listed' | 'done'
+    after    TEXT,                   -- children up to this sort key are checked
+    expected INTEGER NOT NULL,       -- 1: the catalog knows this folder
+    split    INTEGER NOT NULL,       -- 1: continued in "<name> · part N" folders
+    PRIMARY KEY (set_id, rel)
+  )`);
 }
 
 function snapshotOnce(db: DatabaseSync) {

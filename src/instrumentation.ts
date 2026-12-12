@@ -16,8 +16,10 @@ export async function register() {
       const onSignal = (sig: 'SIGTERM' | 'SIGINT') => {
         if (stopping) process.exit(sig === 'SIGINT' ? 130 : 143); // a second signal: at once
         stopping = true;
+        // A running "Check on Drive" keeps its checkpoints and continues after the start.
+        const check = import('./server/drive-check').then(({ suspendChecks }) => suspendChecks(5_000)).catch(() => {});
         void import('./server/archive/runner')
-          .then(({ stopAllArchiveRuns }) => stopAllArchiveRuns(25_000))
+          .then(({ stopAllArchiveRuns }) => Promise.all([stopAllArchiveRuns(25_000), check]))
           .catch((e) => console.error('[shutdown]', e))
           .finally(() => process.exit(sig === 'SIGINT' ? 130 : 143));
       };

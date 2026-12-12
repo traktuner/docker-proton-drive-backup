@@ -1,3 +1,4 @@
+import { checkView } from '@/server/drive-check';
 import { backupSets, type BackupMode, type Schedule } from '@/server/db';
 import { resolveLocal } from '@/server/local';
 import { progress } from '@/server/progress';
@@ -38,6 +39,8 @@ export async function GET() {
     splitFolders: catalog.partsSummary(s.id),
     // Proton's size of the set's folder (cached; trashed items included).
     driveSize: cachedFolderSize(s.id),
+    // "Check on Drive" (background job): progress, or the last result.
+    check: checkView(s.id),
   }));
   // Versioned sets live in their own table (archive_sets) and are listed here too,
   // with mode 'versioned' (docs/design/versioned-backup.md §13).

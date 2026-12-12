@@ -1,3 +1,4 @@
+import { forgetCheck } from '@/server/drive-check';
 import { backupSets, type BackupMode, type Schedule } from '@/server/db';
 import { sanitizeSegment } from '@/server/local';
 import { catalog } from '@/server/catalog';
@@ -156,5 +157,6 @@ export async function DELETE(_req: Request, { params }: { params: Promise<{ id: 
   catalog.clear(id); // drop the set's upload catalog
   forgetFolderSize(id);
   runs.clear(id); // and its run history
+  forgetCheck(id); // and its Check on Drive (running or last result)
   return Response.json({ ok: true });
 }

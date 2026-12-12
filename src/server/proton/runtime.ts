@@ -33,7 +33,8 @@ import {
 } from '@protontech/drive-sdk';
 import { generateAdditionalNodeMetadata } from '@protontech/drive-sdk/dist/additionalNodeMetadata';
 // No exports map in the SDK (PATCHES.md): the diagnostic module by its dist path.
-import { initDiagnostic } from '@protontech/drive-sdk/dist/diagnostic';
+import { SDKDiagnosticBase } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
+import { NullCache } from '@protontech/drive-sdk/dist/cache';
 import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telemetry';
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
@@ -42,6 +43,8 @@ import { sdkHttpClient } from './http-client';
 import {
   DriveError,
   type AccountInfo,
+  type CheckNode,
+  type CheckSession,
   type DriveErrorCode,
   type DriveService,
   type LocalFile,
@@ -51,7 +54,6 @@ import {
   type RuntimeOptions,
   type UpdateNotice,
   type UploadOptions,
-  type VerifyTreeOptions,
   type VerifyTreeResult,
   type UploadResult,
 } from './types';
@@ -610,6 +612,35 @@ export async function withSmallUploadFallback<T>(flags: AppFeatureFlags, size: n
 
 let cryptoReady = false;
 
+/** An SDK diagnostic event reduced to safe fields (no keys, no content); null for log noise. */
+function toCheckResult(r: Record<string, any>): VerifyTreeResult | null {
+  const t = String(r.type);
+  if (t === 'metric' || t === 'log_warning' || t === 'log_error') return null;
+  const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;
+  const name = sensitive?.name?.ok ? sensitive.name.value : (r.expectedNode?.name as string | undefined);
+  const detail =
+    t === 'http_error'
+      ? `HTTP ${r.response?.status ?? '?'}`
+      : t === 'sdk_error'
+        ? String(r.call ?? '')
+        : t === 'fatal_error'
+          ? String(r.message ?? '').slice(0, 200)
+          : t === 'unverified_author'
+            ? String(r.authorType ?? '')
+            : t === 'content_integrity_error' || t === 'expected_structure_integrity_error'
+              ? [r.claimedSizeInBytes !== r.computedSizeInBytes && r.computedSizeInBytes != null ? 'size' : '', r.claimedSha1 && r.computedSha1 && r.claimedSha1 !== r.computedSha1 ? 'sha1' : ''].filter(Boolean).join(',')
+              : undefined;
+  return {
+    type: t,
+    nodeUid: r.safeNodeDetails?.nodeUid,
+    parentUid: r.parentNodeUid ?? sensitive?.parentUid ?? undefined,
+    name,
+    expected: r.expectedNode ? { sha1: r.expectedNode.expectedSha1, size: r.expectedNode.expectedSizeInBytes } : undefined,
+    claimed: t === 'expected_structure_integrity_error' ? { sha1: r.claimedSha1, size: r.claimedSizeInBytes } : undefined,
+    detail,
+  };
+}
+
 export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime> {
   const log = opts.log ?? (() => {});
   const baseUrl = opts.baseUrl || 'drive-api.proton.me';
@@ -749,55 +780,77 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   } as never);
 
   /**
-   * "Check on Drive" (SDK diagnostic module): walks a folder with a fresh client
-   * (no entity cache, by design), checks structure, signatures, metadata and —
-   * at 'peakOnly' the first block, at true the whole content — and compares with
-   * the expected tree. Results are reduced to safe fields (no keys, no content).
+   * "Check on Drive" in single steps: a fresh client (no entity cache, a small
+   * bounded key cache) and the diagnostic module's per-node checks. The app walks
+   * the tree (drive-check.ts), so it can checkpoint, pause and run nodes side by side.
    */
-  async function* verifyTree(folderUid: string, o: VerifyTreeOptions): AsyncGenerator<VerifyTreeResult> {
+  function openCheck(o: { content: 'peakOnly' | true; signal?: AbortSignal }): CheckSession {
     if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
-    const diag = initDiagnostic(clientParams as never);
-    const node = await sdk.getNode(folderUid);
-    const it = (diag.verifyNodeTree(node as never, { verifyContent: o.content, verifyThumbnails: false, expectedStructure: o.expected as never }, (p) => o.onProgress?.(p)) as AsyncIterable<Record<string, any>>)[Symbol.asyncIterator]();
-    // Stop must end the check even while the SDK waits on a request: stop waiting
-    // and leave the fresh diagnostic client to the garbage collector.
-    const stopped = new Promise<IteratorResult<Record<string, any>>>((resolve) => {
-      if (o.signal?.aborted) resolve({ done: true, value: undefined });
-      o.signal?.addEventListener('abort', () => resolve({ done: true, value: undefined }), { once: true });
-    });
-    for (;;) {
-      const step = await Promise.race([it.next(), stopped]);
-      if (step.done || o.signal?.aborted) {
-        if (!step.done) void it.return?.(undefined)?.catch?.(() => {});
-        return;
-      }
-      const r = step.value;
-      const t = String(r.type);
-      if (t === 'metric' || t === 'log_warning' || t === 'log_error') continue;
-      const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;
-      const name = sensitive?.name?.ok ? sensitive.name.value : (r.expectedNode?.name as string | undefined);
-      const detail =
-        t === 'http_error'
-          ? `HTTP ${r.response?.status ?? '?'}`
-          : t === 'sdk_error'
-            ? String(r.call ?? '')
-            : t === 'fatal_error'
-              ? String(r.message ?? '').slice(0, 200)
-              : t === 'unverified_author'
-                ? String(r.authorType ?? '')
-                : t === 'content_integrity_error' || t === 'expected_structure_integrity_error'
-                  ? [r.claimedSizeInBytes !== r.computedSizeInBytes && r.computedSizeInBytes != null ? 'size' : '', r.claimedSha1 && r.computedSha1 && r.claimedSha1 !== r.computedSha1 ? 'sha1' : ''].filter(Boolean).join(',')
-                  : undefined;
-      yield {
-        type: t,
-        nodeUid: r.safeNodeDetails?.nodeUid,
-        parentUid: r.parentNodeUid ?? sensitive?.parentUid ?? undefined,
-        name,
-        expected: r.expectedNode ? { sha1: r.expectedNode.expectedSha1, size: r.expectedNode.expectedSizeInBytes } : undefined,
-        claimed: t === 'expected_structure_integrity_error' ? { sha1: r.claimedSha1, size: r.claimedSizeInBytes } : undefined,
-        detail,
-      };
+    const keys = new LruCache<unknown>(500);
+    const client = new ProtonDriveClient({ ...clientParams, telemetry: telemetry as never, entitiesCache: new NullCache() as never, cryptoCache: keys as never } as never);
+    // The diagnostic asks for downloaders without a signal; give them the session's,
+    // so Stop and shutdown also end a download in flight (Full check of a big file).
+    if (o.signal) {
+      const own = client.getFileDownloader.bind(client);
+      (client as { getFileDownloader: typeof own }).getFileDownloader = (n, s) => own(n, s ?? o.signal);
     }
+    // verifyNode and verifyExpectedNodeChildren are internal (TS private/protected);
+    // PATCHES.md #11, the bundle test checks that they exist.
+    const diag = new SDKDiagnosticBase(client as never, { verifyContent: o.content, verifyThumbnails: false } as never) as unknown as {
+      verifyNode(node: unknown, expected: unknown): AsyncIterable<Record<string, any>>;
+      verifyExpectedNodeChildren(parentUid: string, children: unknown[], expected: unknown): AsyncIterable<Record<string, any>>;
+    };
+    const nodes = new Map<string, unknown>(); // CheckNode uid -> SDK node, until the walk releases it
+    const wrap = (n: any): CheckNode => {
+      nodes.set(n.uid, n);
+      return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder' };
+    };
+    const raw = (c: CheckNode) => {
+      const n = nodes.get(c.uid);
+      if (!n) throw new Error('check node no longer held');
+      return n as any;
+    };
+    const collect = async (it: AsyncIterable<Record<string, any>>) => {
+      const out: VerifyTreeResult[] = [];
+      for await (const r of it) {
+        const x = toCheckResult(r);
+        if (x) out.push(x);
+      }
+      return out;
+    };
+    return {
+      async node(uid, signal) {
+        signal?.throwIfAborted();
+        try {
+          return wrap(await client.getNode(uid));
+        } catch (e) {
+          throw mapError(e);
+        }
+      },
+      async children(folder, signal) {
+        const out: CheckNode[] = [];
+        try {
+          for await (const c of client.iterateFolderChildren(raw(folder), undefined, signal)) out.push(wrap(c));
+        } catch (e) {
+          throw mapError(e);
+        }
+        return out;
+      },
+      async compare(folder, children, expected) {
+        return collect(diag.verifyExpectedNodeChildren(folder.uid, children.map(raw), expected));
+      },
+      async verify(node, expected, signal) {
+        signal?.throwIfAborted();
+        return collect(diag.verifyNode(raw(node), expected));
+      },
+      release(list) {
+        for (const c of list) nodes.delete(c.uid);
+      },
+      dispose() {
+        nodes.clear();
+        void keys.clear();
+      },
+    };
   }
 
   /* ---------------- events (cache coherence) ---------------- */
@@ -1236,7 +1289,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     notices: () => [...notices],
     requestStats: () => ({ total: stats.total, byEndpoint: { ...stats.byEndpoint }, byStatus: { ...stats.byStatus } }),
     sdkMetrics: () => metrics.snapshot(),
-    verifyTree,
+    openCheck,
     async dispose() {
       loginAbort?.abort();
       stopEvents();

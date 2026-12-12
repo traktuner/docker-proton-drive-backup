@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatBytes } from '@/lib/format';
+import { formatBytes, formatDuration } from '@/lib/format';
 
 describe('formatBytes', () => {
   it('compact (default): 1 decimal below 10 with a unit, else 0', () => {
@@ -19,5 +19,18 @@ describe('formatBytes', () => {
 
   it('caps at the largest unit (TB)', () => {
     expect(formatBytes(5 * 1024 ** 4)).toBe('5.0 TB');
+  });
+});
+
+describe('formatDuration', () => {
+  it('rounds to words a person can plan with', () => {
+    expect(formatDuration(20)).toBe('under a minute');
+    expect(formatDuration(130)).toBe('2 min');
+    expect(formatDuration(89 * 60)).toBe('89 min');
+    expect(formatDuration(5 * 3600 + 20 * 60)).toBe('5 h 20 min');
+    expect(formatDuration(2 * 3600 + 59 * 60)).toBe('3 h');
+    expect(formatDuration(394_000 * 0.18)).toBe('19 h 40 min');
+    expect(formatDuration(4.4 * 86400)).toBe('4.5 days');
+    expect(formatDuration(15.2 * 86400)).toBe('15 days');
   });
 });

@@ -1,13 +1,30 @@
-import { getDb, meta, backupSets } from './db';
+import { getDb, meta, backupSets, tx } from './db';
 import { catalog } from './catalog';
 import { runtime } from './drive';
-import type { ExpectedNode, VerifyTreeResult } from './proton/types';
+import { anyBackupSetBusy } from './backup-lock';
+import { DriveError, type CheckNode, type CheckSession, type ExpectedNode, type VerifyTreeResult } from './proton/types';
 
 /**
- * "Check on Drive" for file-mode sets (SDK diagnostic module, runtime.verifyTree).
- * Quick: structure, signatures, extended attributes and the first block of each
- * file. Full: every byte. The expected tree is what the catalog says the set
- * uploaded (name, size, SHA-1). One check at a time, cancellable, read-only.
+ * "Check on Drive" for file-mode sets, as a background job.
+ *
+ * The app walks the set's folder on Drive itself and uses the SDK diagnostic
+ * module's per-node checks (runtime.openCheck): structure against the catalog
+ * (name, size, SHA-1), signatures, extended attributes and, at Quick, the first
+ * block of each file; at Full, every byte. Read-only.
+ *
+ * - Background: the job lives in the server process; the UI only shows it.
+ * - Checkpoints: every folder of the walk is a row in drive_check_folders, with
+ *   how far its children got (`after`, by sort key). Findings and progress are
+ *   written in the same transaction, so a restart continues at the last
+ *   checkpoint and never counts a finding twice. The job (app_meta
+ *   `driveCheckJob:<set>`) stays until the check completes or the user stops it;
+ *   the scheduler resumes it after a restart. Only a complete walk gives a result.
+ * - Lower priority: while any set runs, restores or is edited, no new node starts
+ *   (nodes in flight finish). New 429 or 5xx answers pause the check with a
+ *   growing back-off and drop it to one node at a time for 5 minutes.
+ * - Speed: NODE_PARALLEL nodes at a time on one fresh SDK client (measured on the
+ *   test account, docs/design/versioned-backup.md §15).
+ * - One check at a time for the whole app (also while one waits to continue).
  */
 
 export type CheckLevel = 'quick' | 'full';
@@ -17,52 +34,256 @@ export type Category = 'differ' | 'missing' | 'extra' | 'decrypt' | 'signature' 
 export interface CheckResult {
   level: CheckLevel;
   at: number;
+  /** Time spent checking (pauses not counted). */
   ms: number;
   requests: number;
   checkedNodes: number;
+  /** Items the backup record had when the check started (+1 for the set's folder). */
+  total?: number;
   counts: Partial<Record<Category, number>>;
-  /** A few names per category, for the dialog (never exported). */
+  /** A few paths per category, for the dialog (never exported). */
   samples: Partial<Record<Category, string[]>>;
   messages: string[];
   ok: boolean;
   cancelled?: boolean;
   error?: string;
+  /** How often the check continued after a restart. */
+  resumed?: number;
 }
 
+/** A running or interrupted check (app_meta, survives restarts). */
 interface Job {
   setId: string;
   level: CheckLevel;
   startedAt: number;
-  progress: { loadedNodes: number; checkedNodes: number; allNodesLoaded: boolean };
-  ctrl: AbortController;
+  total: number;
+  checked: number;
+  counts: Partial<Record<Category, number>>;
+  samples: Partial<Record<Category, string[]>>;
+  requests: number;
+  activeMs: number;
+  resumed: number;
 }
 
-const g = globalThis as unknown as { __pdDriveCheck?: { job: Job | null } };
-const st = g.__pdDriveCheck ?? (g.__pdDriveCheck = { job: null });
+export type PauseReason = 'backup' | 'proton';
 
-const key = (setId: string) => `driveCheck:${setId}`;
+interface Live {
+  job: Job;
+  ctrl: AbortController;
+  paused: PauseReason | null;
+  pausedSince: number | null;
+  pausedMs: number;
+  /** activeMs of the job when this worker started, and when. */
+  base: { activeMs: number; at: number; requests: number };
+  done: Promise<void>;
+}
+
+export const NODE_PARALLEL = Math.max(1, Math.min(8, Number(process.env.PDB_CHECK_PARALLEL) || 4));
+const FOLDER_PARALLEL = 2;
+const COMMIT_EVERY = 25; // nodes
+const COMMIT_MS = 5_000;
+const BACKOFF_MIN = 30_000;
+const BACKOFF_MAX = 10 * 60_000;
+const SLOW_FOR = 5 * 60_000;
+const FOLDER_TRIES = 5;
+
+const g = globalThis as unknown as {
+  __pdDriveCheck?: {
+    live: Live | null;
+    backoff: {
+      until: number;
+      ms: number;
+      slowUntil: number;
+      lastBad: number;
+      seen: number;
+    };
+    sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+    now: () => number;
+  };
+};
+const st =
+  g.__pdDriveCheck ??
+  (g.__pdDriveCheck = {
+    live: null,
+    backoff: { until: 0, ms: 0, slowUntil: 0, lastBad: 0, seen: -1 },
+    now: () => Date.now(),
+    sleep: (ms, signal) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(done, ms);
+        function done() {
+          clearTimeout(t);
+          signal.removeEventListener('abort', done);
+          resolve();
+        }
+        signal.addEventListener('abort', done, { once: true });
+      }),
+  });
+
+const resultKey = (setId: string) => `driveCheck:${setId}`;
+const jobKey = (setId: string) => `driveCheckJob:${setId}`;
+const RATE_KEY = 'driveCheckRate';
+
+/* ---------------- persisted state ---------------- */
 
 export function lastCheck(setId: string): CheckResult | null {
   try {
-    return JSON.parse(meta.get(key(setId)) ?? 'null');
+    return JSON.parse(meta.get(resultKey(setId)) ?? 'null');
   } catch {
     return null;
   }
 }
 
-export function runningCheck(setId?: string) {
-  const j = st.job;
-  if (!j || (setId && j.setId !== setId)) return null;
-  return { setId: j.setId, level: j.level, startedAt: j.startedAt, progress: { ...j.progress } };
+function readJob(setId: string): Job | null {
+  try {
+    return JSON.parse(meta.get(jobKey(setId)) ?? 'null');
+  } catch {
+    return null;
+  }
 }
 
-export function cancelCheck(setId: string): boolean {
-  if (st.job?.setId !== setId) return false;
-  st.job.ctrl.abort();
-  return true;
+/** The one persisted job (running here, or waiting to continue after a restart). */
+function persistedJob(): Job | null {
+  const r = getDb().prepare("SELECT key FROM app_meta WHERE key LIKE 'driveCheckJob:%' LIMIT 1").get() as { key: string } | undefined;
+  return r ? readJob(r.key.slice('driveCheckJob:'.length)) : null;
 }
 
-/** The set's folder as the catalog knows it: rel paths below the set's subfolder. */
+function dropJob(setId: string) {
+  tx(() => {
+    getDb().prepare('DELETE FROM drive_check_folders WHERE set_id = ?').run(setId);
+    meta.delete(jobKey(setId));
+  });
+}
+
+/** The set is deleted: its check and its last result go with it. */
+export function forgetCheck(setId: string) {
+  if (st.live?.job.setId === setId) st.live.ctrl.abort('deleted');
+  dropJob(setId);
+  meta.delete(resultKey(setId));
+}
+
+/* ---------------- views ---------------- */
+
+export interface CheckProgress {
+  setId: string;
+  level: CheckLevel;
+  startedAt: number;
+  checked: number;
+  total: number;
+  /** Items per second while not paused (null until there is enough to measure). */
+  rate: number | null;
+  etaSec: number | null;
+  paused: PauseReason | null;
+  /** True after a restart until the job continues. */
+  waiting: boolean;
+  resumed: number;
+}
+
+function activeMs(l: Live, now = Date.now()) {
+  const pausedNow = l.pausedSince ? now - l.pausedSince : 0;
+  return l.base.activeMs + (now - l.base.at) - l.pausedMs - pausedNow;
+}
+
+export function checkProgress(setId?: string): CheckProgress | null {
+  const l = st.live;
+  const job = l && (!setId || l.job.setId === setId) ? l.job : setId ? readJob(setId) : persistedJob();
+  if (!job) return null;
+  const live = l?.job === job;
+  const ms = live ? activeMs(l!) : job.activeMs;
+  const rate = job.checked >= 10 && ms > 5_000 ? job.checked / (ms / 1000) : null;
+  const total = Math.max(job.total, job.checked);
+  return {
+    setId: job.setId,
+    level: job.level,
+    startedAt: job.startedAt,
+    checked: job.checked,
+    total,
+    rate: rate && +rate.toFixed(2),
+    etaSec: rate ? Math.round((total - job.checked) / rate) : null,
+    paused: live ? l!.paused : null,
+    waiting: !live,
+    resumed: job.resumed,
+  };
+}
+
+/** Back-compat for callers that only ask "is a check running?". */
+export const runningCheck = (setId?: string) => checkProgress(setId);
+
+/** Short state for the set's row. */
+export function checkView(setId: string) {
+  const last = lastCheck(setId);
+  return {
+    progress: checkProgress(setId),
+    last: last && {
+      level: last.level,
+      at: last.at,
+      ok: last.ok,
+      cancelled: !!last.cancelled,
+      problems: last.ok ? 0 : last.messages.length,
+      checkedNodes: last.checkedNodes,
+      total: last.total ?? null,
+    },
+  };
+}
+
+/* ---------------- estimate ---------------- */
+
+interface Rates {
+  quick: number; // seconds per item
+  fullBps: number; // bytes per second of content beyond the per-item cost
+}
+// Defaults from the live measurement with NODE_PARALLEL nodes at a time; replaced
+// by what this installation measures.
+const DEFAULT_RATES: Rates = { quick: 0.3, fullBps: 4_000_000 };
+
+function rates(): Rates {
+  try {
+    return { ...DEFAULT_RATES, ...JSON.parse(meta.get(RATE_KEY) ?? '{}') };
+  } catch {
+    return DEFAULT_RATES;
+  }
+}
+
+function subtree(setId: string): { items: number; bytes: number } | null {
+  const set = backupSets.get(setId);
+  if (!set) return null;
+  const sub = set.targetSubfolder;
+  const r = getDb()
+    .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN kind = 'file' AND size > 0 THEN size ELSE 0 END), 0) AS b FROM backup_catalog WHERE set_id = ? AND rel >= ? AND rel < ?")
+    .get(setId, `${sub}/`, `${sub}0`) as { n: number; b: number };
+  return { items: r.n + 1, bytes: r.b };
+}
+
+export function checkEstimate(setId: string) {
+  const t = subtree(setId);
+  if (!t) return null;
+  const r = rates();
+  const quick = Math.round(t.items * r.quick);
+  return {
+    items: t.items,
+    bytes: t.bytes,
+    quickSec: quick,
+    fullSec: Math.round(quick + t.bytes / r.fullBps),
+    confirmAbove: 10_000,
+  };
+}
+
+function learnRate(job: Job) {
+  const secs = job.activeMs / 1000;
+  if (job.checked < 200 || secs <= 0) return;
+  const r = rates();
+  if (job.level === 'quick') {
+    r.quick = +(0.5 * r.quick + 0.5 * (secs / job.checked)).toFixed(4);
+  } else {
+    const t = subtree(job.setId);
+    const content = secs - job.checked * r.quick;
+    if (t && t.bytes > 50_000_000 && content > 0) r.fullBps = Math.round(0.5 * r.fullBps + 0.5 * Math.min(100e6, Math.max(250e3, t.bytes / content)));
+  }
+  meta.set(RATE_KEY, JSON.stringify(r));
+}
+
+/* ---------------- expected structure ---------------- */
+
+/** The set's folder as the catalog knows it: rel paths below the set's subfolder (whole tree). */
 export function expectedTree(setId: string, subfolder: string): ExpectedNode {
   const root: ExpectedNode = { name: subfolder, children: [] };
   const index = new Map<string, ExpectedNode>([['', root]]);
@@ -84,7 +305,6 @@ export function expectedTree(setId: string, subfolder: string): ExpectedNode {
   }[];
   const prefix = `${subfolder}/`;
   for (const r of rows) {
-    if (r.rel === subfolder) continue;
     if (!r.rel.startsWith(prefix)) continue;
     const rel = r.rel.slice(prefix.length);
     if (r.kind === 'dir') {
@@ -93,14 +313,45 @@ export function expectedTree(setId: string, subfolder: string): ExpectedNode {
     }
     const i = rel.lastIndexOf('/');
     const parent = ensureDir(i < 0 ? '' : rel.slice(0, i));
-    parent.children!.push({
-      name: rel.slice(i + 1),
-      ...(r.sha1 && { expectedSha1: r.sha1 }),
-      ...(r.size != null && r.size >= 0 && { expectedSizeInBytes: r.size }),
-    });
+    parent.children!.push(fileNode(rel.slice(i + 1), r));
   }
   return root;
 }
+
+const fileNode = (name: string, r: { size: number | null; sha1: string | null }): ExpectedNode => ({
+  name,
+  ...(r.sha1 && { expectedSha1: r.sha1 }),
+  ...(r.size != null && r.size >= 0 && { expectedSizeInBytes: r.size }),
+});
+
+/** One folder's direct children as the catalog knows them (subfolders without their content). */
+export function expectedFolder(setId: string, subfolder: string, rel: string): ExpectedNode {
+  const prefix = `${subfolder}/${rel ? `${rel}/` : ''}`;
+  const node: ExpectedNode = {
+    name: rel ? rel.slice(rel.lastIndexOf('/') + 1) : subfolder,
+    children: [],
+  };
+  const dirs = new Set<string>();
+  const it = getDb()
+    .prepare('SELECT rel, kind, size, sha1 FROM backup_catalog WHERE set_id = ? AND rel >= ? AND rel < ?')
+    .iterate(setId, prefix, `${prefix.slice(0, -1)}0`) as Iterable<{
+    rel: string;
+    kind: string;
+    size: number | null;
+    sha1: string | null;
+  }>;
+  for (const r of it) {
+    const rest = r.rel.slice(prefix.length);
+    const i = rest.indexOf('/');
+    if (i >= 0) dirs.add(rest.slice(0, i));
+    else if (r.kind === 'dir') dirs.add(rest);
+    else node.children!.push(fileNode(rest, r));
+  }
+  for (const d of dirs) node.children!.push({ name: d, children: [] });
+  return node;
+}
+
+/* ---------------- findings ---------------- */
 
 const CATEGORY: Record<string, Category> = {
   expected_structure_integrity_error: 'differ',
@@ -117,6 +368,9 @@ const CATEGORY: Record<string, Category> = {
   sdk_error: 'unreachable',
   fatal_error: 'fatal',
 };
+const SERIOUS: Category[] = ['differ', 'missing', 'content', 'decrypt', 'signature', 'metadata', 'fatal', 'unreachable'];
+/** Results that can come from a passing network problem: the node is checked once more. */
+const TRANSIENT = new Set(['sdk_error', 'http_error', 'content_download_error']);
 
 const n = (x: number, one: string, many: string) => `${x.toLocaleString('en')} ${x === 1 ? one : many}`;
 
@@ -131,82 +385,502 @@ export function describeCounts(c: Partial<Record<Category, number>>): string[] {
   if (c.metadata) out.push(`${n(c.metadata, 'file has', 'files have')} damaged or missing checksum metadata.`);
   if (c.unreachable) out.push(`Proton could not be reached for ${n(c.unreachable, 'item', 'items')}. Check again later.`);
   if (c.fatal) out.push('The check stopped early. Details are in the diagnostics export.');
-  if (c.extra) out.push(`${n(c.extra, 'item', 'items')} on Drive ${c.extra === 1 ? 'is' : 'are'} not in the backup record (for example files excluded later). This is not an error.`);
+  if (c.extra)
+    out.push(`${n(c.extra, 'item', 'items')} on Drive ${c.extra === 1 ? 'is' : 'are'} not in the backup record (for example files excluded later). This is not an error.`);
   return out;
 }
 
-/** Start a check; one at a time for the whole app. */
-export function startCheck(setId: string, level: CheckLevel): { ok: true } | { ok: false; status: number; error: string } {
-  if (st.job) return { ok: false, status: 409, error: 'A check is already running. Try again when it finishes.' };
+interface Folder {
+  rel: string;
+  node_uid: string;
+  state: 'pending' | 'listed' | 'done';
+  after: string | null;
+  expected: number;
+  split: number;
+}
+
+type Tally = {
+  counts: Partial<Record<Category, number>>;
+  samples: Partial<Record<Category, string[]>>;
+};
+
+function tally(t: Tally, rs: VerifyTreeResult[], f: Folder) {
+  for (const r of rs) {
+    const cat = CATEGORY[r.type];
+    if (!cat) continue;
+    // Folders continued in "<name> · part N": which part holds a file is not
+    // recorded, so structure findings inside them are not meaningful.
+    if (f.split && (cat === 'missing' || cat === 'extra' || cat === 'differ')) continue;
+    if (cat === 'extra' && r.name && / · part \d+$/.test(r.name)) continue;
+    t.counts[cat] = (t.counts[cat] ?? 0) + 1;
+    const list = (t.samples[cat] ??= []);
+    if (list.length < 20 && r.name) list.push(f.rel ? `${f.rel}/${r.name}` : r.name);
+  }
+}
+
+function merge(job: Job, t: Tally) {
+  for (const [k, v] of Object.entries(t.counts) as [Category, number][]) job.counts[k] = (job.counts[k] ?? 0) + v;
+  for (const [k, v] of Object.entries(t.samples) as [Category, string[]][]) {
+    const list = (job.samples[k] ??= []);
+    for (const x of v) if (list.length < 20) list.push(x);
+  }
+}
+
+/* ---------------- start / stop / resume ---------------- */
+
+export type StartResult = { ok: true; resumed?: boolean } | { ok: false; status: number; error: string };
+
+/** Start a check, or continue this set's interrupted one. One at a time for the app. */
+export function startCheck(setId: string, level: CheckLevel): StartResult {
   const set = backupSets.get(setId);
   if (!set) return { ok: false, status: 404, error: 'not found' };
-  if (!set.folderUid) return { ok: false, status: 409, error: 'Run the set once first: there is nothing on Drive to check yet.' };
-  const job: Job = { setId, level, startedAt: Date.now(), progress: { loadedNodes: 0, checkedNodes: 0, allNodesLoaded: false }, ctrl: new AbortController() };
-  st.job = job;
-  void run(job, set.folderUid, set.targetSubfolder).finally(() => {
-    if (st.job === job) st.job = null;
+  if (st.live?.job.setId === setId)
+    return {
+      ok: false,
+      status: 409,
+      error: 'This set is already being checked.',
+    };
+  if (st.live)
+    return {
+      ok: false,
+      status: 409,
+      error: 'Another set is being checked. Start this one when it finishes.',
+    };
+  const other = persistedJob();
+  if (other && other.setId !== setId)
+    return {
+      ok: false,
+      status: 409,
+      error: 'The check of another set continues after the restart. Stop it first or wait until it finishes.',
+    };
+  if (other) {
+    launch(other, true);
+    return { ok: true, resumed: true };
+  }
+  if (!set.folderUid)
+    return {
+      ok: false,
+      status: 409,
+      error: 'Run the set once first: there is nothing on Drive to check yet.',
+    };
+  const total = subtree(setId)?.items ?? 1;
+  const job: Job = {
+    setId,
+    level,
+    startedAt: Date.now(),
+    total,
+    checked: 0,
+    counts: {},
+    samples: {},
+    requests: 0,
+    activeMs: 0,
+    resumed: 0,
+  };
+  const split = splitUids(setId);
+  tx(() => {
+    getDb().prepare('DELETE FROM drive_check_folders WHERE set_id = ?').run(setId);
+    getDb()
+      .prepare("INSERT INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, '', ?, 'pending', NULL, 1, ?)")
+      .run(setId, set.folderUid, split.has(set.folderUid!) ? 1 : 0);
+    meta.set(jobKey(setId), JSON.stringify(job));
   });
+  launch(job, false);
   return { ok: true };
 }
 
-async function run(job: Job, folderUid: string, subfolder: string) {
-  const counts: Partial<Record<Category, number>> = {};
-  const samples: Partial<Record<Category, string[]>> = {};
-  let requests = 0;
-  let error: string | undefined;
-  // Folders continued in "<name> · part N": which part holds a file is not recorded,
-  // so structure findings inside them are not meaningful.
-  const split = new Set<string>();
-  for (const p of catalog.partsSummary(job.setId)) {
-    const dir = catalog.getDir(job.setId, p.rel);
-    if (dir?.nodeUid) split.add(dir.nodeUid);
-    for (const x of catalog.parts(job.setId, p.rel)) split.add(x.nodeUid);
+/** Stop: the check ends now and keeps what it found as a stopped result. */
+export function cancelCheck(setId: string): boolean {
+  if (st.live?.job.setId === setId) {
+    st.live.ctrl.abort('user');
+    return true;
   }
-  try {
-    const rt = await runtime();
-    if (!rt.verifyTree) throw new Error('This build cannot check on Drive.');
-    const before = rt.requestStats().total;
-    try {
-      for await (const r of rt.verifyTree(folderUid, {
-        content: job.level === 'full' ? true : 'peakOnly',
-        expected: expectedTree(job.setId, subfolder),
-        signal: job.ctrl.signal,
-        onProgress: (p) => (job.progress = p),
-      })) {
-        const cat = classify(r, split);
-        if (!cat) continue;
-        counts[cat] = (counts[cat] ?? 0) + 1;
-        const list = (samples[cat] ??= []);
-        if (list.length < 20 && r.name) list.push(r.name);
-      }
-    } finally {
-      requests = rt.requestStats().total - before;
-    }
-  } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
+  const job = readJob(setId);
+  if (!job) return false;
+  finish(job, { cancelled: true });
+  return true;
+}
+
+/** Container stop: end the worker, keep the job for the next start. */
+export async function suspendChecks(waitMs = 5_000) {
+  const l = st.live;
+  if (!l) return;
+  l.ctrl.abort('shutdown');
+  await Promise.race([l.done, new Promise((r) => setTimeout(r, waitMs))]);
+}
+
+/** Scheduler tick: continue a check that a restart (or a lost session) interrupted. */
+export async function resumeChecks(): Promise<boolean> {
+  if (st.live) return false;
+  const job = persistedJob();
+  if (!job) return false;
+  if (!backupSets.get(job.setId)) {
+    dropJob(job.setId);
+    return false;
   }
-  const cancelled = job.ctrl.signal.aborted;
-  const serious = (['differ', 'missing', 'content', 'decrypt', 'signature', 'metadata', 'fatal'] as Category[]).some((c) => counts[c]);
+  const rt = await runtime().catch(() => null);
+  if (!rt?.hasSession()) return false;
+  if (st.live) return false;
+  launch(job, true);
+  return true;
+}
+
+function launch(job: Job, resumed: boolean) {
+  if (resumed) {
+    job.resumed++;
+    meta.set(jobKey(job.setId), JSON.stringify(job));
+  }
+  const live: Live = {
+    job,
+    ctrl: new AbortController(),
+    paused: null,
+    pausedSince: null,
+    pausedMs: 0,
+    base: { activeMs: job.activeMs, at: Date.now(), requests: job.requests },
+    done: Promise.resolve(),
+  };
+  st.live = live;
+  live.done = work(live)
+    .catch((e) => console.error('[drive-check]', e))
+    .finally(() => {
+      if (st.live === live) st.live = null;
+    });
+}
+
+function finish(job: Job, o: { cancelled?: boolean; error?: string }) {
+  const serious = SERIOUS.some((c) => job.counts[c]);
+  const done = !o.cancelled && !o.error;
+  const messages = o.error ? [`The check could not run: ${o.error.slice(0, 200)}`] : describeCounts(job.counts);
+  if (o.cancelled)
+    messages.unshift(`Stopped after ${job.checked.toLocaleString('en')} of ${Math.max(job.total, job.checked).toLocaleString('en')} items. Nothing is known about the rest.`);
   const result: CheckResult = {
     level: job.level,
     at: Date.now(),
-    ms: Date.now() - job.startedAt,
-    requests,
-    checkedNodes: job.progress.checkedNodes,
-    counts,
-    samples,
-    messages: error ? [`The check could not run: ${error.slice(0, 200)}`] : describeCounts(counts),
-    ok: !serious && !error && !cancelled,
-    ...(cancelled && { cancelled: true }),
-    ...(error && { error: error.slice(0, 200) }),
+    ms: job.activeMs,
+    requests: job.requests,
+    checkedNodes: job.checked,
+    total: job.total,
+    counts: job.counts,
+    samples: job.samples,
+    messages,
+    ok: done && !serious,
+    ...(o.cancelled && { cancelled: true }),
+    ...(o.error && { error: o.error.slice(0, 200) }),
+    ...(job.resumed && { resumed: job.resumed }),
   };
-  meta.set(key(job.setId), JSON.stringify(result));
+  tx(() => {
+    getDb().prepare('DELETE FROM drive_check_folders WHERE set_id = ?').run(job.setId);
+    meta.delete(jobKey(job.setId));
+    meta.set(resultKey(job.setId), JSON.stringify(result));
+  });
+  if (done) learnRate(job);
 }
 
-function classify(r: VerifyTreeResult, split: Set<string>): Category | null {
-  const cat = CATEGORY[r.type];
-  if (!cat) return null;
-  if ((cat === 'missing' || cat === 'extra' || cat === 'differ') && r.parentUid && split.has(r.parentUid)) return null;
-  if (cat === 'extra' && r.name && / · part \d+$/.test(r.name)) return null;
-  return cat;
+function splitUids(setId: string): Set<string> {
+  const split = new Set<string>();
+  for (const p of catalog.partsSummary(setId)) {
+    const dir = catalog.getDir(setId, p.rel);
+    if (dir?.nodeUid) split.add(dir.nodeUid);
+    for (const x of catalog.parts(setId, p.rel)) split.add(x.nodeUid);
+  }
+  return split;
 }
+
+/* ---------------- the worker ---------------- */
+
+class Stopped extends Error {}
+
+async function work(l: Live) {
+  const { job, ctrl } = l;
+  const signal = ctrl.signal;
+  const set = backupSets.get(job.setId);
+  if (!set) return dropJob(job.setId);
+  let session: CheckSession | null = null;
+  const rt = await runtime();
+  const reqAtStart = rt.requestStats().total;
+  const gone = () => signal.reason === 'deleted';
+  const save = () => {
+    if (gone()) return; // the set is deleted: write nothing back
+    job.activeMs = Math.max(0, activeMs(l));
+    job.requests = l.base.requests + (rt.requestStats().total - reqAtStart);
+    meta.set(jobKey(job.setId), JSON.stringify(job));
+  };
+  try {
+    if (!rt.openCheck) throw new Error('This build cannot check on Drive.');
+    session = rt.openCheck({
+      content: job.level === 'full' ? true : 'peakOnly',
+      signal,
+    });
+    const split = splitUids(job.setId);
+    const ctx: Ctx = {
+      l,
+      s: session,
+      set: { id: set.id, sub: set.targetSubfolder },
+      split,
+      save,
+      gone,
+      rt,
+      slots: { active: 0, waiting: [] },
+    };
+    for (;;) {
+      if (signal.aborted) throw new Stopped();
+      const rows = getDb()
+        .prepare("SELECT rel, node_uid, state, after, expected, split FROM drive_check_folders WHERE set_id = ? AND state != 'done' ORDER BY rel LIMIT ?")
+        .all(job.setId, FOLDER_PARALLEL) as unknown as Folder[];
+      if (!rows.length) break;
+      await Promise.all(rows.map((f) => folder(ctx, f)));
+    }
+    save();
+    finish(job, {});
+  } catch (e) {
+    const why = signal.reason;
+    if (why === 'deleted') return;
+    save();
+    if (why === 'user') return finish(job, { cancelled: true });
+    if (why === 'shutdown') return; // the job stays for the next start
+    if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') return; // continues after the next sign-in
+    if (e instanceof Stopped) return;
+    finish(job, { error: e instanceof Error ? e.message : String(e) });
+  } finally {
+    session?.dispose();
+  }
+}
+
+interface Ctx {
+  l: Live;
+  s: CheckSession;
+  set: { id: string; sub: string };
+  split: Set<string>;
+  save: () => void;
+  gone: () => boolean;
+  rt: {
+    requestStats(): { byStatus?: Record<string, number> };
+    hasSession(): boolean;
+  };
+  slots: { active: number; waiting: (() => void)[] };
+}
+
+const sortKey = (c: CheckNode) => (c.name != null ? `0${c.name}` : `1${c.uid}`);
+const childRel = (f: Folder, c: CheckNode) => {
+  const name = c.name ?? `#${c.uid}`;
+  return f.rel ? `${f.rel}/${name}` : name;
+};
+
+/** Pause while any set runs or Proton pushes back; returns when the check may start a node. */
+async function gate(ctx: Ctx) {
+  const l = ctx.l;
+  for (;;) {
+    if (l.ctrl.signal.aborted) throw new Stopped();
+    noteErrors(ctx);
+    const reason: PauseReason | null = anyBackupSetBusy() ? 'backup' : st.now() < st.backoff.until ? 'proton' : null;
+    if (!reason) {
+      if (l.pausedSince) {
+        l.pausedMs += Date.now() - l.pausedSince;
+        l.pausedSince = null;
+      }
+      l.paused = null;
+      return;
+    }
+    if (!l.pausedSince) l.pausedSince = Date.now();
+    l.paused = reason;
+    await st.sleep(1_000, l.ctrl.signal);
+  }
+}
+
+/** New 429 or 5xx answers since the last look: back off, then one node at a time for a while. */
+function noteErrors(ctx: Ctx) {
+  const by = ctx.rt.requestStats().byStatus ?? {};
+  let bad = 0;
+  for (const [code, v] of Object.entries(by)) if (code === '429' || code.startsWith('5')) bad += v;
+  const b = st.backoff;
+  const now = st.now();
+  if (b.seen >= 0 && bad > b.seen) {
+    b.ms = Math.min(BACKOFF_MAX, Math.max(BACKOFF_MIN, b.ms * 2));
+    b.until = now + b.ms;
+    b.slowUntil = b.until + SLOW_FOR;
+    b.lastBad = now;
+  } else if (b.ms && now - b.lastBad > SLOW_FOR * 2) {
+    b.ms = 0;
+  }
+  b.seen = bad;
+}
+
+async function slot(ctx: Ctx) {
+  for (;;) {
+    try {
+      await gate(ctx);
+    } catch (e) {
+      ctx.slots.waiting.shift()?.(); // pass the wake-up on, or the next waiter never leaves
+      throw e;
+    }
+    const limit = st.now() < st.backoff.slowUntil ? 1 : NODE_PARALLEL;
+    if (ctx.slots.active < limit) {
+      ctx.slots.active++;
+      return;
+    }
+    await new Promise<void>((r) => ctx.slots.waiting.push(r));
+  }
+}
+
+function free(ctx: Ctx) {
+  ctx.slots.active--;
+  ctx.slots.waiting.shift()?.();
+}
+
+/** A Drive call with retries: back-off on passing errors, Stop and sign-out end it. */
+async function retry<T>(ctx: Ctx, fn: () => Promise<T>): Promise<T> {
+  for (let i = 1; ; i++) {
+    await gate(ctx);
+    try {
+      return await fn();
+    } catch (e) {
+      if (ctx.l.ctrl.signal.aborted) throw new Stopped();
+      if (e instanceof DriveError && (e.code === 'UNAUTHENTICATED' || e.code === 'NOT_FOUND')) throw e;
+      if (i >= FOLDER_TRIES) throw e;
+      noteErrors(ctx);
+      await st.sleep(Math.min(60_000, 2_000 * 2 ** i), ctx.l.ctrl.signal);
+    }
+  }
+}
+
+async function folder(ctx: Ctx, f: Folder) {
+  const { l, s } = ctx;
+  const job = l.job;
+  const db = getDb();
+  let node: CheckNode;
+  let kids: CheckNode[];
+  try {
+    node = await retry(ctx, () => s.node(f.node_uid, l.ctrl.signal));
+    kids = await retry(ctx, () => s.children(node, l.ctrl.signal));
+  } catch (e) {
+    if (e instanceof Stopped || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
+    // Gone since it was listed (a backup moved or removed it), or unreachable after
+    // retries: the folder counts as one item Proton could not give us.
+    const t: Tally = { counts: {}, samples: {} };
+    tally(t, [{ type: 'sdk_error', name: f.rel || ctx.set.sub }], {
+      ...f,
+      rel: '',
+    });
+    if (ctx.gone()) return;
+    tx(() => {
+      merge(job, t);
+      db.prepare("UPDATE drive_check_folders SET state = 'done' WHERE set_id = ? AND rel = ?").run(job.setId, f.rel);
+      ctx.save();
+    });
+    return;
+  }
+  kids.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0));
+  const expected = f.expected ? expectedFolder(ctx.set.id, ctx.set.sub, f.rel) : undefined;
+  const byName = new Map((expected?.children ?? []).map((c) => [c.name, c]));
+
+  if (f.state === 'pending') {
+    // The listing step: missing and unexpected children, the subfolders to walk,
+    // and (for the set's folder) the folder node itself — one transaction.
+    const t: Tally = { counts: {}, samples: {} };
+    let checked = 0;
+    if (expected) tally(t, await s.compare(node, kids, expected), f);
+    if (f.rel === '') {
+      await slot(ctx);
+      try {
+        tally(t, await verifyOnce(ctx, node, undefined), f);
+        checked = 1;
+      } finally {
+        free(ctx);
+      }
+    }
+    if (ctx.gone()) throw new Stopped();
+    const ins = db.prepare("INSERT OR IGNORE INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?)");
+    tx(() => {
+      for (const c of kids) {
+        if (!c.folder) continue;
+        const part = c.name != null && / · part \d+$/.test(c.name);
+        const known = !!(expected && c.name != null && byName.get(c.name)?.children && !part);
+        ins.run(job.setId, childRel(f, c), c.uid, known ? 1 : 0, part || ctx.split.has(c.uid) ? 1 : 0);
+      }
+      merge(job, t);
+      job.checked += checked;
+      db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ?").run(job.setId, f.rel);
+      ctx.save();
+    });
+  }
+
+  // The children after the checkpoint, NODE_PARALLEL at a time (shared over folders).
+  const todo = f.after == null ? kids : kids.filter((c) => sortKey(c) > f.after!);
+  const results: (VerifyTreeResult[] | undefined)[] = new Array(todo.length);
+  let next = 0; // first child not yet committed
+  let lastCommit = Date.now();
+  const commit = (all: boolean) => {
+    let end = next;
+    while (end < todo.length && results[end]) end++;
+    if (end === next && !all) return;
+    if (!all && end - next < COMMIT_EVERY && Date.now() - lastCommit < COMMIT_MS) return;
+    const t: Tally = { counts: {}, samples: {} };
+    for (let i = next; i < end; i++) tally(t, results[i]!, f);
+    const after = end > 0 ? sortKey(todo[end - 1]) : f.after;
+    const finished = all && end === todo.length;
+    if (ctx.gone()) return;
+    tx(() => {
+      merge(job, t);
+      job.checked += end - next;
+      db.prepare('UPDATE drive_check_folders SET after = ?, state = ? WHERE set_id = ? AND rel = ?').run(after, finished ? 'done' : 'listed', job.setId, f.rel);
+      ctx.save();
+    });
+    for (let i = next; i < end; i++) results[i] = []; // keep memory small
+    next = end;
+    lastCommit = Date.now();
+  };
+  let failure: unknown = null;
+  await Promise.all(
+    todo.map(async (c, i) => {
+      if (failure) return;
+      try {
+        await slot(ctx);
+      } catch (e) {
+        failure ??= e;
+        return;
+      }
+      try {
+        if (failure) return;
+        results[i] = await verifyOnce(ctx, c, c.name != null ? byName.get(c.name) : undefined);
+        commit(false);
+      } catch (e) {
+        failure ??= e;
+      } finally {
+        free(ctx);
+      }
+    }),
+  );
+  try {
+    if (failure) {
+      commit(false);
+      throw failure;
+    }
+    commit(true);
+  } finally {
+    s.release([node, ...kids]);
+  }
+}
+
+/** Check one node; a result that may come from a passing network problem is checked once more. */
+async function verifyOnce(ctx: Ctx, c: CheckNode, expected: ExpectedNode | undefined): Promise<VerifyTreeResult[]> {
+  const first = await ctx.s.verify(c, expected, ctx.l.ctrl.signal);
+  if (ctx.l.ctrl.signal.aborted) throw new Stopped();
+  if (!first.some((r) => TRANSIENT.has(r.type))) return first;
+  noteErrors(ctx);
+  await gate(ctx);
+  const again = await ctx.s.verify(c, expected, ctx.l.ctrl.signal);
+  if (ctx.l.ctrl.signal.aborted) throw new Stopped();
+  // Signed out meanwhile: every node would fail the same way. Keep the job; it
+  // continues after the next sign-in instead of reporting the rest unreachable.
+  if (again.some((r) => TRANSIENT.has(r.type)) && !ctx.rt.hasSession()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+  return again;
+}
+
+/** For tests: replace the pause clock and the back-off clock, reset the back-off. */
+export function setCheckClockForTests(c: { sleep: (ms: number, signal: AbortSignal) => Promise<void>; now: () => number }) {
+  st.sleep = c.sleep;
+  st.now = c.now;
+  st.backoff = { until: 0, ms: 0, slowUntil: 0, lastBad: 0, seen: -1 };
+}
+
+/** For tests: the worker of the running check. */
+export const checkWorkerForTests = () => st.live?.done ?? null;

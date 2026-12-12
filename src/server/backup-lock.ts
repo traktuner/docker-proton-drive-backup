@@ -25,3 +25,8 @@ export function releaseBackupSet(id: string): void {
 export function isBackupSetBusy(id: string): boolean {
   return busyBackupSets.has(id);
 }
+
+/** Any set running, restoring or being edited ("Check on Drive" waits for these). */
+export function anyBackupSetBusy(): boolean {
+  return busyBackupSets.size > 0;
+}

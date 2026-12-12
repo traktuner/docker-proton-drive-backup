@@ -147,6 +147,15 @@ export const catalog = {
    * WAL frame) per file, the whole batch commits once. Callers MUST flush all
    * pending touches before stale() runs, or unflushed files would look stale.
    */
+  /**
+   * The current content of this Drive file changed outside a run (an earlier
+   * revision was restored): the next run must compare the local file with Drive
+   * again. An impossible size makes it "changed"; the run then adopts or uploads.
+   */
+  markNodeChanged(nodeUid: string): number {
+    return Number(stmt("UPDATE backup_catalog SET size = -1, sha1 = NULL WHERE node_uid = ? AND kind = 'file'").run(nodeUid).changes);
+  },
+
   touchMany(setId: string, rels: string[], seenAt: number): void {
     ensure();
     const s = stmt(SQL.touch);

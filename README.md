@@ -24,8 +24,9 @@ nothing. Rollback works too. See [docs/UPGRADE.md](docs/UPGRADE.md).
 ### Web password (optional)
 
 By default the web UI and the API have no login. Anyone who can reach the port
-can browse your local files, browse and trash Drive files, create and run
-backups, and sign the app out of Proton.
+can browse your local files, browse, download and trash Drive files, restore
+versions of Versioned sets, create and run backups, and sign the app out of
+Proton.
 
 To require a password, open **Settings → Security → Set a password**. One
 password protects the whole app; there are no user accounts. Or set
@@ -564,7 +565,9 @@ cookie or HTTP Basic auth.
 | POST | `/api/drive/folder` | Create a Drive folder |
 | POST | `/api/drive/trash` | Trash a Drive item; refuses a backup target or a folder that contains one |
 | POST | `/api/drive/refresh-cache` | Drop cached Drive listings |
-| GET | `/api/drive/revisions?path=` | Revisions of a Drive file |
+| GET | `/api/drive/revisions?path=` · `?node=` | Revisions of a Drive file ("Earlier revisions" in the Drive pane) |
+| GET | `/api/drive/revisions/download?revision=&name=` | Download one revision (decrypted, verified, streamed) |
+| POST | `/api/drive/revisions/restore` | Make an earlier revision current again `{ revision, node }` |
 | GET | `/api/drive/download?revision=` | Download a revision; disabled unless `PDB_ENABLE_DOWNLOAD=1` |
 | GET/POST | `/api/backup-sets` | List or create backup sets |
 | GET/PATCH/DELETE | `/api/backup-sets/:id` | Read, update or delete a set |

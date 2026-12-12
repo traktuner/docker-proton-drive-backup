@@ -128,6 +128,10 @@ export interface DriveService {
   revisions?(uid: string): Promise<{ uid: string; active: boolean; size: number | null; sha1: string | null; created: number }[]>;
   /** Download one revision to a local file, verified by the SDK. Returns bytes written. */
   download?(revisionUid: string, destPath: string): Promise<number>;
+  /** One revision, verified by the SDK, chunk by chunk (no temp file). Returns bytes. */
+  downloadRevision?(revisionUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+  /** Make an earlier revision the current one again (a new revision is not uploaded). */
+  restoreRevision?(revisionUid: string): Promise<void>;
 
   /* ---- Used by Versioned sets (src/server/archive). Optional so older fakes still type-check. ---- */
 

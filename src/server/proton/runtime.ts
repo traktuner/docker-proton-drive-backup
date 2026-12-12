@@ -988,6 +988,20 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
+    downloadRevision: (revisionUid, write, signal) =>
+      guard(async () => {
+        const dl = await sdk.getFileRevisionDownloader(revisionUid, signal);
+        let n = 0;
+        const sink = new WritableStream<Uint8Array>({
+          async write(chunk) {
+            await write(chunk);
+            n += chunk.byteLength;
+          },
+        });
+        await dl.downloadToStream(sink).completion();
+        return n;
+      }),
+    restoreRevision: (revisionUid) => guard(async () => sdk.restoreRevision(revisionUid)),
     folderSize: (uid, signal) =>
       guard(async () => {
         const r = await sdk.getFolderSize(uid, signal);

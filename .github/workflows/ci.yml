@@ -43,7 +43,10 @@ jobs:
       - name: Typecheck (app + SDK boundary against the pinned SDK)
         run: npm run typecheck
 
-      - name: SDK pin consistency + unit/regression tests
+      - name: Fetch the pinned backup engine (restic, checksum from the Dockerfile)
+        run: echo "RESTIC_BIN=$(node scripts/fetch-restic.mjs)" >> "$GITHUB_ENV"
+
+      - name: SDK pin consistency + unit/regression tests (Versioned tests run the real restic)
         run: npm test
 
   deployment-smoke:

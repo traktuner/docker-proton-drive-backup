@@ -77,12 +77,35 @@ export function looksLikeAuthError(text: string | null | undefined): boolean {
 }
 
 // Routes that manage their own auth UI — never show the global banner there.
-const SELF_MANAGED = new Set(['/onboarding', '/']);
+const SELF_MANAGED = new Set(['/onboarding', '/', '/login']);
+
+/** The proxy answers 401 + `x-web-auth: required` once the web password session is gone. */
+export function needsWebSignIn(res: Response): boolean {
+  return res.status === 401 && res.headers.get('x-web-auth') === 'required';
+}
+
+// Every API call of the app goes through fetch: when the web password session ends
+// (expired, password changed elsewhere), go to the sign-in page and come back here
+// afterwards, instead of letting each component show its own error.
+let fetchGuarded = false;
+function guardFetchForWebSignIn() {
+  if (fetchGuarded || typeof window === 'undefined') return;
+  fetchGuarded = true;
+  const original = window.fetch.bind(window);
+  window.fetch = async (...args: Parameters<typeof fetch>) => {
+    const res = await original(...args);
+    if (needsWebSignIn(res) && window.location.pathname !== '/login') {
+      window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+    }
+    return res;
+  };
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const { toast } = useToast();
   const pathname = usePathname();
   const selfManaged = SELF_MANAGED.has(pathname);
+  useEffect(guardFetchForWebSignIn, []);
 
   const [status, setStatus] = useState<AuthStatus>('unknown');
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
@@ -101,7 +124,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       force = false,
     ): Promise<{ authenticated: boolean; loginState: string; signInUrl: string | null; error: string | null } | null> => {
       try {
-        const d = await fetch(`/api/auth/status${force ? '?force=1' : ''}`).then((r) => r.json());
+        const res = await fetch(`/api/auth/status${force ? '?force=1' : ''}`);
+        if (needsWebSignIn(res)) return null; // the fetch guard is on its way to /login
+        const d = await res.json();
         // The container was updated while this tab stayed open: its scripts are stale.
         if (d.build) {
           if (firstBuild.current === null) firstBuild.current = d.build;

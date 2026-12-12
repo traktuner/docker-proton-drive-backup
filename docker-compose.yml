@@ -108,6 +108,10 @@ services:
       # Proton API host — do not change.
       # - PROTON_DRIVE_BASE_URL=drive-api.proton.me
 
+      # Password for the web interface (optional). Easier: Settings → Security.
+      # If set here, it wins and cannot be changed in the UI.
+      # - WEB_PASSWORD=change-me
+
       # Repo used for the in-app "container update available?" check. Override if
       # you run a fork.
       # - GITHUB_REPO=traktuner/docker-proton-drive-backup
@@ -153,9 +157,10 @@ services:
     #   - PUID=1000
     #   - PGID=1000
     #
-    # The app has NO built-in authentication (see README → Security). If the host
-    # is not fully trusted, bind the published port to localhost and put an
-    # authenticating reverse proxy in front, e.g.:
+    # The web password (Settings → Security, or WEB_PASSWORD) is off by default
+    # (see README → Security). It does not add TLS: for access from outside your
+    # network, bind the published port to localhost and put a VPN or an HTTPS
+    # reverse proxy in front, e.g.:
     #   ports:
     #     - "127.0.0.1:3005:3000"
 

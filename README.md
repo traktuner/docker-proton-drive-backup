@@ -297,18 +297,18 @@ Open http://127.0.0.1:3005, sign in to Proton, open the Drive folder that holds
 `<name> (versioned)`, click **Import this backup**, give the recovery key or file,
 then open **Versions** and restore into `/restore`.
 
-**Second way: restic and rclone.** The data is a standard restic repository in
+**Second way: download and restic.** The data is a standard restic repository in
 `<name> (versioned)/backup data - do not modify/repo`, and the recovery key is its
-password. rclone's Proton Drive backend is unofficial and marked beta, so prefer
-the rescue mode. Always pass `--no-lock`, so nothing is written to the backup:
+password. Download that `repo` folder with Proton's own apps (the Drive web app
+or the desktop app), then run [restic](https://restic.net) on the local copy.
+`--no-lock` keeps restic from writing to it:
 
 ```bash
-rclone serve restic --addr 127.0.0.1:8000 \
-  "protondrive:<target folder>/<name> (versioned)/backup data - do not modify/repo"
-# second terminal:
-restic -r rest:http://127.0.0.1:8000/ --no-lock snapshots
-restic -r rest:http://127.0.0.1:8000/ --no-lock restore latest --target ./restored
+restic -r ./repo --no-lock snapshots
+restic -r ./repo --no-lock restore latest --target ./restored
 ```
+
+Third-party tools such as rclone may work but are not supported.
 
 If the repository's `config` or `keys/` file is lost on Drive, the recovery file
 holds copies of both.

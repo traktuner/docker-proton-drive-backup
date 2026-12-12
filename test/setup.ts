@@ -19,3 +19,12 @@ fs.mkdirSync(process.env.LOCAL_ROOT, { recursive: true });
 
 // Expose the temp root for tests that need to create fixture files.
 (globalThis as unknown as { __TEST_DIR__: string }).__TEST_DIR__ = dir;
+
+// The real restic binary for the Versioned-set tests (scripts/fetch-restic.mjs,
+// run by CI before `npm test`). RESTIC_BIN set by the caller wins.
+if (!process.env.RESTIC_BIN) {
+  const dockerfile = fs.readFileSync(path.join(process.cwd(), 'Dockerfile'), 'utf8');
+  const v = /ARG RESTIC_VERSION=(\S+)/.exec(dockerfile)?.[1];
+  const bin = path.join(process.cwd(), '.cache', 'restic', `restic-${v}`);
+  if (fs.existsSync(bin)) process.env.RESTIC_BIN = bin;
+}

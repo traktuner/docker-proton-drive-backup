@@ -123,6 +123,30 @@ export interface DriveService {
   revisions?(uid: string): Promise<{ uid: string; active: boolean; size: number | null; sha1: string | null; created: number }[]>;
   /** Download one revision to a local file, verified by the SDK. Returns bytes written. */
   download?(revisionUid: string, destPath: string): Promise<number>;
+
+  /* ---- Used by Versioned sets (src/server/archive). Optional so older fakes still type-check. ---- */
+
+  /** Delete trashed nodes permanently (they must be in the trash already). */
+  deleteNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Bring trashed nodes back to where they were. */
+  restoreNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Move nodes into another folder. */
+  moveNodes?(uids: string[], parentUid: string): Promise<NodeOpResult[]>;
+  /**
+   * The bytes [offset, offset + length) of the active revision of a file, through
+   * the SDK's seekable stream (not verified against the manifest signature; the
+   * caller verifies). Shorter only at the end of the file.
+   */
+  readRange?(nodeUid: string, offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** The whole active revision, verified by the SDK (block hashes, manifest), chunk by chunk. Returns bytes. */
+  downloadNode?(nodeUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+}
+
+export interface NodeOpResult {
+  uid: string;
+  ok: boolean;
+  error?: string;
+  code?: DriveErrorCode;
 }
 
 export interface AccountInfo {

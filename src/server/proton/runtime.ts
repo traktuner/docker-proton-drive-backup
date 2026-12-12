@@ -830,7 +830,89 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
+    deleteNodes: (uids) => guard(async () => nodeResults(sdk.deleteNodes(uids))),
+    restoreNodes: (uids) => guard(async () => nodeResults(sdk.restoreNodes(uids))),
+    moveNodes: (uids, parentUid) => guard(async () => nodeResults(sdk.moveNodes(uids, parentUid))),
+    readRange: (nodeUid, offset, length, signal) =>
+      guard(async () => {
+        // getFileDownloader takes one of the SDK's 5 download slots; it is given back
+        // only when the stream ends or is cancelled. Always cancel in finally.
+        const dl = await sdk.getFileDownloader(nodeUid, signal);
+        let stream: ReturnType<typeof dl.getSeekableStream>;
+        try {
+          stream = dl.getSeekableStream();
+        } catch (e) {
+          // No claimed block sizes (very old revision): read it whole, keep the range.
+          const out = new Uint8Array(length);
+          let pos = 0;
+          let got = 0;
+          const sink = new WritableStream<Uint8Array>({
+            write(chunk) {
+              const from = Math.max(offset - pos, 0);
+              const to = Math.min(chunk.byteLength, offset + length - pos);
+              if (to > from) {
+                out.set(chunk.subarray(from, to), got);
+                got += to - from;
+              }
+              pos += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          void e;
+          return out.subarray(0, got);
+        }
+        const reader = (stream as unknown as { reader?: ReadableStreamDefaultReader }).reader;
+        try {
+          await stream.seek(offset);
+          const parts: Uint8Array[] = [];
+          let got = 0;
+          while (got < length) {
+            const { value, done } = await stream.read(length - got);
+            if (value?.byteLength) {
+              parts.push(value);
+              got += value.byteLength;
+            }
+            if (done) break;
+          }
+          if (parts.length === 1) return parts[0];
+          const out = new Uint8Array(got);
+          let at = 0;
+          for (const p of parts) {
+            out.set(p, at);
+            at += p.byteLength;
+          }
+          return out;
+        } finally {
+          // The stream holds its own reader (locked), so cancel through it.
+          await (reader ? reader.cancel('done') : stream.cancel('done')).catch(() => {});
+        }
+      }),
+    downloadNode: (nodeUid, write, signal) =>
+      guard(async () => {
+        const dl = await sdk.getFileDownloader(nodeUid, signal);
+        let n = 0;
+        const sink = new WritableStream<Uint8Array>({
+          async write(chunk) {
+            await write(chunk);
+            n += chunk.byteLength;
+          },
+        });
+        await dl.downloadToStream(sink).completion();
+        return n;
+      }),
   };
+
+  async function nodeResults(it: AsyncIterable<{ uid: string; ok: boolean; error?: unknown }>) {
+    const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];
+    for await (const r of it) {
+      if (r.ok) out.push({ uid: r.uid, ok: true });
+      else {
+        const m = mapError(r.error);
+        out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+      }
+    }
+    return out;
+  }
 
   return {
     versions: {

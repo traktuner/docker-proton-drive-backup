@@ -405,13 +405,28 @@ uploaded, with the Proton Drive SDK's own checks:
 - **Full check**: the same, and every byte is downloaded and verified.
 
 The result is a short list in plain words ("12 files differ from the backup
-record", "3 items cannot be decrypted"). Items on Drive that the set did not
-upload (for example files excluded later) are listed but are not an error. One
-check runs at a time; it changes nothing and can run during a backup.
+record", "3 items cannot be decrypted") and stays on the set until the next
+check. Items on Drive that the set did not upload (for example files excluded
+later) are listed but are not an error. A check changes nothing.
 
-Both levels take about one second per file, because Proton's checks look at one
-item after the other: about 17 minutes for 1,000 files, and days for a set with
-hundreds of thousands of files. You can stop a check at any time.
+The check runs **in the background on the server**:
+
+- You can close the dialog or the browser. The set's row shows the progress
+  ("1,200 of 394,000 items · 5.2 items/s · about 21 h left") with **Stop check**.
+- **Backups and restores come first.** While any set runs or restores, the check
+  pauses and then continues. When Proton asks the app to slow down (429 or server
+  errors), the check pauses and then checks one item at a time for a while.
+- **After a restart** (container update, `docker stop`) the check continues where
+  it stopped, about a minute after the start. Until it is complete, it never shows
+  a result, so an interrupted check is never reported as "ok".
+- **Stop check** ends it and keeps what it found so far, with how far it got.
+- One set is checked at a time.
+
+How long it takes: the dialog shows an estimate before you start ("About 19 h
+for 394,000 items"). Above 10,000 items you confirm the start a second time. On
+the test account a quick check needed about 0.2 s per item with four items at a
+time (`PDB_CHECK_PARALLEL`, default 4, at most 8): about 3 minutes for 1,000
+files. A full check also downloads every byte.
 
 ## Test restore
 

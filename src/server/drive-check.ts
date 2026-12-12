@@ -233,7 +233,7 @@ interface Rates {
 }
 // Defaults from the live measurement with NODE_PARALLEL nodes at a time; replaced
 // by what this installation measures.
-const DEFAULT_RATES: Rates = { quick: 0.3, fullBps: 4_000_000 };
+const DEFAULT_RATES: Rates = { quick: 0.2, fullBps: 4_000_000 };
 
 function rates(): Rates {
   try {

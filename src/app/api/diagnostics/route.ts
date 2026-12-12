@@ -19,6 +19,8 @@ export async function GET() {
     gc: gcStats(),
     cpu: process.cpuUsage(),
     requests: rt.requestStats(),
+    // SDK telemetry: uploads, downloads, crypto throughput, decryption/verification errors.
+    sdkMetrics: rt.sdkMetrics?.() ?? null,
     caches: rt.cacheStats(),
     notices: rt.notices(),
     // Drive folders fully listed once (never listed again), per backup set.

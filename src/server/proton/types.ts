@@ -225,6 +225,8 @@ export interface ProtonRuntime {
   notices(): UpdateNotice[];
   /** Proton API requests since start, by method + endpoint (ids masked). */
   requestStats(): { total: number; byEndpoint: Record<string, number>; byStatus?: Record<string, number> };
+  /** The SDK's telemetry metrics, aggregated (uploads, downloads, crypto, errors). */
+  sdkMetrics?(): Record<string, unknown>;
   dispose(): Promise<void>;
 }
 

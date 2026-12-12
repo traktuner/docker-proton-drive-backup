@@ -449,6 +449,98 @@ function semaphore(n: number) {
 }
 
 /* ------------------------------------------------------------------------ */
+/* SDK telemetry metrics (diagnostics)                                       */
+/* ------------------------------------------------------------------------ */
+
+type Counts = Record<string, number>;
+const bump = (c: Counts, k: string, n = 1) => {
+  // Bounded: categories come from the SDK's fixed enums; anything else is "other".
+  const key = Object.keys(c).length < 24 || k in c ? k : 'other';
+  c[key] = (c[key] ?? 0) + n;
+};
+
+/**
+ * The SDK's metric events, aggregated in fixed-size counters (no per-file data):
+ * uploads, downloads, content encryption/decryption throughput, decryption and
+ * verification errors, API retries. Shown in the diagnostics export.
+ */
+export class SdkMetrics {
+  since = Date.now();
+  upload = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  download = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  crypto = { encryption: { count: 0, bytes: 0, ms: 0 }, decryption: { count: 0, bytes: 0, ms: 0 } };
+  decryptionErrors: Counts = {};
+  verificationErrors: Counts = {};
+  blockVerification = { errors: 0, retryHelped: 0 };
+  apiRetries = { succeeded: 0, failedAttempts: 0 };
+  longWaits = 0;
+
+  onEvent(m: { event?: Record<string, unknown> }) {
+    const e = m?.event ?? {};
+    switch (e.eventName) {
+      case 'upload':
+        this.upload.count++;
+        this.upload.bytes += Number(e.uploadedSize ?? 0);
+        if (e.error) {
+          this.upload.failed++;
+          bump(this.upload.errors, String(e.error));
+        }
+        break;
+      case 'download':
+        this.download.count++;
+        this.download.bytes += Number(e.downloadedSize ?? 0);
+        if (e.error) {
+          this.download.failed++;
+          bump(this.download.errors, String(e.error));
+        }
+        break;
+      case 'performance': {
+        const t = e.type === 'content_encryption' ? this.crypto.encryption : this.crypto.decryption;
+        t.count++;
+        t.bytes += Number(e.bytesProcessed ?? 0);
+        t.ms += Number(e.milliseconds ?? 0);
+        break;
+      }
+      case 'decryptionError':
+        bump(this.decryptionErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'verificationError':
+        bump(this.verificationErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'blockVerificationError':
+        this.blockVerification.errors++;
+        if (e.retryHelped) this.blockVerification.retryHelped++;
+        break;
+      case 'apiRetrySucceeded':
+        this.apiRetries.succeeded++;
+        this.apiRetries.failedAttempts += Number(e.failedAttempts ?? 0);
+        break;
+      case 'debounceLongWait':
+        this.longWaits++;
+        break;
+    }
+  }
+
+  snapshot() {
+    const mbps = (t: { bytes: number; ms: number }) => (t.ms > 0 ? Math.round((t.bytes / 1e6 / (t.ms / 1000)) * 10) / 10 : null);
+    return {
+      since: this.since,
+      upload: { ...this.upload, errors: { ...this.upload.errors } },
+      download: { ...this.download, errors: { ...this.download.errors } },
+      crypto: {
+        encryption: { ...this.crypto.encryption, MBps: mbps(this.crypto.encryption) },
+        decryption: { ...this.crypto.decryption, MBps: mbps(this.crypto.decryption) },
+      },
+      decryptionErrors: { ...this.decryptionErrors },
+      verificationErrors: { ...this.verificationErrors },
+      blockVerification: { ...this.blockVerification },
+      apiRetries: { ...this.apiRetries },
+      longWaits: this.longWaits,
+    };
+  }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Feature flags: the SDK's small-file upload                               */
 /* ------------------------------------------------------------------------ */
 
@@ -602,6 +694,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   // The SDK's default telemetry prints every API request (INFO) and every metric to
   // the console: tens of thousands of lines per run. Route it through our logger
   // instead: warnings and errors always, the rest only with PDB_DEBUG.
+  const metrics = new SdkMetrics();
   const telemetry = new Telemetry({
     logFilter: new LogFilter({ globalLevel: process.env.PDB_DEBUG ? LogLevel.DEBUG : LogLevel.WARNING }),
     logHandlers: [
@@ -613,7 +706,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         },
       },
     ],
-    metricHandlers: [{ onEvent: (m: { event: { eventName?: string } }) => log('debug', `metric ${m.event?.eventName ?? ''}`) }],
+    metricHandlers: [
+      {
+        onEvent: (m: { event: Record<string, unknown> }) => {
+          metrics.onEvent(m);
+          log('debug', `metric ${String(m.event?.eventName ?? '')}`);
+        },
+      },
+    ],
   } as never);
 
   const flags = new AppFeatureFlags();
@@ -1026,6 +1126,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     onSessionLost: (cb) => void lostCbs.add(cb),
     notices: () => [...notices],
     requestStats: () => ({ total: stats.total, byEndpoint: { ...stats.byEndpoint }, byStatus: { ...stats.byStatus } }),
+    sdkMetrics: () => metrics.snapshot(),
     async dispose() {
       loginAbort?.abort();
       stopEvents();

@@ -20,6 +20,11 @@ interface Info {
   productUsed: Record<string, number>;
   uploads: UploadsCfg;
   mirrorSafety: MirrorSafetyCfg;
+  sdkMetrics?: {
+    upload: { count: number; failed: number; bytes: number };
+    download: { count: number; failed: number; bytes: number };
+    crypto: { encryption: { MBps: number | null }; decryption: { MBps: number | null } };
+  } | null;
 }
 type UploadsCfg = UploadConfig;
 interface MirrorSafetyCfg {
@@ -478,6 +483,18 @@ export default function Settings() {
                   {tab === 'system' && (
                     <>
             <VersionedSystem />
+            {info?.sdkMetrics && (
+              <Section title="Transfers since start">
+                <Row label="Uploads">
+                  {`${info.sdkMetrics.upload.count.toLocaleString()} · ${formatBytes(info.sdkMetrics.upload.bytes)}${info.sdkMetrics.upload.failed ? ` · ${info.sdkMetrics.upload.failed} failed` : ''}`}
+                </Row>
+                <Row label="Downloads">
+                  {`${info.sdkMetrics.download.count.toLocaleString()} · ${formatBytes(info.sdkMetrics.download.bytes)}${info.sdkMetrics.download.failed ? ` · ${info.sdkMetrics.download.failed} failed` : ''}`}
+                </Row>
+                {info.sdkMetrics.crypto.encryption.MBps != null && <Row label="Encryption speed">{`${info.sdkMetrics.crypto.encryption.MBps} MB/s`}</Row>}
+                <p className="mt-1 text-xs text-[color:var(--muted)]">Details (error kinds, decryption) are in the diagnostics export (/api/diagnostics).</p>
+              </Section>
+            )}
             {/* Updates */}
             <Section title="Updates">
               <Row label="Proton Drive SDK">

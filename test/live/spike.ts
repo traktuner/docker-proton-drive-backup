@@ -116,30 +116,42 @@ async function trashQuota([mib = '64']: string[]) {
   out({ test: 'trash-quota', fileBytes: Number(mib) << 20, before, afterUpload, afterTrash, afterDelete, trashCounts: afterTrash - before > (Number(mib) << 20) / 2 });
 }
 
-/** Requests per upload: small files (lock/index/snapshot size) and one pack-size file. */
-async function smallUpload([count = '5', packMiB = '32']: string[]) {
+/**
+ * Requests per upload: `count` small files spread from 200 B to 100 KiB, then one
+ * pack-size file. PDB_SMALL_FILE_UPLOAD=0 measures the normal path; default is
+ * the SDK's small-file upload (one request).
+ */
+async function smallUpload([count = '20', packMiB = '32']: string[]) {
   const rt = await runtime();
   const d = await drive();
   const target = await ensureTarget();
-  const folder = await d.createFolder(target.uid, `small-${Date.now()}`);
+  const mode = process.env.PDB_SMALL_FILE_UPLOAD === '0' ? 'normal' : 'small';
+  const folder = await d.createFolder(target.uid, `small-${mode}-${Date.now()}`);
   const rows: Record<string, unknown>[] = [];
-  for (let i = 0; i < Number(count) + 1; i++) {
-    const size = i < Number(count) ? 200 + i * 300 : Number(packMiB) << 20;
+  const n = Number(count);
+  for (let i = 0; i < n + 1; i++) {
+    const size = i < n ? Math.round(200 + (i * (100 * 1024 - 200)) / Math.max(1, n - 1)) : Number(packMiB) << 20;
     const f = path.join(DIR, `small-${i}.bin`);
     fs.writeFileSync(f, randomBytes(size));
     const req0 = rt.requestStats();
     const t0 = Date.now();
-    await d.uploadNew(folder.uid, createHash('sha256').update(String(i) + Date.now()).digest('hex'), { abs: f, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
+    let error: string | null = null;
+    try {
+      await d.uploadNew(folder.uid, createHash('sha256').update(String(i) + Date.now()).digest('hex'), { abs: f, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
+    } catch (e) {
+      error = `${(e as { code?: string }).code ?? ''} ${(e as Error).message}`.slice(0, 200);
+    }
     const req1 = rt.requestStats();
     const by: Record<string, number> = {};
     for (const [k, v] of Object.entries(req1.byEndpoint)) if (v - (req0.byEndpoint[k] ?? 0) > 0) by[k] = v - (req0.byEndpoint[k] ?? 0);
-    rows.push({ size, ms: Date.now() - t0, requests: req1.total - req0.total, by });
+    const st: Record<string, number> = {};
+    for (const [k, v] of Object.entries(req1.byStatus ?? {})) if (v - (req0.byStatus?.[k] ?? 0) > 0) st[k] = v - (req0.byStatus?.[k] ?? 0);
+    rows.push({ size, ms: Date.now() - t0, requests: req1.total - req0.total, status: st, error, by });
   }
-  // delete permanently: trash + delete counts
   const req0 = rt.requestStats().total;
   await d.trash([folder.uid]);
   await d.deleteNodes!([folder.uid]);
-  out({ test: 'small-upload', rows, trashAndDeleteRequests: rt.requestStats().total - req0 });
+  out({ test: 'small-upload', mode, notices: rt.notices(), rows, trashAndDeleteRequests: rt.requestStats().total - req0 });
 }
 
 /** Generate incompressible test data: <GB> in files of <fileMiB>. */

@@ -10,7 +10,7 @@ import { repoCatalog } from '@/server/archive/catalog';
 import { versions } from '@/server/archive/versions';
 import { setDirs } from '@/server/archive/paths';
 import { prepareDraft, createFromDraft, importExisting, removeLocalState } from '@/server/archive/create';
-import { runArchive, setArchiveDepsForTests, recoveryFileFor, startArchiveRun, stopArchiveRun, archiveQueued, archiveRunning, stopAllArchiveRuns } from '@/server/archive/runner';
+import { runArchive, setArchiveDepsForTests, recoveryFileFor, startArchiveRun, stopArchiveRun, archiveQueueState, rearmQueued, archiveRunning, stopAllArchiveRuns } from '@/server/archive/runner';
 import { maintenanceDue } from '@/server/archive/view';
 import { startRestore, dumpPath } from '@/server/archive/restore';
 import { DriveRepo } from '@/server/archive/drive-repo';
@@ -60,7 +60,14 @@ describeRestic('Review fixes', () => {
     removeLocalState(first.id);
     const again = await newSet({ name: first.name });
     expect(again.folderName).toBe(first.folderName);
+    // Something missing there that a normal run would create (a type folder): still untouched.
+    const locks = drive.at(`${first.folderName}/backup data - do not modify/repo/locks`)!;
+    drive.nodes.delete(locks.uid);
+    const nodesBefore = drive.nodes.size;
+    const revsBefore = [...drive.nodes.values()].reduce((a, x) => a + (x.revisions?.length ?? 0), 0);
     await runArchive(again.id, 'backup');
+    expect(drive.nodes.size).toBe(nodesBefore);
+    expect([...drive.nodes.values()].reduce((a, x) => a + (x.revisions?.length ?? 0), 0)).toBe(revsBefore);
     const s = archiveSets.get(again.id)!;
     expect(s.lastMessage).toBe(MSG.existing);
     expect(s.folderUid).toBeNull();
@@ -208,9 +215,9 @@ describeRestic('Review fixes', () => {
     }
   }, 180_000);
 
-  it('a queued run can be stopped before it starts; Run again starts it after all', async () => {
+  it('a queued run can be stopped before it starts; it takes its slot; Run again re-arms it', async () => {
     const a = await newSet();
-    const b = await newSet({ name: `Fx${n}-b` });
+    const b = await newSet({ name: `Fx${n}-b`, schedule: 'daily', scheduleHour: 3 });
     const idle = async () => {
       for (let i = 0; i < 600 && (isBackupSetBusy(a.id) || isBackupSetBusy(b.id)); i++) await new Promise((r) => setTimeout(r, 50));
     };
@@ -221,24 +228,48 @@ describeRestic('Review fixes', () => {
     expect(startArchiveRun(a.id, 'backup')).toBe(true);
     await busyA();
     expect(startArchiveRun(b.id, 'backup')).toBe(true);
-    expect(archiveQueued(b.id)).toBe(true);
+    expect(archiveQueueState(b.id)).toBe('queued');
     expect(stopArchiveRun(b.id)).toBe(true);
-    expect(archiveQueued(b.id)).toBe(false);
+    expect(archiveQueueState(b.id)).toBe('stopped');
+    expect(rearmQueued(b.id, 'maintenance')).toBe(false); // only the same kind
+    expect(startArchiveRun(b.id, 'maintenance')).toBe(false); // the scheduler cannot re-arm it
     await idle();
+    expect(archiveQueueState(b.id)).toBeNull();
     expect(versions.count(b.id)).toBe(0);
-    expect(archiveSets.get(b.id)!.lastStatus).not.toBe('running');
-    // Stopped, then Run again while still queued: it runs.
+    const sb = archiveSets.get(b.id)!;
+    expect(sb.lastStatus).toBe('cancelled');
+    expect(sb.lastRunAt).not.toBeNull(); // the slot is taken: not queued again at the next tick
+    // Stopped, then Run again while still waiting: it runs.
     writeTree(src, { 'q.txt': 'again' });
     expect(startArchiveRun(a.id, 'backup')).toBe(true);
     await busyA();
     expect(startArchiveRun(b.id, 'backup')).toBe(true);
     expect(stopArchiveRun(b.id)).toBe(true);
-    expect(startArchiveRun(b.id, 'backup')).toBe(true);
-    expect(archiveQueued(b.id)).toBe(true);
+    expect(rearmQueued(b.id, 'backup')).toBe(true);
+    expect(archiveQueueState(b.id)).toBe('queued');
     drive.uploadDelayMs = 0;
     await idle();
     expect(versions.count(b.id)).toBe(1);
   }, 180_000);
+
+  it('Stop between leaving the queue and the engine start ends the run, and leaves nothing behind', async () => {
+    const set = await newSet();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setArchiveDepsForTests({ drive: async () => drive, writeGate: async () => (await gate, null), requests: async () => drive.totalCalls });
+    const p = runArchive(set.id, 'backup');
+    for (let i = 0; i < 100 && !archiveRunning(set.id); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(archiveQueueState(set.id)).toBeNull();
+    expect(stopArchiveRun(set.id)).toBe(true); // reaches the running run, not a stale queue entry
+    release();
+    await p;
+    expect(archiveSets.get(set.id)!.lastStatus).toBe('cancelled');
+    expect(versions.count(set.id)).toBe(0);
+    expect(archiveQueueState(set.id)).toBeNull();
+    // The next run is a normal run.
+    await runArchive(set.id, 'backup');
+    expect(archiveSets.get(set.id)!.lastStatus).toBe('success');
+  }, 90_000);
 
   it('a download that finds a data block missing on Drive marks the set for repair', async () => {
     const set = await newSet({ protection: 'off' });
@@ -269,45 +300,69 @@ describeRestic('Review fixes', () => {
     expect(repoCatalog.list(set.id, 'locks')).toEqual([]);
   }, 90_000);
 
-  it('a forgotten version stays forgotten when its copy under parity/meta cannot be deleted', async () => {
+  it('a version is forgotten only together with its copy under parity/meta; it never comes back', async () => {
     const set = await newSet({ retention: { preset: 'custom', last: 1 } });
     await runArchive(set.id, 'backup');
     const first = versions.latest(set.id)!.snapshotId;
     const metaKey = `snapshots/${first}`;
+    const snapUid = repoCatalog.get(set.id, 'snapshots', first)!.nodeUid!;
     const metaUid = repoCatalog.get(set.id, 'meta' as FileType, metaKey)!.nodeUid!;
+    // The copy's delete fails twice (restic tries the DELETE again), then works.
+    const order: string[] = [];
+    let fails = 2;
     const orig = drive.trash.bind(drive);
     drive.trash = async (uids) => {
-      if (uids.includes(metaUid)) throw new DriveError('SERVER', 'unavailable');
+      if (uids.includes(metaUid) && fails-- > 0) {
+        expect(drive.nodes.get(snapUid)!.trashed).toBe(false); // the version is untouched while its copy stays
+        throw new DriveError('INVALID_NAME', 'refused');
+      }
+      for (const u of uids) if (u === metaUid || u === snapUid) order.push(u === metaUid ? 'copy' : 'version');
       return orig(uids);
     };
-    process.env.PDB_ARCHIVE_HOLD_MS = '50';
     writeTree(src, { 'f.txt': 'newer' });
     await runArchive(set.id, 'backup');
-    expect(archiveSets.get(set.id)!.lastStatus, archiveSets.get(set.id)!.lastMessage!).toBe('success');
-    expect(versions.count(set.id)).toBe(1);
-    expect(repoCatalog.get(set.id, 'meta' as FileType, metaKey)!.state).toBe('retired');
     drive.trash = orig;
-    delete process.env.PDB_ARCHIVE_HOLD_MS;
-    await runArchive(set.id, 'prepare'); // the cold-start step puts lost versions back; not this one
+    expect(archiveSets.get(set.id)!.lastStatus, archiveSets.get(set.id)!.lastMessage!).toBe('success');
+    expect(fails).toBe(-1); // it failed twice, then worked
+    expect(order).toEqual(['copy', 'version']);
     expect(versions.count(set.id)).toBe(1);
-    expect(repoCatalog.get(set.id, 'meta' as FileType, metaKey)).toBeNull(); // deleted at the run's end
-    expect(!drive.nodes.has(metaUid) || drive.nodes.get(metaUid)!.trashed).toBe(true);
+    expect(repoCatalog.get(set.id, 'meta' as FileType, metaKey)).toBeNull();
+    // A cold start (catalog rebuilt from Drive) does not bring it back.
+    repoCatalog.clear(set.id);
+    const s0 = archiveSets.get(set.id)!;
+    const { catalogComplete: _done, ...layout } = s0.layout;
+    archiveSets.setLayout(set.id, layout, s0.folderUid);
+    await runArchive(set.id, 'prepare');
+    expect(versions.count(set.id)).toBe(1);
+  }, 180_000);
+
+  it('repair never deletes a damaged block it cannot rebuild', async () => {
+    const set = await newSet({ protection: 'off' });
+    await runArchive(set.id, 'backup');
+    const victim = repoCatalog.list(set.id, 'data').sort((a, b) => b.size - a.size)[0];
+    drive.corrupt.add(drive.nodes.get(victim.nodeUid!)!.name);
+    await runArchive(set.id, 'verify');
+    expect(repoCatalog.get(set.id, 'data', victim.name)!.state).toBe('check');
+    await runArchive(set.id, 'repair');
+    expect(archiveSets.get(set.id)!.state).toBe('needs-repair');
+    expect(drive.nodes.has(victim.nodeUid!) && !drive.nodes.get(victim.nodeUid!)!.trashed).toBe(true); // still on Drive
   }, 120_000);
 
-  it('maintenance removes a data block that reached Drive but was never recorded', async () => {
+  it('maintenance never deletes a data block the catalog does not know (older /data, another installation)', async () => {
     const set = await newSet();
     await runArchive(set.id, 'backup');
     const f = repoCatalog.list(set.id, 'data')[0];
-    const orphan = f.name.slice(0, 2) + 'e'.repeat(62);
-    const tmp = path.join(testDir(), `orphan-${n}`);
+    // A block another installation (or this one, before /data was restored from an
+    // older copy) uploaded: on Drive, unknown to this catalog.
+    const foreign = f.name.slice(0, 2) + 'e'.repeat(62);
+    const tmp = path.join(testDir(), `foreign-${n}`);
     fs.writeFileSync(tmp, noise(1 << 20, 99));
-    const up = await drive.uploadNew(f.parentUid!, orphan, { abs: tmp, size: 1 << 20, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
+    const up = await drive.uploadNew(f.parentUid!, foreign, { abs: tmp, size: 1 << 20, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
     await runArchive(set.id, 'maintenance');
     const s = archiveSets.get(set.id)!;
     expect(s.lastStatus, s.lastMessage!).toBe('success');
-    expect(repoCatalog.get(set.id, 'data', orphan)).toBeNull();
-    expect(!drive.nodes.has(up.nodeUid) || drive.nodes.get(up.nodeUid)!.trashed).toBe(true);
-    expect(drive.nodes.has(f.nodeUid!)).toBe(true); // recorded blocks stay
+    expect(repoCatalog.get(set.id, 'data', foreign)).toBeNull();
+    expect(drive.nodes.has(up.nodeUid) && !drive.nodes.get(up.nodeUid)!.trashed).toBe(true);
   }, 120_000);
 
   it('import keeps the key copy setting as on Drive; parity/meta copies bring back a lost version', async () => {

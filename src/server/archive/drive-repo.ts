@@ -274,6 +274,31 @@ export class DriveRepo {
     return this.folderUid;
   }
 
+  /**
+   * The repository config already in the set folder, read without creating or
+   * changing anything (a new set must not touch a folder that holds another backup).
+   * Null when there is none.
+   */
+  async peekConfig(signal?: AbortSignal): Promise<Buffer | null> {
+    const d = this.o.drive;
+    if (!this.folderUid || !d.downloadNode) return null;
+    const child = async (parent: string, name: string) => {
+      let hit: RemoteNode | null = null;
+      await this.hold('list', async () => {
+        hit = null;
+        for await (const c of d.children(parent, signal)) if (c.name === name && !c.trashed) hit = c;
+      });
+      return hit as RemoteNode | null;
+    };
+    const bd = await child(this.folderUid, DATA_FOLDER);
+    const repo = bd && (await child(bd.uid, 'repo'));
+    const cfg = repo && (await child(repo.uid, 'config'));
+    if (!cfg) return null;
+    const chunks: Buffer[] = [];
+    await this.hold('read config', () => d.downloadNode!(cfg.uid, async (c) => void chunks.push(Buffer.from(c))));
+    return Buffer.concat(chunks);
+  }
+
   private static readonly TREE: Record<string, [string, string]> = {
     bd: ['set', DATA_FOLDER],
     repo: ['bd', 'repo'],
@@ -470,32 +495,13 @@ export class DriveRepo {
     repoCatalog.put(this.setId, { type: 'meta' as FileType, name: key, size: fs.statSync(/*turbopackIgnore: true*/ file).size, nodeUid: uid, parentUid: this.layout[folder] ?? null });
   }
 
-  /**
-   * The original is deleted on purpose (restic forgot the version): its copy must
-   * never be put back. Called before the original goes, so a crash in between or a
-   * failed delete of the copy cannot bring a forgotten version back.
-   */
-  retireMetaCopy(type: FileType, name: string): void {
-    const key = `${type}/${name}`;
-    if (repoCatalog.get(this.setId, 'meta' as FileType, key)) repoCatalog.setState(this.setId, 'meta' as FileType, key, 'retired');
-  }
-
   async dropMetaCopy(type: FileType, name: string): Promise<void> {
-    this.retireMetaCopy(type, name);
     const row = repoCatalog.get(this.setId, 'meta' as FileType, `${type}/${name}`);
     if (!row) return;
     if (row.nodeUid) await this.trashAndDelete([row.nodeUid]);
     repoCatalog.remove(this.setId, 'meta' as FileType, row.name);
   }
 
-  /** Copies whose delete failed earlier: try again (every run's end). */
-  async flushMetaCopies(): Promise<number> {
-    const rows = repoCatalog.byState(this.setId, 'retired').filter((f) => (f.type as string) === 'meta');
-    const uids = rows.map((r) => r.nodeUid).filter((u): u is string => !!u);
-    if (uids.length) await this.trashAndDelete(uids);
-    for (const r of rows) repoCatalog.remove(this.setId, r.type, r.name);
-    return rows.length;
-  }
 
   /** The meta copy of a lost small file, verified against its name; null when none. */
   async readMetaCopy(type: FileType, name: string): Promise<Buffer | null> {

@@ -1,5 +1,5 @@
 import { archiveSets } from './sets';
-import { runArchive, startArchiveRun, yieldMaintenance, archiveRunning } from './runner';
+import { runArchive, startArchiveRun, yieldMaintenance, archiveRunning, archiveShuttingDown } from './runner';
 import { backupDue, maintenanceDue } from './view';
 import { cleanupDrafts } from './create';
 
@@ -14,6 +14,7 @@ export function reconcileArchiveInterrupted(): void {
 }
 
 export async function archiveTick(now = new Date()): Promise<void> {
+  if (archiveShuttingDown()) return;
   const sets = archiveSets.all();
   const dueBackups = sets.filter((s) => backupDue(s, now));
   if (dueBackups.length) yieldMaintenance();

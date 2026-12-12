@@ -9,6 +9,7 @@ import { backupArgs, finish, engine } from './runner';
 import { outcomeOf } from './errors';
 import { setDirs } from './paths';
 import { HttpError } from './drive-repo';
+import { parity } from './parity-hooks';
 import { createHash } from 'node:crypto';
 
 /** Download a data block whole (SDK-verified) and check its SHA-256 against its name. */
@@ -88,11 +89,19 @@ export async function repair(
         if (await readsBack(s, cur, signal)) {
           repoCatalog.setState(id, 'data', cur.name, 'ok');
         } else {
-          // Still damaged: remove it, then rebuild it from the extra protection.
-          if (cur.nodeUid) await s.repo.trashAndDelete([cur.nodeUid]);
-          repoCatalog.setNode(id, 'data', cur.name, null, cur.parentUid);
-          repoCatalog.setState(id, 'data', cur.name, 'missing');
-          cur = await s.repo.locate({ ...cur, nodeUid: null, state: 'missing' });
+          // Still damaged: rebuild it from the extra protection into the spool first
+          // (checked against its name). Only a good copy replaces the damaged one;
+          // without one the damaged block stays (restic may still read parts of it).
+          const fresh = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `rebuilt-${cur.name}`);
+          try {
+            if (!(await parity.rebuild(id, s.repo, cur, fresh))) throw new HttpError(404, `data/${cur.name}: damaged, not rebuildable`, 'GONE');
+            if (cur.nodeUid) await s.repo.trashAndDelete([cur.nodeUid]);
+            repoCatalog.setNode(id, 'data', cur.name, null, cur.parentUid);
+            await s.repo.upload('data', cur.name, fresh, cur.size);
+            repoCatalog.setState(id, 'data', cur.name, 'ok');
+          } finally {
+            fs.rmSync(/*turbopackIgnore: true*/ fresh, { force: true });
+          }
         }
       } else if (cur.state === 'check') repoCatalog.setState(id, cur.type, cur.name, 'ok');
       fixed++;

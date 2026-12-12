@@ -216,7 +216,9 @@ usual, then:
 - **Keep versions**: Recommended (7 daily, 4 weekly, 12 monthly, 3 yearly), every
   version, or your own rule.
 - **Extra protection**: Off, Standard (any 2 of 16 lost data blocks can be rebuilt,
-  about 13 % more space) or High (any 4 of 16, about 25 %).
+  about 13 % more space) or High (any 4 of 16, about 25 %). Choose it when you
+  create the set: switched on later, it covers new data at once, but data already
+  stored only at about 4 GB per weekly maintenance.
 
 Before the set is created, the app shows its **recovery key**. Without it nobody
 can restore the backup, not even you. Copy it or download the recovery file (key

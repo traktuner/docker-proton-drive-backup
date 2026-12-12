@@ -30,7 +30,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
   const delBtn = useRef<HTMLButtonElement>(null);
   const verBtn = useRef<HTMLButtonElement>(null);
   const running = s.lastStatus === 'running';
-  const queued = !running && s.queued;
+  const queued = !running && s.queue === 'queued';
   const repairOpen = s.state === 'needs-repair';
   const chip = stateChip(s);
   const fig = figures(s);
@@ -70,7 +70,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
                     : { color: 'var(--text-weak)', background: 'rgb(255 255 255 / 0.05)' }
             }
           >
-            {queued ? 'queued' : s.lastStatus === 'cancelled' ? 'stopped' : s.lastStatus}
+            {queued ? 'queued' : s.queue === 'stopped' || s.lastStatus === 'cancelled' ? 'stopped' : s.lastStatus}
           </span>
           {chip.chip && (
             <span className="mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-xs" style={{ color: `var(${chip.signal})`, background: `color-mix(in srgb, var(${chip.signal}) 15%, transparent)` }}>

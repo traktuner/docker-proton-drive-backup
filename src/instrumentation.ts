@@ -14,7 +14,7 @@ export async function register() {
     if (process.env.NEXT_MANUAL_SIG_HANDLE) {
       let stopping = false;
       const onSignal = (sig: 'SIGTERM' | 'SIGINT') => {
-        if (stopping) return;
+        if (stopping) process.exit(sig === 'SIGINT' ? 130 : 143); // a second signal: at once
         stopping = true;
         void import('./server/archive/runner')
           .then(({ stopAllArchiveRuns }) => stopAllArchiveRuns(25_000))

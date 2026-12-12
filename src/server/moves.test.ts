@@ -178,6 +178,21 @@ describe('moved or renamed locally', () => {
     expect(drive.nodes.get(a.uid)!.trashed).toBe(false);
   });
 
+  it('Mirror: a move that fails and an upload that meets an expired session: nothing is trashed, the run says so', async () => {
+    write('a.bin', big(41));
+    for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    const a = drive.at(remote(spec, 'a.bin'))!;
+    move('a.bin', 'x/b.bin');
+    drive.faults.push({ op: 'moveNodes', code: 'INVALID_NAME', times: 5 });
+    drive.faults.push({ op: 'uploadNew', code: 'UNAUTHENTICATED', times: 5, match: (n) => n === 'b.bin' });
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/session expired/);
+    expect(drive.nodes.get(a.uid)!.trashed).toBe(false);
+  });
+
   it('a recorded file that is in the Drive trash is never moved: the new file is uploaded', async () => {
     write('a.bin', big(41));
     for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);

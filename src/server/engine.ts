@@ -1757,6 +1757,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       if (deletionSkipped) {
         log(`Safety: ${deletionSkipped} — deletion skipped.`);
         await uploadPending();
+        if (sessionDead) return result(SESSION_EXPIRED_MSG);
       } else {
         const failedBefore = failedCount;
         if (pendingMoves.length) {
@@ -1768,6 +1769,9 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
           if (m.stopped) cancelled = true;
           for (const f of m.fallback) if (!cancelled) await schedule(() => processFile(f, 'new'));
           await Promise.allSettled([...inflight]);
+          // A fallback upload that met an expired session is not a failed upload, and
+          // its old copy must not be trashed either: stop here.
+          if (sessionDead) return result(SESSION_EXPIRED_MSG);
         }
         // A move fell back to an upload that failed: "gone locally" cannot be trusted
         // for its old copy, so nothing is deleted this run (as for any failed upload).
@@ -1787,6 +1791,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   // Not applied (no deletion step ran): upload them like new files, unless cancelled.
   if (pendingMoves.length && !cancelled) await uploadPending();
   pendingMoves.length = 0;
+  if (sessionDead) return result(SESSION_EXPIRED_MSG);
 
   // Remember how the sources looked, for the next run's mount check — but only after
   // a run that saw them intact (or a confirmed change), so an offline share can

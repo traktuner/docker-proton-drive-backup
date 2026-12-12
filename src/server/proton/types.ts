@@ -91,6 +91,11 @@ export interface UploadOptions {
   throttle?: (bytes: number) => Promise<void>;
   /** Replace an unfinished upload (draft) another client left under this name. */
   overrideDraft?: boolean;
+  /**
+   * SHA-1 the content must have (hex). The SDK checks what it uploaded and fails
+   * with INTEGRITY on a mismatch: the file changed between hashing and upload.
+   */
+  expectedSha1?: string;
 }
 
 export interface UploadResult {

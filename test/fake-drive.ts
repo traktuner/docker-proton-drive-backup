@@ -234,6 +234,8 @@ export class FakeDrive implements DriveService {
     if (o.throttle) await o.throttle(buf.length);
     o.onProgress?.(buf.length);
     if (buf.length !== file.size) throw new DriveError('INTEGRITY', 'size changed during upload');
+    if (o.expectedSha1 && createHash('sha1').update(buf).digest('hex') !== o.expectedSha1) throw new DriveError('INTEGRITY', 'content does not match the expected SHA-1');
+    this.sha1Pinned += o.expectedSha1 ? 1 : 0;
     return buf;
   }
 
@@ -345,6 +347,8 @@ export class FakeDrive implements DriveService {
     return buf;
   }
 
+  /** Uploads that carried an expected SHA-1. */
+  sha1Pinned = 0;
   /** Bytes read through readRange/downloadNode (download volume). */
   bytesDownloaded = 0;
 

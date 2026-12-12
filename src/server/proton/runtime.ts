@@ -749,6 +749,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       modificationTime: file.mtimeMs > 0 ? new Date(Math.round(file.mtimeMs)) : undefined,
       ...(additionalMetadata && { additionalMetadata }),
       ...(o.overrideDraft && { overrideExistingDraftByOtherClient: true }),
+      ...(o.expectedSha1 && { expectedSha1: o.expectedSha1 }),
     };
   };
 

@@ -236,3 +236,19 @@ describeRestic('Versioned runs on the fake Drive', () => {
     expect(repoCatalog.byState(set.id, 'retired')).toHaveLength(0);
   }, 90_000);
 });
+
+describeRestic('Versioned excludes', () => {
+  it('excludes ticked-off folders and name patterns', async () => {
+    writeTree(src, { 'skip/me.txt': 'no', 'keep/x.tmp': 'no', 'keep/y.txt': 'yes', '.hidden': 'no' });
+    const rel = path.basename(src);
+    const { set } = await newSet({ excludes: [`${rel}/skip`, `${rel}/skip/**`, '*.tmp'] });
+    await runArchive(set.id, 'backup');
+    const { ensureIndexed, listDir } = await import('@/server/archive/tree');
+    const snap = versions.latest(set.id)!.snapshotId;
+    await ensureIndexed(set.id, snap).promise;
+    const names = listDir(set.id, snap, `/${rel}`).map((e) => e.name);
+    expect(names).not.toContain('skip');
+    expect(names).not.toContain('.hidden');
+    expect(listDir(set.id, snap, `/${rel}/keep`).map((e) => e.name)).toEqual(['y.txt']);
+  }, 60_000);
+});

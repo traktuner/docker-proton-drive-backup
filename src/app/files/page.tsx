@@ -12,8 +12,12 @@ import { useToast } from '@/components/Toast';
 import { useAuth } from '@/components/AuthProvider';
 import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER } from '@/lib/schedule';
+import RecoveryKeyModal from '@/components/versioned/RecoveryKeyModal';
+import ImportVersioned from '@/components/versioned/ImportVersioned';
+import { KeepVersions, ExtraProtection } from '@/components/versioned/VersionedOptions';
+import type { Retention, Protection } from '@/server/archive/sets';
 
-type Mode = 'add' | 'backup' | 'mirror';
+type Mode = 'add' | 'backup' | 'mirror' | 'versioned';
 type Schedule = 'off' | 'hourly' | 'daily' | 'weekly';
 
 const MODE_INFO: Record<Mode, { label: string; desc: string }> = {
@@ -28,6 +32,10 @@ const MODE_INFO: Record<Mode, { label: string; desc: string }> = {
   mirror: {
     label: 'Mirror',
     desc: '⚠ Makes Drive match your source exactly: uploads new/changed files AND deletes files on Drive that you removed locally (only within the folders you back up).',
+  },
+  versioned: {
+    label: 'Versioned',
+    desc: 'Keeps earlier versions of your files and stores identical data only once. Saves space and upload time for many versions or duplicates. Files appear on Drive as encrypted data blocks, so you restore them with this app.',
   },
 };
 
@@ -102,6 +110,13 @@ export default function FilesPage() {
   const [subfolder, setSubfolder] = useState(''); // optional Drive folder override (else derived from name)
   const [skipThumbnails, setSkipThumbnails] = useState(false);
   const [includeHidden, setIncludeHidden] = useState(false);
+  const [retention, setRetention] = useState<Retention>({ preset: 'recommended' });
+  const [protection, setProtection] = useState<Protection>('standard');
+  const [keyDraft, setKeyDraft] = useState<{ draftId: string; key: string } | null>(null);
+  const [keyOnDrive, setKeyOnDrive] = useState(true);
+  const [importOpen, setImportOpen] = useState(false);
+  const createBtn = useRef<HTMLButtonElement>(null);
+  const importBtn = useRef<HTMLButtonElement>(null);
   const [creating, setCreating] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [localRoot, setLocalRoot] = useState('/sources');
@@ -364,9 +379,72 @@ export default function FilesPage() {
     }
   };
 
+  const resetForm = () => {
+    setName('');
+    setSubfolder('');
+    setRoots(new Set());
+    setExcluded(new Set());
+    setSkipThumbnails(false);
+    setRefreshKey((k) => k + 1);
+  };
+
+  /** Versioned: get a recovery key first (nothing is created until "Create set"). */
+  const startVersioned = async () => {
+    setCreating(true);
+    try {
+      const res = await fetch('/api/versioned-sets/draft', { method: 'POST' });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'Could not prepare the recovery key');
+      setKeyOnDrive(true);
+      setKeyDraft(d);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const createVersioned = async () => {
+    if (!keyDraft) return;
+    setCreating(true);
+    try {
+      const manual = excludes.split('\n').map((s) => s.trim()).filter(Boolean);
+      const res = await fetch('/api/versioned-sets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          draftId: keyDraft.draftId,
+          name,
+          sourcePaths: sources,
+          targetPath,
+          targetFolder: subfolder.trim() || undefined,
+          schedule,
+          scheduleHour: hour,
+          scheduleMinute: minute,
+          scheduleDow: dow,
+          excludes: [...manual, ...derivedExcludes([...roots], [...excluded])],
+          includeHidden,
+          retention,
+          protection,
+          keyOnDrive,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'Failed to create backup set');
+      toast(`Backup set “${name.trim()}” created`, 'success');
+      setKeyDraft(null);
+      resetForm();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const createSet = async () => {
     if (!name.trim()) return toast('Give the backup set a name', 'error');
     if (sources.length === 0) return toast('Select at least one folder on the left', 'error');
+    if (mode === 'versioned') return startVersioned();
     setCreating(true);
     try {
       const manual = excludes.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -410,7 +488,7 @@ export default function FilesPage() {
   // Preview of the set's top-level Drive folder (mirrors server sanitizeSegment).
   // An explicit subfolder override wins; otherwise it's derived from the set name.
   // eslint-disable-next-line no-control-regex
-  const previewFolder = sanitizeSegment(subfolder.trim() || name);
+  const previewFolder = sanitizeSegment(subfolder.trim() || name).replace(/ \(versioned\)$/i, '') + (mode === 'versioned' ? ' (versioned)' : '');
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -482,15 +560,25 @@ export default function FilesPage() {
               <a href="/api/config" download className="pbtn pbtn--ghost px-2.5 py-1.5 text-[0.8125rem]">
                 Export
               </a>
-              <label className="pbtn pbtn--ghost cursor-pointer px-2.5 py-1.5 text-[0.8125rem]">
-                Import
-                <input
-                  type="file"
-                  accept=".yaml,.yml,text/yaml"
-                  className="hidden"
-                  onChange={importConfig}
-                />
-              </label>
+              <details className="relative">
+                <summary className="pbtn pbtn--ghost cursor-pointer list-none px-2.5 py-1.5 text-[0.8125rem] [&::-webkit-details-marker]:hidden">Import</summary>
+                <div className="absolute right-0 z-20 mt-1 flex w-64 flex-col gap-1 rounded-lg border border-[color:var(--border)] bg-[color:var(--panel)] p-1.5" style={{ boxShadow: 'var(--shadow-lifted)' }}>
+                  <label className="cursor-pointer rounded-md px-2.5 py-1.5 text-left text-[0.8125rem] hover:bg-[color:var(--interaction-default-hover)]">
+                    Backup sets from a config file…
+                    <input type="file" accept=".yaml,.yml,text/yaml" className="hidden" onChange={importConfig} />
+                  </label>
+                  <button
+                    ref={importBtn}
+                    onClick={(e) => {
+                      (e.currentTarget.closest('details') as HTMLDetailsElement | null)?.removeAttribute('open');
+                      setImportOpen(true);
+                    }}
+                    className="rounded-md px-2.5 py-1.5 text-left text-[0.8125rem] hover:bg-[color:var(--interaction-default-hover)]"
+                  >
+                    Import existing versioned backup…
+                  </button>
+                </div>
+              </details>
             </div>
           </div>
           <div>
@@ -609,8 +697,8 @@ export default function FilesPage() {
               <label className="block text-xs font-medium uppercase tracking-wide text-[color:var(--muted)]">
                 Mode
               </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(['add', 'backup', 'mirror'] as Mode[]).map((m) => (
+              <div className="grid grid-cols-2 gap-2">
+                {(['add', 'backup', 'mirror', 'versioned'] as Mode[]).map((m) => (
                   <button
                     key={m}
                     onClick={() => setMode(m)}
@@ -626,10 +714,17 @@ export default function FilesPage() {
               </div>
               {/* Reserve the tallest description's height so switching modes
                   doesn't make the panel jump bigger/smaller. */}
-              <p className="min-h-[3.75rem] text-[0.8125rem] leading-relaxed text-[color:var(--muted)]">
+              <p className="min-h-[6rem] text-[0.8125rem] leading-relaxed text-[color:var(--muted)]">
                 {MODE_INFO[mode].desc}
               </p>
             </div>
+
+            {mode === 'versioned' && (
+              <>
+                <KeepVersions value={retention} onChange={setRetention} idPrefix="new" />
+                <ExtraProtection value={protection} onChange={setProtection} idPrefix="new" />
+              </>
+            )}
 
             {/* Schedule */}
             <div className="space-y-2">
@@ -735,7 +830,7 @@ export default function FilesPage() {
                 </details>
               )}
             </div>
-            <label className="flex cursor-pointer items-center gap-2 pl-[2px] text-[0.8125rem] text-[color:var(--muted)]">
+            {mode !== 'versioned' && <label className="flex cursor-pointer items-center gap-2 pl-[2px] text-[0.8125rem] text-[color:var(--muted)]">
               <input
                 type="checkbox"
                 checked={skipThumbnails}
@@ -743,7 +838,7 @@ export default function FilesPage() {
                 className="h-[1.1em] w-[1.1em] shrink-0 accent-[color:var(--accent)]"
               />
               Skip thumbnails on Drive (faster uploads, no previews)
-            </label>
+            </label>}
             <label className="flex cursor-pointer items-center gap-2 pl-[2px] text-[0.8125rem] text-[color:var(--muted)]">
               <input
                 type="checkbox"
@@ -753,9 +848,22 @@ export default function FilesPage() {
               />
               Include hidden files (dotfiles like .env, .config)
             </label>
-            <button onClick={createSet} disabled={creating} className="pbtn pbtn--solid w-full px-4 py-2.5 text-sm">
+            <button ref={createBtn} onClick={createSet} disabled={creating} className="pbtn pbtn--solid w-full px-4 py-2.5 text-sm">
               {creating ? 'Creating…' : 'Create backup set'}
             </button>
+            {keyDraft && (
+              <RecoveryKeyModal
+                open={!!keyDraft}
+                recoveryKey={keyDraft.key}
+                fileUrl={`/api/versioned-sets/draft/${keyDraft.draftId}/recovery-file?name=${encodeURIComponent(name.trim())}&target=${encodeURIComponent(targetPath)}`}
+                keyOnDrive={keyOnDrive}
+                onKeyOnDrive={setKeyOnDrive}
+                onCancel={() => setKeyDraft(null)}
+                onCreate={createVersioned}
+                busy={creating}
+                returnFocus={createBtn}
+              />
+            )}
           </div>
         </div>
           </div>
@@ -763,6 +871,7 @@ export default function FilesPage() {
         </main>
       )}
 
+      <ImportVersioned open={importOpen} onClose={() => setImportOpen(false)} onImported={() => setRefreshKey((k) => k + 1)} drivePath={targetPath} sources={sources} returnFocus={importBtn} />
       <Footer />
     </div>
   );

@@ -339,8 +339,8 @@ export class DriveRepo {
   /** Upload (or replace) a small app file in the set folder or below backup data. */
   private async putSmall(key: 'warn' | 'owner' | 'keyfile', folderKey: string, name: string, content: string): Promise<string> {
     const d = this.o.drive;
-    const tmp = path.join(this.o.dirs.spool, `.${key}-${process.pid}-${Date.now()}`);
-    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    const tmp = path.join(/*turbopackIgnore: true*/ this.o.dirs.spool, `.${key}-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(/*turbopackIgnore: true*/ tmp, content, { mode: 0o600 });
     try {
       const file = { abs: tmp, size: Buffer.byteLength(content), mtimeMs: Date.now() };
       const opts = { mediaType: name.endsWith('.json') ? 'application/json' : 'text/plain', thumbnails: false };
@@ -368,7 +368,7 @@ export class DriveRepo {
       this.saveLayout();
       return r.nodeUid;
     } finally {
-      fs.rmSync(tmp, { force: true });
+      fs.rmSync(/*turbopackIgnore: true*/ tmp, { force: true });
     }
   }
 
@@ -577,25 +577,25 @@ export class DriveRepo {
   }
 
   private metaPath(f: RepoFile) {
-    return path.join(this.o.dirs.meta, f.type, f.name);
+    return path.join(/*turbopackIgnore: true*/ this.o.dirs.meta, f.type, f.name);
   }
 
   /** Keep a local copy of a small file that was just uploaded (served without Proton). */
   keepMeta(type: FileType, name: string, spoolPath: string): void {
-    const dest = path.join(this.o.dirs.meta, type, name);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.renameSync(spoolPath, dest);
+    const dest = path.join(/*turbopackIgnore: true*/ this.o.dirs.meta, type, name);
+    fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(/*turbopackIgnore: true*/ dest), { recursive: true });
+    fs.renameSync(/*turbopackIgnore: true*/ spoolPath, dest);
   }
 
   dropMeta(type: FileType, name: string): void {
-    fs.rmSync(path.join(this.o.dirs.meta, type, name), { force: true });
+    fs.rmSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ this.o.dirs.meta, type, name), { force: true });
   }
 
   /** Whole small file (config, keys, snapshots, index, locks): local copy first. */
   async readSmall(f: RepoFile, signal?: AbortSignal): Promise<Buffer> {
     const p = this.metaPath(f);
     try {
-      const b = fs.readFileSync(p);
+      const b = fs.readFileSync(/*turbopackIgnore: true*/ p);
       if (b.length === f.size) return b;
     } catch {
       /* not cached */
@@ -618,9 +618,9 @@ export class DriveRepo {
       throw new HttpError(500, `${f.type}/${f.name}: content does not match its name`, 'INTEGRITY');
     }
     if (f.type !== 'locks') {
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(`${p}.tmp`, buf);
-      fs.renameSync(`${p}.tmp`, p);
+      fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(/*turbopackIgnore: true*/ p), { recursive: true });
+      fs.writeFileSync(/*turbopackIgnore: true*/ `${p}.tmp`, buf);
+      fs.renameSync(/*turbopackIgnore: true*/ `${p}.tmp`, p);
     }
     return buf;
   }
@@ -650,7 +650,7 @@ export class DriveRepo {
   }
 
   private blockPath(name: string, i: number) {
-    return path.join(this.o.dirs.blocks, name.slice(0, 2), `${name}.${i}`);
+    return path.join(/*turbopackIgnore: true*/ this.o.dirs.blocks, name.slice(0, 2), `${name}.${i}`);
   }
 
   private evictBlocks() {
@@ -662,7 +662,7 @@ export class DriveRepo {
     const files = this.listBlocks().sort((a, b) => a.atime - b.atime);
     for (const f of files) {
       if (this.blockBytes <= this.blockCap * 0.9) break;
-      fs.rmSync(f.path, { force: true });
+      fs.rmSync(/*turbopackIgnore: true*/ f.path, { force: true });
       this.blockBytes -= f.size;
     }
   }
@@ -671,22 +671,22 @@ export class DriveRepo {
     const out: { path: string; size: number; atime: number }[] = [];
     let dirs: string[] = [];
     try {
-      dirs = fs.readdirSync(this.o.dirs.blocks);
+      dirs = fs.readdirSync(/*turbopackIgnore: true*/ this.o.dirs.blocks);
     } catch {
       return out;
     }
     for (const d of dirs) {
-      const full = path.join(this.o.dirs.blocks, d);
+      const full = path.join(/*turbopackIgnore: true*/ this.o.dirs.blocks, d);
       let names: string[] = [];
       try {
-        names = fs.readdirSync(full);
+        names = fs.readdirSync(/*turbopackIgnore: true*/ full);
       } catch {
         continue;
       }
       for (const n of names) {
         try {
-          const st = fs.statSync(path.join(full, n));
-          out.push({ path: path.join(full, n), size: st.size, atime: st.mtimeMs });
+          const st = fs.statSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ full, n));
+          out.push({ path: path.join(/*turbopackIgnore: true*/ full, n), size: st.size, atime: st.mtimeMs });
         } catch {
           /* raced */
         }
@@ -700,10 +700,10 @@ export class DriveRepo {
     const p = this.blockPath(f.name, i);
     const want = Math.min(BLOCK, f.size - i * BLOCK);
     try {
-      const b = fs.readFileSync(p);
+      const b = fs.readFileSync(/*turbopackIgnore: true*/ p);
       if (b.length === want) {
         const now = new Date();
-        fs.utimesSync(p, now, now);
+        fs.utimesSync(/*turbopackIgnore: true*/ p, now, now);
         this.counters.blockHits++;
         return b;
       }
@@ -715,9 +715,9 @@ export class DriveRepo {
     this.counters.downloadBytes += want;
     const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     if (this.blockCap > 0) {
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(`${p}.tmp`, buf);
-      fs.renameSync(`${p}.tmp`, p);
+      fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(/*turbopackIgnore: true*/ p), { recursive: true });
+      fs.writeFileSync(/*turbopackIgnore: true*/ `${p}.tmp`, buf);
+      fs.renameSync(/*turbopackIgnore: true*/ `${p}.tmp`, p);
       if (this.blockBytes >= 0) this.blockBytes += want;
       this.evictBlocks();
     }

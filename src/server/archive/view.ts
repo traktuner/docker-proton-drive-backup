@@ -11,8 +11,8 @@ export const RESTORE_DIR = () => process.env.RESTORE_DIR || '/restore';
 
 export function restoreVolume(): boolean {
   try {
-    fs.accessSync(RESTORE_DIR(), fs.constants.W_OK);
-    return fs.statSync(RESTORE_DIR()).isDirectory();
+    fs.accessSync(/*turbopackIgnore: true*/ RESTORE_DIR(), fs.constants.W_OK);
+    return fs.statSync(/*turbopackIgnore: true*/ RESTORE_DIR()).isDirectory();
   } catch {
     return false;
   }

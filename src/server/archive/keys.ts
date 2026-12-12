@@ -46,11 +46,11 @@ export function normalizeRecoveryKey(input: string): string {
 }
 
 export function writePasswordFile(file: string, key: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(`${file}.tmp`, key, { mode: 0o600 });
-  fs.renameSync(`${file}.tmp`, file);
+  fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(/*turbopackIgnore: true*/ file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(/*turbopackIgnore: true*/ `${file}.tmp`, key, { mode: 0o600 });
+  fs.renameSync(/*turbopackIgnore: true*/ `${file}.tmp`, file);
   try {
-    fs.chmodSync(file, 0o600);
+    fs.chmodSync(/*turbopackIgnore: true*/ file, 0o600);
   } catch {
     /* chmod-less mounts */
   }
@@ -58,7 +58,7 @@ export function writePasswordFile(file: string, key: string): void {
 
 export function readPasswordFile(file: string): string | null {
   try {
-    return fs.readFileSync(file, 'utf8');
+    return fs.readFileSync(/*turbopackIgnore: true*/ file, 'utf8');
   } catch {
     return null;
   }
@@ -75,25 +75,25 @@ export interface InitFiles {
  * offered before the set exists.
  */
 export async function initLocal(dirs: SetDirs, key: string): Promise<InitFiles> {
-  fs.mkdirSync(dirs.root, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(/*turbopackIgnore: true*/ dirs.root, { recursive: true, mode: 0o700 });
   writePasswordFile(dirs.password, key);
-  const repo = path.join(dirs.init, 'repo');
-  fs.rmSync(dirs.init, { recursive: true, force: true });
-  fs.mkdirSync(dirs.init, { recursive: true });
+  const repo = path.join(/*turbopackIgnore: true*/ dirs.init, 'repo');
+  fs.rmSync(/*turbopackIgnore: true*/ dirs.init, { recursive: true, force: true });
+  fs.mkdirSync(/*turbopackIgnore: true*/ dirs.init, { recursive: true });
   const r = await runRestic(['init', '--repository-version', '2', '--json'], { dirs, adapterEnv: { RESTIC_REPOSITORY: repo } });
   if (r.code !== 0) throw new Error(`could not initialise the backup data (engine exit ${r.code})`);
   const files = readInitFiles(dirs);
   if (!files) throw new Error('initialised backup data is incomplete');
   // Keep only config and keys: data/ has 256 empty folders we do not need.
-  for (const d of ['data', 'index', 'locks', 'snapshots']) fs.rmSync(path.join(repo, d), { recursive: true, force: true });
+  for (const d of ['data', 'index', 'locks', 'snapshots']) fs.rmSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, d), { recursive: true, force: true });
   return files;
 }
 
 export function readInitFiles(dirs: SetDirs): InitFiles | null {
-  const repo = path.join(dirs.init, 'repo');
+  const repo = path.join(/*turbopackIgnore: true*/ dirs.init, 'repo');
   try {
-    const config = fs.readFileSync(path.join(repo, 'config'));
-    const keys = fs.readdirSync(path.join(repo, 'keys')).map((name) => ({ name, data: fs.readFileSync(path.join(repo, 'keys', name)) }));
+    const config = fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'config'));
+    const keys = fs.readdirSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys')).map((name) => ({ name, data: fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys', name)) }));
     return keys.length ? { config, keys } : null;
   } catch {
     return null;
@@ -167,9 +167,9 @@ export function initFilesFrom(data: RecoveryData): InitFiles {
 
 /** Write recovery data as a staged local repo (config + keys), like initLocal. */
 export function stageInitFiles(dirs: SetDirs, files: InitFiles): void {
-  const repo = path.join(dirs.init, 'repo');
-  fs.rmSync(dirs.init, { recursive: true, force: true });
-  fs.mkdirSync(path.join(repo, 'keys'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'config'), files.config);
-  for (const k of files.keys) fs.writeFileSync(path.join(repo, 'keys', k.name), k.data);
+  const repo = path.join(/*turbopackIgnore: true*/ dirs.init, 'repo');
+  fs.rmSync(/*turbopackIgnore: true*/ dirs.init, { recursive: true, force: true });
+  fs.mkdirSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys'), { recursive: true });
+  fs.writeFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'config'), files.config);
+  for (const k of files.keys) fs.writeFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys', k.name), k.data);
 }

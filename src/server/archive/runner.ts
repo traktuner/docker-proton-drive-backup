@@ -189,8 +189,8 @@ async function removeDeadLocks(s: Session, log: (m: string) => void) {
 /** Upload the locally initialised config + key file (first run, import). */
 async function uploadInitFiles(s: Session, files: InitFiles) {
   const stage = (name: string, data: Buffer) => {
-    const p = path.join(s.dirs.spool, `init-${name}`);
-    fs.writeFileSync(p, data);
+    const p = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `init-${name}`);
+    fs.writeFileSync(/*turbopackIgnore: true*/ p, data);
     return p;
   };
   if (!repoCatalog.get(s.set.id, 'config', 'config')) {
@@ -205,7 +205,7 @@ async function uploadInitFiles(s: Session, files: InitFiles) {
     s.repo.keepMeta('keys', k.name, p);
   }
   // Uploaded: from now on a missing set folder is an error, never a new repository.
-  fs.rmSync(s.dirs.init, { recursive: true, force: true });
+  fs.rmSync(/*turbopackIgnore: true*/ s.dirs.init, { recursive: true, force: true });
 }
 
 /** Recovery file content for a set (config + keys from the local copies). */
@@ -215,9 +215,9 @@ export function recoveryFileFor(set: ArchiveSet): string | null {
   if (!key) return null;
   let files: InitFiles | null = null;
   try {
-    const config = fs.readFileSync(path.join(dirs.meta, 'config', 'config'));
-    const keyDir = path.join(dirs.meta, 'keys');
-    const keys = fs.readdirSync(keyDir).map((name) => ({ name, data: fs.readFileSync(path.join(keyDir, name)) }));
+    const config = fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dirs.meta, 'config', 'config'));
+    const keyDir = path.join(/*turbopackIgnore: true*/ dirs.meta, 'keys');
+    const keys = fs.readdirSync(/*turbopackIgnore: true*/ keyDir).map((name) => ({ name, data: fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ keyDir, name)) }));
     if (keys.length) files = { config, keys };
   } catch {
     /* fall back to the staged init files */
@@ -280,7 +280,7 @@ function fsTypeOf(abs: string): string | null {
   try {
     let best = '';
     let type: string | null = null;
-    for (const line of fs.readFileSync('/proc/mounts', 'utf8').split('\n')) {
+    for (const line of fs.readFileSync(/*turbopackIgnore: true*/ '/proc/mounts', 'utf8').split('\n')) {
       const [, mnt, t] = line.split(' ');
       if (!mnt || !t) continue;
       const m = mnt.replace(/\\040/g, ' ');
@@ -324,7 +324,7 @@ export function retentionArgs(set: ArchiveSet): string[] | null {
 
 function relSources(set: ArchiveSet): string[] {
   return set.sourcePaths.map((p) => {
-    const rel = path.relative(LOCAL_ROOT, p);
+    const rel = path.relative(/*turbopackIgnore: true*/ LOCAL_ROOT, p);
     return rel && !rel.startsWith('..') ? rel : '.';
   });
 }
@@ -343,7 +343,7 @@ export function resticExcludes(patterns: string[]): string[] {
     if (!p) continue;
     if (p.endsWith('/**')) p = p.slice(0, -3);
     if (!p) continue;
-    if (p.includes('/') && !p.startsWith('/')) p = path.posix.join(LOCAL_ROOT, p);
+    if (p.includes('/') && !p.startsWith('/')) p = path.posix.join(/*turbopackIgnore: true*/ LOCAL_ROOT, p);
     out.add(p);
   }
   return [...out];

@@ -52,7 +52,7 @@ export interface ResticResult {
 /** GOMAXPROCS = cores − 1, only without a CPU limit (with one, Go reads the cgroup itself). */
 function goMaxProcs(): string | null {
   try {
-    const max = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\s+/)[0];
+    const max = fs.readFileSync(/*turbopackIgnore: true*/ '/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\s+/)[0];
     if (max && max !== 'max') return null;
   } catch {
     /* cgroup v1 or no cgroup: treat as unlimited */
@@ -85,9 +85,9 @@ export function globalFlags(): string[] {
 
 export function runRestic(args: string[], o: ResticOptions): Promise<ResticResult> {
   return new Promise((resolve, reject) => {
-    for (const d of [o.dirs.tmp, o.dirs.home, o.dirs.cache]) fs.mkdirSync(d, { recursive: true });
-    const child = spawn(RESTIC_BIN(), [...globalFlags(), ...args], {
-      cwd: o.cwd ?? o.dirs.root,
+    for (const d of [o.dirs.tmp, o.dirs.home, o.dirs.cache]) fs.mkdirSync(/*turbopackIgnore: true*/ d, { recursive: true });
+    const child = spawn(/*turbopackIgnore: true*/ RESTIC_BIN(), [...globalFlags(), ...args], {
+      cwd: /*turbopackIgnore: true*/ o.cwd ?? o.dirs.root,
       env: resticEnv(o) as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     }) as ChildProcessByStdio<null, Readable, Readable>;

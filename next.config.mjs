@@ -11,6 +11,7 @@ export default {
   outputFileTracingExcludes: {
     '*': [
       'scripts/**',
+      '.cache/**',
       'test/**',
       'src/server/proton/vendor/**',
       'dist-proton/**',

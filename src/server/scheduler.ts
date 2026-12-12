@@ -1,6 +1,7 @@
 import { backupSets, type BackupSet } from './db';
 import { runBackupSet } from './runner';
 import { writeGate } from './drive';
+import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
 
 /**
  * Minimal in-process scheduler. Ticks once a minute and runs any backup set
@@ -31,6 +32,7 @@ function reconcileInterrupted() {
       backupSets.markInterrupted(s.id);
     }
   }
+  reconcileArchiveInterrupted(); // Versioned sets: own table (src/server/archive)
 }
 
 let ticking = false;
@@ -43,7 +45,10 @@ async function tick() {
     const due = backupSets
       .all()
       .filter((s) => s.schedule !== 'off' && s.lastStatus !== 'running' && isDue(s, now));
-    if (due.length === 0) return;
+    if (due.length === 0) {
+      if (archiveAnythingDue(now) && !(await writeGate())) await archiveTick(now);
+      return;
+    }
 
     const blocked = await writeGate();
     if (blocked) {
@@ -66,6 +71,7 @@ async function tick() {
       console.log('[scheduler] running backup set %s (%s)', s.name, s.id);
       await runBackupSet(s.id); // runs one after the other (runner queue)
     }
+    await archiveTick(new Date());
   } catch (e) {
     console.error('[scheduler] tick error', e);
   } finally {

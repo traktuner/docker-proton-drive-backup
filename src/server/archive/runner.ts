@@ -329,13 +329,33 @@ function relSources(set: ArchiveSet): string[] {
   });
 }
 
+/**
+ * Exclude patterns of the file modes are relative to LOCAL_ROOT ("a/b/private",
+ * "a/b/private/**"). restic matches patterns that contain a slash against the
+ * absolute path, so anchor them there; a pattern without a slash ("*.tmp",
+ * "node_modules") matches a name anywhere, as before. "dir/**" is just "dir":
+ * an excluded folder takes everything below it.
+ */
+export function resticExcludes(patterns: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of patterns) {
+    let p = raw.trim();
+    if (!p) continue;
+    if (p.endsWith('/**')) p = p.slice(0, -3);
+    if (!p) continue;
+    if (p.includes('/') && !p.startsWith('/')) p = path.posix.join(LOCAL_ROOT, p);
+    out.add(p);
+  }
+  return [...out];
+}
+
 export function backupArgs(set: ArchiveSet): string[] {
   const args = ['backup', '--json', '--pack-size', String(PACK_SIZE_MIB()), '--host', 'pdb', '--tag', `set=${set.id}`, '--skip-if-unchanged'];
   if (set.parentSnapshot && versions.get(set.id, set.parentSnapshot)) args.push('--parent', set.parentSnapshot);
   const net = set.networkShare === 'on' || (set.networkShare === 'auto' && detectNetworkShare(set) !== null);
   if (net) args.push('--ignore-inode');
   if (!set.includeHidden) args.push('--exclude', '.*');
-  for (const e of set.excludes) args.push('--exclude', e);
+  for (const e of resticExcludes(set.excludes)) args.push('--exclude', e);
   args.push('--', ...relSources(set));
   return args;
 }
@@ -406,6 +426,26 @@ export function yieldMaintenance(): void {
 }
 
 export const isArchiveBusy = (id: string) => isBackupSetBusy(id);
+
+/**
+ * A run outside the backup queue that still shows in the set row (restore to
+ * folder): the caller has claimed the set. Returns the signal Stop aborts and a
+ * progress setter; end() clears the row state.
+ */
+export function trackRun(id: string, kind: RunKind) {
+  const ctrl = new AbortController();
+  st.running.set(id, { kind, ctrl });
+  const prog: ArchiveProgress = { kind, phase: kind === 'restore' ? 'restoring' : 'preparing', percent: null, filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0, uploadedBytes: 0, etaSec: null, detail: null, startedAt: Date.now() };
+  st.progress.set(id, prog);
+  return {
+    signal: ctrl.signal,
+    progress: (p: Partial<ArchiveProgress>) => st.progress.set(id, Object.assign(prog, p)),
+    end: () => {
+      st.running.delete(id);
+      st.progress.delete(id);
+    },
+  };
+}
 
 async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void> {
   const set0 = archiveSets.get(id);
@@ -554,6 +594,10 @@ async function backup(
   lost: () => boolean,
 ): Promise<Omit<ArchiveRun, 'id'>> {
   const set = archiveSets.get(s.set.id)!;
+  if (set.sourcePaths.length === 0) {
+    finish(set.id, record, { ok: false, retry: false, state: null, message: 'No source folders. Add them under Edit.' }, false);
+    return record;
+  }
   // 1. Source guard (§7): a missing source or an empty mountpoint ends the run without a version.
   const marks: Record<string, { exists: boolean; mounted: boolean; nonEmpty: boolean }> = {};
   for (const abs of set.sourcePaths) marks[abs] = await sourceMark(abs);

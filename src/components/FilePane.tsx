@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useAuth, looksLikeAuthError } from './AuthProvider';
 import { formatBytes } from '@/lib/format';
 
@@ -32,6 +32,15 @@ interface FilePaneProps {
   onDelete?: (entryPath: string, entry: PaneEntry) => Promise<void>;
   /** If set, the refresh button first clears the server-side cache (deep resync). */
   onDeepRefresh?: () => Promise<void>;
+  /** Optional search field (versions browser: "Search in this version"); results replace the list. */
+  search?: (q: string) => Promise<PaneEntry[]>;
+  searchPlaceholder?: string;
+  /** Extra controls per row (e.g. "Versions of this file"). */
+  entryExtra?: (entry: PaneEntry) => ReactNode;
+  /** Fill the parent's height instead of the fixed pane height. */
+  fill?: boolean;
+  /** Hide the header (title, badge, refresh) when the container already has one. */
+  bare?: boolean;
 }
 
 function sortEntries(a: PaneEntry[]): PaneEntry[] {
@@ -80,7 +89,35 @@ export default function FilePane({
   onNewFolder,
   onDelete,
   onDeepRefresh,
+  search,
+  searchPlaceholder = 'Search',
+  entryExtra,
+  fill = false,
+  bare = false,
 }: FilePaneProps) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<PaneEntry[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  useEffect(() => {
+    if (!search) return;
+    const q = query.trim();
+    if (!q) {
+      setResults(null);
+      return;
+    }
+    let live = true;
+    setSearching(true);
+    const t = setTimeout(() => {
+      search(q)
+        .then((r) => live && setResults(r))
+        .catch(() => live && setResults([]))
+        .finally(() => live && setSearching(false));
+    }, 200);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [query, search]);
   const { status: authStatus, reconnect } = useAuth();
   const [path, setPath] = useState('/');
   const [entries, setEntries] = useState<PaneEntry[]>([]);
@@ -161,6 +198,7 @@ export default function FilePane({
   const segments = path === '/' ? [] : path.replace(/^\//, '').split('/');
   const navigate = (p: string) => {
     setPendingDelete(null);
+    setQuery('');
     setPath(p);
   };
   const childPath = (name: string) => (path === '/' ? `/${name}` : `${path}/${name}`);
@@ -212,9 +250,15 @@ export default function FilePane({
   const showSkeleton = firstLoad || (refreshing && entries.length === 0);
 
   return (
-    <div className="flex h-[clamp(15rem,48dvh,30rem)] min-h-0 min-w-0 flex-col rounded-xl border border-[color:var(--border)] xl:h-auto xl:min-h-[28rem] xl:[contain:size]">
+    <div
+      className={
+        fill
+          ? 'flex h-full min-h-0 min-w-0 flex-col rounded-xl border border-[color:var(--border)]'
+          : 'flex h-[clamp(15rem,48dvh,30rem)] min-h-0 min-w-0 flex-col rounded-xl border border-[color:var(--border)] xl:h-auto xl:min-h-[28rem] xl:[contain:size]'
+      }
+    >
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-[color:var(--border)] px-4 py-3">
+      <div className={`${bare ? 'hidden' : 'flex'} items-center justify-between gap-2 border-b border-[color:var(--border)] px-4 py-3`}>
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold">{title}</span>
           <span className="rounded-md bg-[color:var(--panel-2)] px-2 py-0.5 text-xs text-[color:var(--muted)]">
@@ -259,6 +303,19 @@ export default function FilePane({
           </span>
         ))}
       </div>
+
+      {search && (
+        <div className="border-b border-[color:var(--border)] px-3 py-2">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={searchPlaceholder}
+            aria-label={searchPlaceholder}
+            className="w-full pfield px-2.5 py-1.5 text-sm"
+          />
+        </div>
+      )}
 
       {creating && (
         <div className="border-b border-[color:var(--border)] px-4 py-2">
@@ -306,7 +363,46 @@ export default function FilePane({
               {error}
             </div>
           ))}
-        {showSkeleton ? (
+        {results !== null ? (
+          results.length === 0 ? (
+            <div className="p-4 text-sm text-[color:var(--muted)]">{searching ? 'Searching…' : 'Nothing found in this version.'}</div>
+          ) : (
+            <ul className="divide-y divide-[color:var(--border)]/60">
+              {results.map((entry) => {
+                const state = selection ? selection.getState(entry.id, entry.type === 'folder') : 'unchecked';
+                return (
+                  <li key={entry.id} className={`group flex items-center gap-3 px-4 py-2 text-sm hover:bg-[color:var(--panel-2)] ${state === 'checked' ? 'bg-[color:var(--accent)]/10' : ''}`}>
+                    {selection && (
+                      <input
+                        type="checkbox"
+                        checked={state === 'checked'}
+                        onChange={() => selection.toggle(entry.id, entry.type === 'folder', [])}
+                        className="h-4 w-4 accent-[color:var(--accent)]"
+                        aria-label={`Select ${entry.name}`}
+                      />
+                    )}
+                    <button
+                      onClick={() => (entry.type === 'folder' ? navigate(entry.id) : selection?.toggle(entry.id, false, []))}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
+                      {entry.type === 'folder' ? <FolderIcon /> : <FileIcon />}
+                      <span className="min-w-0">
+                        <span className="clip block" title={entry.name}>
+                          {entry.name}
+                        </span>
+                        <span className="clip block text-xs text-[color:var(--muted)]" title={entry.id}>
+                          {entry.id.slice(0, entry.id.lastIndexOf('/')) || '/'}
+                        </span>
+                      </span>
+                    </button>
+                    {entryExtra?.(entry)}
+                    <span className="shrink-0 text-[0.8125rem] text-[color:var(--muted)]">{entry.type === 'file' && entry.size != null ? formatBytes(entry.size) : ''}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          )
+        ) : showSkeleton ? (
           <ul className="animate-pulse space-y-2 p-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <li key={i} className="flex items-center gap-3">
@@ -370,6 +466,7 @@ export default function FilePane({
                     </span>
                   ) : (
                     <>
+                      {entryExtra?.(entry)}
                       <span className="shrink-0 text-[0.8125rem] text-[color:var(--muted)]">
                         {entry.type === 'file' && entry.size != null ? formatBytes(entry.size) : ''}
                       </span>

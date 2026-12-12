@@ -8,6 +8,7 @@ import { PHASE_LABEL, fmtBytes, fmtEta, stateChip, figures, type VersionedSet } 
 import EditVersioned from './EditVersioned';
 import DeleteVersioned from './DeleteVersioned';
 import VersionsBrowser from './VersionsBrowser';
+import RepairReview from './RepairReview';
 
 function scheduleLabel(s: VersionedSet): string {
   const t = `${pad(s.scheduleHour)}:${pad(s.scheduleMinute)}`;
@@ -22,6 +23,8 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
   const [editOpen, setEditOpen] = useState(false);
   const [delOpen, setDelOpen] = useState(false);
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const reviewBtn = useRef<HTMLButtonElement>(null);
   const [stopping, setStopping] = useState(false);
   const editBtn = useRef<HTMLButtonElement>(null);
   const delBtn = useRef<HTMLButtonElement>(null);
@@ -110,11 +113,16 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
           >
             Clean up
           </button>
-          {repairOpen && (
-            <button onClick={() => post('repair', `Repairing “${s.name}”…`)} disabled={running} className="pbtn pbtn--solid px-2.5 py-1.5 text-[0.8125rem]">
-              Repair
-            </button>
-          )}
+          {repairOpen &&
+            ((s.stats.unrecoverablePacks ?? 0) > 0 ? (
+              <button ref={reviewBtn} onClick={() => setReviewOpen(true)} disabled={running} className="pbtn pbtn--solid px-2.5 py-1.5 text-[0.8125rem]">
+                Review
+              </button>
+            ) : (
+              <button onClick={() => post('repair', `Repairing “${s.name}”…`)} disabled={running} className="pbtn pbtn--solid px-2.5 py-1.5 text-[0.8125rem]">
+                Repair
+              </button>
+            ))}
           <button ref={delBtn} onClick={() => setDelOpen(true)} disabled={running} className="pbtn pbtn--danger px-2.5 py-1.5 text-[0.8125rem]">
             Delete
           </button>
@@ -162,6 +170,16 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
               {s.lastMessage}
             </p>
           )}
+          {repairOpen && (s.stats.missingPacks ?? 0) > 0 && !(s.stats.unrecoverablePacks ?? 0) && s.protection !== 'off' && (
+            <p className="mt-1 text-[0.8125rem]" style={{ color: 'var(--signal-warning)' }}>
+              {s.stats.missingPacks} data block{s.stats.missingPacks === 1 ? ' is' : 's are'} missing on Drive. {s.stats.missingPacks === 1 ? 'It' : 'They'} can be rebuilt from the extra protection. No files are lost yet.
+            </p>
+          )}
+          {!repairOpen && (s.stats.restoredFromTrash ?? 0) > 0 && (
+            <p className="mt-1 text-[0.8125rem] text-[color:var(--muted)]">
+              {s.stats.restoredFromTrash} data block{s.stats.restoredFromTrash === 1 ? ' was' : 's were'} moved or in the Drive trash and {s.stats.restoredFromTrash === 1 ? 'has' : 'have'} been put back automatically.
+            </p>
+          )}
           {s.lastStatus === 'error' && /confirm sources/.test(s.lastMessage ?? '') && (
             <button
               className="pbtn pbtn--ghost mt-1 px-2.5 py-1 text-[0.8125rem]"
@@ -177,6 +195,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
       <EditVersioned open={editOpen} s={s} onClose={() => setEditOpen(false)} onSaved={reload} returnFocus={editBtn} />
       <DeleteVersioned open={delOpen} s={s} onClose={() => setDelOpen(false)} onDeleted={reload} returnFocus={delBtn} />
       {versionsOpen && <VersionsBrowser s={s} onClose={() => setVersionsOpen(false)} returnFocus={verBtn} />}
+      {reviewOpen && <RepairReview s={s} onClose={() => setReviewOpen(false)} onStarted={reload} returnFocus={reviewBtn} />}
     </div>
   );
 }

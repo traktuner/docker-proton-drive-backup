@@ -17,6 +17,7 @@ import { HttpError, type DriveRepo } from './drive-repo';
  */
 
 const V2 = 'application/vnd.x.restic.rest.v2';
+export const packUploads = () => Math.max(1, Math.min(3, Number(process.env.PDB_PACK_UPLOADS) || 1));
 const HASH = /^[0-9a-f]{64}$/;
 
 function semaphore(n: number) {
@@ -68,7 +69,8 @@ export class RestAdapter {
   port = 0;
   readonly stats: AdapterStats = { requests: 0, byRoute: {}, status: {}, lastError: null, quota: false, unavailable: false, gone: [] };
   private server: http.Server | null = null;
-  private readonly packSlot = semaphore(1);
+  /** Pack uploads at once (PDB_PACK_UPLOADS, default 1; the SDK admits a second while < 40 MiB are in flight). */
+  private readonly packSlot = semaphore(packUploads());
   private readonly smallSlot = semaphore(1);
   private readonly mutex = new Map<string, Promise<unknown>>();
   private readonly inflight = new Map<string, AbortController>();

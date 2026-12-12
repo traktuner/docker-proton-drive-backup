@@ -254,4 +254,6 @@ dc down >/dev/null 2>&1
 log "Summary ($OLD_IMAGE → $NEW_IMAGE)"
 printf '%s\n' "${RESULTS[@]}"
 echo "passed=$PASS failed=$FAIL workdir=$W"
+# Keep the work dir only for a failed run (or KEEP=1): it holds images' data volumes.
+if [ "$FAIL" -eq 0 ] && [ "${KEEP:-0}" != 1 ]; then rm -rf "$W" 2>/dev/null || true; fi
 [ "$FAIL" -eq 0 ]

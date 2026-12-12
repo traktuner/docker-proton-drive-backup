@@ -80,7 +80,9 @@ export function resticEnv(o: ResticOptions): Record<string, string> {
 
 /** Flags every command gets. */
 export function globalFlags(): string[] {
-  return ['--stuck-request-timeout', '60m', '-o', 'rest.connections=2'];
+  // One connection per pack upload slot plus one for small files (§6).
+  const packs = Math.max(1, Math.min(3, Number(process.env.PDB_PACK_UPLOADS) || 1));
+  return ['--stuck-request-timeout', '60m', '-o', `rest.connections=${packs + 1}`];
 }
 
 export function runRestic(args: string[], o: ResticOptions): Promise<ResticResult> {

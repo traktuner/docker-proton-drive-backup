@@ -301,6 +301,18 @@ restic cannot pause. Versioned sets therefore have "Stop" instead of "Pause".
 Blocks already uploaded are kept. The next run reads the files again but uploads
 only what is missing. A version is created only at the end of a run.
 
+A run that waits behind another run can be stopped too; it then does not start.
+Run again while it still waits, and it starts after all.
+
+**Addition (container stop):** the concept did not cover `docker stop`. Next.js
+exits at once on SIGTERM, and the restic child was then killed with the container
+and left its lock behind. The image sets `NEXT_MANUAL_SIG_HANDLE=1`, and the app
+handles SIGTERM itself: every Versioned run is stopped (SIGINT to restic, so it
+removes its lock) and the app waits up to 25 s, then exits as Next.js would.
+`stop_grace_period: 60s` in the compose file leaves room for that. A backup cut
+short this way shows "Interrupted by a restart" and runs again after the start;
+its parity is sealed by the next run from the running sums on `/data`.
+
 ### Maintenance (weekly, at night, yields to backups)
 
 - Verify: `check --read-data-subset n/52`, where n counts up weekly. Every pack is
@@ -399,7 +411,22 @@ bandwidth anymore. restic's watchdog would otherwise have aborted every upload o
   3. Only then remove generation n.
 
   A crash in between always leaves one complete generation.
+- Every attempt uses its own name suffix. Uploads of a failed attempt stay
+  recorded as leftovers, also when an earlier leftover could not be deleted yet,
+  and are deleted by a later run.
 - After loss of `/data` the bookkeeping is rebuilt from the manifests.
+
+**Addition (copies under `parity/meta/`):** when restic deletes a version file,
+its copy is marked "retired" before the version file goes. A retired copy is
+never put back, and every run's end deletes retired copies whose delete failed.
+Without that order, a failed delete of the copy (or a crash between the two)
+brought a forgotten version back at the next start.
+
+**Addition (unrecorded blocks):** an upload can reach Drive while the app stops
+before it records the block. restic never learns of such a block. The weekly
+maintenance compares every data folder with the catalog (it holds the set alone
+and the catalog is complete) and takes such blocks in as "retired"; the run's
+clean-up then deletes them unless a parity group needs them.
 
 ### Deleted packs
 
@@ -429,6 +456,11 @@ bandwidth anymore. restic's watchdog would otherwise have aborted every upload o
   is bound to the engine version and tested.
 
 While a repair is open, retention and clean-up are blocked.
+
+A run, a restore or a download that finds a block missing on Drive (after the
+chain above), or that Proton reports as damaged on a whole-block read, marks it
+and sets "Needs repair". Ranged reads cannot be verified by the adapter; restic
+checks every blob it reads, and the weekly verify finds such damage.
 
 ## 10. Keys and security
 

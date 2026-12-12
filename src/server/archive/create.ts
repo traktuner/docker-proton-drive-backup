@@ -43,15 +43,15 @@ function draftValid(id: string): boolean {
 }
 
 /** Recovery file of a draft (before "Create set"). */
-export function draftRecoveryFile(id: string, setName: string, targetPath: string): string | null {
+export function draftRecoveryFile(id: string, setName: string, targetPath: string, folder?: string): string | null {
   if (!draftValid(id)) return null;
   const dirs = setDirs(id);
   const key = fs.readFileSync(/*turbopackIgnore: true*/ dirs.password, 'utf8');
   const repo = path.join(/*turbopackIgnore: true*/ dirs.init, 'repo');
   const config = fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'config'));
   const keys = fs.readdirSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys')).map((name) => ({ name, data: fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys', name)) }));
-  const folder = archiveSets.uniqueFolderName(setName || 'Versioned', targetPath || '/');
-  return recoveryFile(setName, `${(targetPath || '/').replace(/\/$/, '')}/${folder}`, key, { config, keys });
+  const folderName = archiveSets.uniqueFolderName(folder || setName || 'Versioned', targetPath || '/');
+  return recoveryFile(setName, `${(targetPath || '/').replace(/\/$/, '')}/${folderName}`, key, { config, keys });
 }
 
 export function createFromDraft(draftId: string, input: Omit<CreateArchiveSet, 'id'>): ArchiveSet | null {
@@ -129,6 +129,11 @@ export async function importExisting(drive: DriveService, input: ImportInput): P
   const repo = new DriveRepo({ drive, set: tmp, dirs, installationId: installationId() });
   try {
     if (!(await repo.open(false))) return fail(404, `No folder “${input.folderName}” in this Drive folder.`);
+    // Keep the key copy setting as it is on Drive (a set created without a copy must
+    // not get one by being imported), unless the request says otherwise.
+    const keyFile = await repo.findKeyCopy();
+    if (keyFile) repo.setMark('keyfile', keyFile);
+    archiveSets.update(id, { keyOnDrive: input.extra?.keyOnDrive ?? !!keyFile });
     // config and keys only: enough to check the key.
     const top = await repo.listLive('keys').catch(() => []);
     for (const n of top) repoCatalog.put(id, { type: 'keys', name: n.name!, size: n.size ?? 0, nodeUid: n.uid, parentUid: n.parentUid });

@@ -8,6 +8,22 @@ import type { Session, ArchiveProgress, RepairStep } from './runner';
 import { backupArgs, finish, engine } from './runner';
 import { outcomeOf } from './errors';
 import { setDirs } from './paths';
+import { HttpError } from './drive-repo';
+import { createHash } from 'node:crypto';
+
+/** Download a data block whole (SDK-verified) and check its SHA-256 against its name. */
+async function readsBack(s: Session, f: { name: string; size: number; nodeUid: string | null } & Parameters<Session['repo']['downloadWhole']>[0], signal: AbortSignal): Promise<boolean> {
+  const h = createHash('sha256');
+  try {
+    const n = await s.repo.downloadWhole(f, async (c) => void h.update(c), signal);
+    return n === f.size && h.digest('hex') === f.name;
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return false;
+    const code = (e as { code?: string }).code;
+    if (code === 'INTEGRITY' || code === 'DECRYPTION') return false;
+    throw e;
+  }
+}
 
 /**
  * The repair chain (docs/design/versioned-backup.md §9, §12.6). Steps 1–3 (move
@@ -66,14 +82,35 @@ export async function repair(
   for (const f of todo) {
     if (signal.aborted) break;
     try {
-      await s.repo.locate(f);
+      let cur = await s.repo.locate(f);
+      // Reported damaged by verify: read it again, fully verified (§9 repair chain).
+      if (cur.state === 'check' && cur.type === 'data') {
+        if (await readsBack(s, cur, signal)) {
+          repoCatalog.setState(id, 'data', cur.name, 'ok');
+        } else {
+          // Still damaged: remove it, then rebuild it from the extra protection.
+          if (cur.nodeUid) await s.repo.trashAndDelete([cur.nodeUid]);
+          repoCatalog.setNode(id, 'data', cur.name, null, cur.parentUid);
+          repoCatalog.setState(id, 'data', cur.name, 'missing');
+          cur = await s.repo.locate({ ...cur, nodeUid: null, state: 'missing' });
+        }
+      } else if (cur.state === 'check') repoCatalog.setState(id, cur.type, cur.name, 'ok');
       fixed++;
       continue;
-    } catch {
-      /* not found, not rebuildable from parity */
+    } catch (e) {
+      // Only "gone and not rebuildable" counts as lost. Storage full, network or a
+      // Proton outage fail the run instead: the next attempt can still rebuild.
+      if (!(e instanceof HttpError && e.status === 404)) throw e;
     }
-    // Small files: the local copy written at upload time.
+    // Small files: the local copy written at upload time, else the copy under parity/meta/.
     const local = path.join(/*turbopackIgnore: true*/ s.dirs.meta, f.type, f.name);
+    if (f.type !== 'data' && !fs.existsSync(/*turbopackIgnore: true*/ local)) {
+      const copy = await s.repo.readMetaCopy(f.type, f.name);
+      if (copy) {
+        fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(local), { recursive: true });
+        fs.writeFileSync(/*turbopackIgnore: true*/ local, copy);
+      }
+    }
     if (f.type !== 'data' && fs.existsSync(/*turbopackIgnore: true*/ local)) {
       const tmp = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `repair-${f.name}`);
       fs.copyFileSync(/*turbopackIgnore: true*/ local, tmp);
@@ -151,7 +188,9 @@ async function reupload(s: Session, record: Record_, log: (m: string) => void, s
   }
   // … and a backup that reads every file uploads what the sources still have.
   const set = archiveSets.get(id)!;
-  const b = await engine(s, [...backupArgs(set).filter((a) => a !== '--skip-if-unchanged'), '--force'], signal, { cwd: LOCAL_ROOT });
+  const args = backupArgs(set).filter((a) => a !== '--skip-if-unchanged');
+  args.splice(args.indexOf('--'), 0, '--force'); // a flag, so before "--"
+  const b = await engine(s, args, signal, { cwd: LOCAL_ROOT });
   record.exitCode = b.code;
   const out = outcomeOf(b.code, s.adapter.stats, b.stderr, { stopped: signal.aborted });
   if (!out.ok) {

@@ -174,6 +174,12 @@ export class DriveRepo {
     archiveSets.setLayout(this.setId, this.layout, this.folderUid);
   }
 
+  /** Drop everything known about the Drive folder (it belongs to another backup). */
+  forgetAll(): void {
+    this.layout = {};
+    this.folderUid = null;
+  }
+
   /** Bookkeeping values kept with the layout (catalogComplete, ownerWrittenAt). */
   getMark(k: string): string | undefined {
     return this.layout[k];
@@ -448,6 +454,78 @@ export class DriveRepo {
     await this.putSmall('keyfile', 'keydir', KEY_NAME, text);
   }
 
+  /* ---------------------------------------------- parity/meta/ copies (§9) */
+
+  private static metaFolder(type: FileType): string | null {
+    return type === 'config' ? 'meta' : type === 'keys' ? 'meta-keys' : type === 'snapshots' ? 'meta-snapshots' : null;
+  }
+
+  /** Copy of config, a key file or a snapshot under parity/meta/ (best-effort). */
+  async copyToMeta(type: FileType, name: string, file: string): Promise<void> {
+    const folder = DriveRepo.metaFolder(type);
+    if (!folder) return;
+    const key = `${type}/${name}`;
+    if (repoCatalog.get(this.setId, 'meta' as FileType, key)) return;
+    const uid = await this.uploadAux(folder, name, file);
+    repoCatalog.put(this.setId, { type: 'meta' as FileType, name: key, size: fs.statSync(/*turbopackIgnore: true*/ file).size, nodeUid: uid, parentUid: this.layout[folder] ?? null });
+  }
+
+  /**
+   * The original is deleted on purpose (restic forgot the version): its copy must
+   * never be put back. Called before the original goes, so a crash in between or a
+   * failed delete of the copy cannot bring a forgotten version back.
+   */
+  retireMetaCopy(type: FileType, name: string): void {
+    const key = `${type}/${name}`;
+    if (repoCatalog.get(this.setId, 'meta' as FileType, key)) repoCatalog.setState(this.setId, 'meta' as FileType, key, 'retired');
+  }
+
+  async dropMetaCopy(type: FileType, name: string): Promise<void> {
+    this.retireMetaCopy(type, name);
+    const row = repoCatalog.get(this.setId, 'meta' as FileType, `${type}/${name}`);
+    if (!row) return;
+    if (row.nodeUid) await this.trashAndDelete([row.nodeUid]);
+    repoCatalog.remove(this.setId, 'meta' as FileType, row.name);
+  }
+
+  /** Copies whose delete failed earlier: try again (every run's end). */
+  async flushMetaCopies(): Promise<number> {
+    const rows = repoCatalog.byState(this.setId, 'retired').filter((f) => (f.type as string) === 'meta');
+    const uids = rows.map((r) => r.nodeUid).filter((u): u is string => !!u);
+    if (uids.length) await this.trashAndDelete(uids);
+    for (const r of rows) repoCatalog.remove(this.setId, r.type, r.name);
+    return rows.length;
+  }
+
+  /** The meta copy of a lost small file, verified against its name; null when none. */
+  async readMetaCopy(type: FileType, name: string): Promise<Buffer | null> {
+    const row = repoCatalog.get(this.setId, 'meta' as FileType, `${type}/${name}`);
+    if (!row?.nodeUid || !this.o.drive.downloadNode) return null;
+    const chunks: Buffer[] = [];
+    try {
+      await this.hold('read meta copy', () => this.o.drive.downloadNode!(row.nodeUid!, async (c) => void chunks.push(Buffer.from(c))));
+    } catch (e) {
+      if (driveErrorCode(e) === 'NOT_FOUND') return null;
+      throw e;
+    }
+    const buf = Buffer.concat(chunks);
+    if (type !== 'config' && createHash('sha256').update(buf).digest('hex') !== name) return null;
+    return buf;
+  }
+
+  /** Uid of an existing key copy (key/recovery key.txt), found by listing; null if none. */
+  async findKeyCopy(): Promise<string | null> {
+    const d = this.o.drive;
+    const bd = await this.folder('bd');
+    let keyDir: string | null = null;
+    for await (const c of d.children(bd)) if (c.kind === 'folder' && c.name === 'key') keyDir = c.uid;
+    if (!keyDir) return null;
+    this.layout.keydir = keyDir;
+    this.saveLayout();
+    for await (const c of d.children(keyDir)) if (c.kind === 'file' && c.name === KEY_NAME) return c.uid;
+    return null;
+  }
+
   async removeKeyCopy(): Promise<void> {
     const uid = this.layout.keyfile;
     if (!uid) return;
@@ -497,7 +575,9 @@ export class DriveRepo {
               throw new DriveError('NETWORK', 'replacing an unfinished upload');
             }
             const ex = de.existingUid ? await d.getNode(de.existingUid) : null;
-            if (ex && !ex.trashed && ex.kind === 'file' && (ex.size === null || ex.size === size)) return { nodeUid: ex.uid, parentUid };
+            // Adopt only what is provably the same content (names are SHA-256 of it):
+            // same size, and the SHA-1 Drive stores when it has one.
+            if (ex && !ex.trashed && ex.kind === 'file' && ex.size === size && (!ex.sha1 || ex.sha1 === expectedSha1)) return { nodeUid: ex.uid, parentUid };
             if (ex && attempt++ < 1) {
               await this.trashAndDelete([ex.uid]);
               throw new DriveError('NETWORK', 'replaced a damaged copy');
@@ -532,13 +612,14 @@ export class DriveRepo {
   async uploadAux(folderKey: string, name: string, file: string, signal?: AbortSignal): Promise<string> {
     const d = this.o.drive;
     const size = fs.statSync(/*turbopackIgnore: true*/ file).size;
+    const expectedSha1 = await sha1Of(file);
     let replaced = false;
     const r = await this.hold(
       `upload ${name.slice(0, 12)}`,
       async () => {
         const parent = await this.folder(folderKey);
         try {
-          return await d.uploadNew(parent, name, { abs: file, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false, signal, throttle: this.o.throttle });
+          return await d.uploadNew(parent, name, { abs: file, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false, signal, throttle: this.o.throttle, expectedSha1 });
         } catch (e) {
           if (driveErrorCode(e) === 'NAME_CONFLICT' && !replaced && (e as DriveError).existingUid) {
             replaced = true;
@@ -589,18 +670,25 @@ export class DriveRepo {
     const d = this.o.drive;
     const node = f.nodeUid ? await this.hold('check file', () => d.getNode(f.nodeUid!)) : null;
     if (node) {
+      // Per-node results: a refused restore or move is not a repair.
+      const ok = (r: { ok: boolean; code?: DriveErrorCode; error?: string }[] | undefined, what: string) => {
+        const x = r?.[0];
+        if (x?.ok) return;
+        if (x?.code === 'QUOTA') throw new HttpError(507, 'Proton storage is full', 'QUOTA');
+        throw new HttpError(503, `${what} of ${f.type}/${f.name.slice(0, 8)} failed: ${x?.error ?? 'no result'}`, x?.code ?? 'SERVER');
+      };
       if (node.trashed && d.restoreNodes) {
-        await this.hold('restore from trash', () => d.restoreNodes!([node.uid]));
+        ok(await this.hold('restore from trash', () => d.restoreNodes!([node.uid])), 'restore from the trash');
         this.counters.restoredFromTrash++;
         this.log(`${f.type}/${f.name.slice(0, 8)} was in the Drive trash and has been restored`);
       }
       if (f.parentUid && node.parentUid !== f.parentUid && d.moveNodes) {
-        await this.hold('move back', () => d.moveNodes!([node.uid], f.parentUid!));
+        ok(await this.hold('move back', () => d.moveNodes!([node.uid], f.parentUid!)), 'move back');
         this.counters.movedBack++;
         this.log(`${f.type}/${f.name.slice(0, 8)} was moved on Drive and has been moved back`);
       }
-      if (f.state !== 'ok' && f.state !== 'retired') repoCatalog.setState(this.setId, f.type, f.name, 'ok');
-      return { ...f, state: f.state === 'retired' ? 'retired' : 'ok' };
+      if (f.state === 'missing') repoCatalog.setState(this.setId, f.type, f.name, 'ok');
+      return { ...f, state: f.state === 'missing' ? 'ok' : f.state };
     }
     if (f.state !== 'retired') repoCatalog.setState(this.setId, f.type, f.name, 'missing');
     if (f.type === 'data' && this.o.rebuild && (await this.o.rebuild(f))) {
@@ -854,6 +942,21 @@ export class DriveRepo {
     for (const [, uid] of sub) {
       for (const n of await list(uid)) put('data', n, uid);
       onProgress?.(++done, total);
+    }
+    // parity/meta/: the copies of config, key files and snapshots.
+    const bd = await this.folder('bd');
+    const parityUid = (await list(bd)).find((n) => n.kind === 'folder' && n.name === 'parity')?.uid;
+    const metaUid = parityUid ? (await list(parityUid)).find((n) => n.kind === 'folder' && n.name === 'meta')?.uid : undefined;
+    if (metaUid) {
+      this.layout.parity = parityUid!;
+      this.layout.meta = metaUid;
+      for (const n of await list(metaUid)) {
+        if (n.kind === 'file' && n.name === 'config') repoCatalog.put(this.setId, { type: 'meta' as FileType, name: 'config/config', size: n.size ?? 0, nodeUid: n.uid, parentUid: metaUid });
+        if (n.kind === 'folder' && (n.name === 'keys' || n.name === 'snapshots')) {
+          this.layout[`meta-${n.name}`] = n.uid;
+          for (const c of await list(n.uid)) if (c.kind === 'file' && c.name) repoCatalog.put(this.setId, { type: 'meta' as FileType, name: `${n.name}/${c.name}`, size: c.size ?? 0, nodeUid: c.uid, parentUid: n.uid });
+        }
+      }
     }
     this.setMark('catalogComplete', '1');
     return { files };

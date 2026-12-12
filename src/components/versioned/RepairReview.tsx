@@ -35,11 +35,11 @@ export default function RepairReview({ s, onClose, onStarted, returnFocus }: { s
     }
   }, [open, onClose]);
 
-  const step = async (name: 'reupload' | 'forget') => {
+  const step = async (name: 'rebuild' | 'reupload' | 'forget') => {
     const res = await fetch(`/api/versioned-sets/${s.id}/repair?step=${name}`, { method: 'POST' });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) return toast(d.error || 'Could not start the repair', 'error');
-    toast(name === 'reupload' ? `Re-uploading from the sources of “${s.name}”…` : `Removing unreadable files from the old versions of “${s.name}”…`, 'info');
+    toast(name === 'rebuild' ? `Trying to rebuild “${s.name}” again…` : name === 'reupload' ? `Re-uploading from the sources of “${s.name}”…` : `Removing unreadable files from the old versions of “${s.name}”…`, 'info');
     onStarted();
     setOpen(false);
   };
@@ -86,6 +86,12 @@ export default function RepairReview({ s, onClose, onStarted, returnFocus }: { s
             </ul>
           </div>
         ) : null}
+        <div className="rounded-lg border border-[color:var(--border)] p-3">
+          <p className="text-[0.8125rem] text-[color:var(--muted)]">If Proton was full or unreachable during the last repair, try again first: the blocks may still be rebuilt from the extra protection.</p>
+          <button onClick={() => step('rebuild')} className="pbtn pbtn--ghost mt-2 px-3 py-1.5 text-[0.8125rem]">
+            Try to rebuild again
+          </button>
+        </div>
         <ol className="space-y-3">
           <li className="rounded-lg border border-[color:var(--border)] p-3">
             <p className="font-medium">1. Re-upload from source</p>

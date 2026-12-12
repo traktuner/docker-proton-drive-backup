@@ -228,10 +228,10 @@ function hasBuffers(setId: string, s: Stripe): boolean {
  * Add a confirmed pack to the open group of its size class (§9). Called by the
  * adapter after Proton confirmed the upload, with the spool file still present.
  */
-async function addPack(setId: string, protection: Protection, name: string, spoolPath: string, size: number, log: (m: string) => void): Promise<void> {
+async function addPack(setId: string, protection: Protection, name: string, spoolPath: string, size: number, log: (m: string) => void): Promise<boolean> {
   const m = mFor(protection);
-  if (!m) return;
-  if (stripes.groupsOf(setId, name).length) return; // already protected (restic sent it again)
+  if (!m) return false;
+  if (stripes.groupsOf(setId, name).length) return false; // already protected (restic sent it again)
   const dir = setDirs(setId).parity;
   fs.mkdirSync(/*turbopackIgnore: true*/ dir, { recursive: true });
   const cls = sizeClass(size);
@@ -266,6 +266,7 @@ async function addPack(setId: string, protection: Protection, name: string, spoo
     stmt('UPDATE archive_stripes SET members = ?, length = ?, state = ? WHERE set_id = ? AND group_id = ?').run(slot + 1, length, slot + 1 >= K ? 'full' : 'open', setId, groupId);
   });
   for (let j = 0; j < s.m; j++) if (slot > 0) fs.rmSync(/*turbopackIgnore: true*/ bufName(dir, groupId, slot, j), { force: true });
+  return slot + 1 >= K; // full: the caller seals it now (its running sums leave /data)
 }
 
 /* ------------------------------------------------------------- generations */
@@ -387,7 +388,8 @@ async function seal(setId: string, repo: DriveRepo, log: (m: string) => void): P
         const sha = writeParityFile(out, header(s, gen, j, members), bufName(dir, s.groupId, s.members, j), s.length);
         const node = await repo.uploadAux(folderKey, name, out);
         pending.push(node);
-        stripes.setGen(setId, s.groupId, { ...s.gen, pending: [...pending] });
+        // Leftovers of earlier attempts stay recorded next to this attempt's uploads.
+        stripes.setGen(setId, s.groupId, { ...s.gen, pending: [...s.gen.pending, ...pending] });
         files.push({ row: j, uid: node, name, sha256: sha });
       } finally {
         fs.rmSync(/*turbopackIgnore: true*/ out, { force: true });
@@ -454,8 +456,10 @@ async function fetchPack(repo: DriveRepo, f: RepoFile, out: string): Promise<boo
 }
 
 /** Marks code running inside a rebuild (its own downloads must not start another one). */
-const inRebuild = new AsyncLocalStorage<boolean>();
-let current: Promise<unknown> = Promise.resolve();
+// On globalThis (Next.js may load this module more than once per process).
+const gp = globalThis as unknown as { __pdParity?: { inRebuild: AsyncLocalStorage<boolean>; current: Promise<unknown>; locks: Map<string, Promise<unknown>> } };
+const ps = gp.__pdParity ?? (gp.__pdParity = { inRebuild: new AsyncLocalStorage<boolean>(), current: Promise.resolve(), locks: new Map() });
+const inRebuild = ps.inRebuild;
 
 /**
  * Rebuild lost packs of the group that holds `f` (repair chain step 3): download
@@ -465,7 +469,7 @@ let current: Promise<unknown> = Promise.resolve();
  */
 async function rebuild(setId: string, repo: DriveRepo, f: RepoFile): Promise<boolean> {
   if (inRebuild.getStore()) return false;
-  const run = current.catch(() => {}).then(async () => {
+  const run = ps.current.catch(() => {}).then(async () => {
     // Rebuilt meanwhile by the rebuild another request started?
     const now = repoCatalog.get(setId, 'data', f.name);
     if (now?.nodeUid && now.nodeUid !== f.nodeUid && now.state !== 'missing') {
@@ -474,7 +478,7 @@ async function rebuild(setId: string, repo: DriveRepo, f: RepoFile): Promise<boo
     }
     return inRebuild.run(true, () => rebuildNow(setId, repo, f));
   });
-  current = run;
+  ps.current = run;
   return run;
 }
 
@@ -498,8 +502,11 @@ async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile): Promise<
           const fd = fs.openSync(/*turbopackIgnore: true*/ raw, 'w', 0o600);
           try {
             await repo.hold('download parity', () => repo.drive.downloadNode!(p.uid, async (c) => void fs.writeSync(fd, c)));
-          } catch {
-            continue; // a lost parity row: use the others
+          } catch (e) {
+            // A lost parity row: use the others. Anything else (storage full, network)
+            // fails the rebuild, so it is tried again instead of being called lost.
+            if (driveErrorCode(e) !== 'NOT_FOUND' && driveErrorCode(e) !== 'INTEGRITY' && driveErrorCode(e) !== 'DECRYPTION') throw e;
+            continue;
           } finally {
             fs.closeSync(fd);
           }
@@ -522,7 +529,9 @@ async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile): Promise<
         if (mem.pack !== f.name && row?.nodeUid && row.state !== 'gone' && row.state !== 'missing') {
           try {
             ok = await fetchPack(repo, row, p);
-          } catch {
+          } catch (e) {
+            const code = driveErrorCode(e);
+            if (code !== 'INTEGRITY' && code !== 'DECRYPTION') throw e; // transient: try again later
             ok = false;
           }
         }
@@ -610,11 +619,38 @@ async function compact(setId: string, repo: DriveRepo, log: (m: string) => void,
     })
     .filter((x) => x.share > (Number(process.env.PDB_COMPACT_MIN_SHARE) || 0.25) || x.s.state === 'moving')
     .sort((a, b) => b.share - a.share);
+  // Live blocks no generation on Drive protects: never grouped (protection switched
+  // on later, a crash between upload and parity) or beyond the last generation of a
+  // group whose running sums are gone. They join the open groups, within the budget.
+  if (want) {
+    const protectedNow = (name: string) =>
+      stripes.groupsOf(setId, name).some((g2) => {
+        const slot = stripes.members(setId, g2.groupId).find((x) => x.pack === name)?.slot ?? Infinity;
+        const live = (g2.state === 'open' || g2.state === 'full') && hasBuffers(setId, g2);
+        return live || slot < (g2.gen.cur?.members ?? 0);
+      });
+    for (const f of repoCatalog.list(setId, 'data')) {
+      if (signal.aborted || budget <= 0) break;
+      if (f.state !== 'ok' || protectedNow(f.name)) continue;
+      const p = path.join(/*turbopackIgnore: true*/ repo.dirs.spool, `protect-${f.name}`);
+      try {
+        if (!(await fetchPack(repo, f, p))) {
+          log(`parity: data block ${f.name.slice(0, 8)} could not be read; verify will look at it`);
+          continue;
+        }
+        await addToNewGroup(setId, set.protection, f.name, p, f.size);
+        budget -= f.size;
+      } finally {
+        fs.rmSync(/*turbopackIgnore: true*/ p, { force: true });
+      }
+    }
+  }
   const moved: string[] = [];
   for (const cand of candidates) {
     if (signal.aborted) break;
     if (cand.liveBytes > budget && cand.s.state !== 'moving') continue;
     stripes.setState(setId, cand.s.groupId, 'moving');
+    try {
     for (let i = 0; i < cand.members.length; i++) {
       const row = cand.rows[i];
       if (!row || row.state === 'retired' || row.state === 'gone') continue;
@@ -622,12 +658,21 @@ async function compact(setId: string, repo: DriveRepo, log: (m: string) => void,
       if (!want) continue;
       const p = path.join(/*turbopackIgnore: true*/ repo.dirs.spool, `move-${row.name}`);
       try {
-        if (!(await fetchPack(repo, row, p))) throw new Error('a data block could not be read during clean-up');
+        if (!(await fetchPack(repo, row, p))) {
+          // Unreadable: leave this group as it is (verify and repair handle the block).
+          log(`parity: data block ${row.name.slice(0, 8)} could not be read; its group stays`);
+          stripes.setState(setId, cand.s.groupId, cand.s.state === 'moving' ? 'sealed' : cand.s.state);
+          throw new SkipGroup();
+        }
         await addToNewGroup(setId, set.protection, row.name, p, row.size);
       } finally {
         fs.rmSync(/*turbopackIgnore: true*/ p, { force: true });
       }
       budget -= row.size;
+    }
+    } catch (e) {
+      if (e instanceof SkipGroup) continue;
+      throw e;
     }
     moved.push(cand.s.groupId);
   }
@@ -656,6 +701,8 @@ async function compact(setId: string, repo: DriveRepo, log: (m: string) => void,
   }
   log(`parity: re-encoded ${moved.length} group(s)`);
 }
+
+class SkipGroup extends Error {}
 
 /** Like addPack, for a pack that is already a member of an older group (compaction). */
 async function addToNewGroup(setId: string, protection: Protection, name: string, p: string, size: number) {
@@ -770,7 +817,7 @@ function summary(setId: string): Record<string, number> {
 }
 
 /** Parity changes of one set run one at a time (two pack uploads can finish together). */
-const locks = new Map<string, Promise<unknown>>();
+const locks = ps.locks;
 function serial<A extends unknown[], R>(fn: (setId: string, ...a: A) => Promise<R>) {
   return (setId: string, ...a: A): Promise<R> => {
     const prev = locks.get(setId) ?? Promise.resolve();

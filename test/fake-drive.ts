@@ -29,6 +29,7 @@ export type Op =
   | 'deleteNodes'
   | 'restoreNodes'
   | 'moveNodes'
+  | 'copyNodes'
   | 'readRange'
   | 'downloadNode'
   | 'folderSize';
@@ -48,6 +49,7 @@ export class FakeDrive implements DriveService {
     deleteNodes: 0,
     restoreNodes: 0,
     moveNodes: 0,
+    copyNodes: 0,
     readRange: 0,
     downloadNode: 0,
     folderSize: 0,
@@ -367,6 +369,26 @@ export class FakeDrive implements DriveService {
       this.changed(from);
       this.changed(parentUid);
       return { uid, ok: true };
+    });
+  }
+
+  async copyNodes(items: { uid: string; name?: string }[], parentUid: string) {
+    this.calls.copyNodes++;
+    this.fault('copyNodes');
+    const copy = (src: FNode, parent: string, name: string): FNode => {
+      const n: FNode = { uid: randomUUID(), parentUid: parent, name, kind: src.kind, revisions: src.revisions.slice(-1).map((r) => ({ ...r, uid: randomUUID() })), trashed: false };
+      this.nodes.set(n.uid, n);
+      for (const c of [...this.nodes.values()]) if (c.parentUid === src.uid && !c.trashed) copy(c, n.uid, c.name);
+      return n;
+    };
+    return items.map(({ uid, name }) => {
+      const src = this.nodes.get(uid);
+      if (!src) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
+      const target = name ?? src.name;
+      if (this.childNamed(parentUid, target)) return { uid, ok: false, error: 'exists', code: 'NAME_CONFLICT' as const };
+      const n = copy(src, parentUid, target);
+      this.changed(parentUid);
+      return { uid, ok: true, newUid: n.uid };
     });
   }
 

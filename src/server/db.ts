@@ -86,8 +86,8 @@ let _db: DatabaseSync | null = null;
  *     (an existing Drive folder is never re-listed just to find already-uploaded files). Purely ADDITIVE, so a CLI-era image can still open
  *     the same file after a rollback (it ignores columns and tables it does not
  *     know, and every one of its statements names its columns explicitly).
- *  4  archive_* tables for Versioned sets (src/server/archive/schema.ts). Only new
- *     tables: Versioned sets never enter backup_sets, so an older image, which
+ *  4  archive_* tables for Versioned sets (src/server/archive/schema.ts) and the
+ *     index idx_catalog_size (move detection). Only new tables and an index: Versioned sets never enter backup_sets, so an older image, which
  *     reads an unknown mode as "Add new", can neither see nor run them.
  */
 const SCHEMA_VERSION = 4;
@@ -225,6 +225,8 @@ function migrate(db: DatabaseSync) {
     )`);
     // v4: Versioned sets.
     createArchiveSchema(db);
+    // v4: files by size, for "moved or renamed locally" (partial: files only).
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_catalog_size ON backup_catalog (set_id, size) WHERE kind = 'file'`);
     // Remember that this DB came from a CLI-era release (decides session takeover).
     if (v === 0 && hasData) db.prepare('INSERT OR IGNORE INTO app_meta (key, value) VALUES (?, ?)').run('upgrade.fromCli', String(Date.now()));
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);

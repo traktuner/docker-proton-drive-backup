@@ -141,6 +141,8 @@ export interface DriveService {
   restoreNodes?(uids: string[]): Promise<NodeOpResult[]>;
   /** Move nodes into another folder. */
   moveNodes?(uids: string[], parentUid: string): Promise<NodeOpResult[]>;
+  /** Copy nodes into a folder, optionally under a new name; done on the server (no upload). */
+  copyNodes?(items: { uid: string; name?: string }[], parentUid: string): Promise<(NodeOpResult & { newUid?: string })[]>;
   /**
    * The bytes [offset, offset + length) of the active revision of a file, through
    * the SDK's seekable stream (not verified against the manifest signature; the

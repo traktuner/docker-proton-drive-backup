@@ -20,6 +20,8 @@ let createRuntime: (o: unknown) => Promise<ProtonRuntime>;
 let mapError: (e: unknown) => { code: string };
 let scopedSignal: (p?: AbortSignal) => { signal: AbortSignal; dispose(): void };
 let fileStream: (abs: string, o: object, h: import('node:crypto').Hash) => { stream: ReadableStream<Uint8Array>; close(): void };
+let DiagnosticBaseForTests: new (client: unknown, options: unknown) => { verifyContentPeak(node: unknown): AsyncGenerator<{ type: string }> };
+let SeekableStreamForTests: new (source: object) => ReadableStream<Uint8Array>;
 let LruCache: new <T>(max: number) => {
   setEntity(k: string, v: T, tags?: string[]): Promise<void>;
   getEntity(k: string): Promise<T>;
@@ -31,7 +33,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -122,6 +124,49 @@ describe('build patches', () => {
     const bundle = fs.readFileSync(path.join(ROOT, 'dist-proton/runtime.mjs'), 'utf8');
     expect(bundle).toContain('PDB_SDK_BUFFERED_BLOCKS');
     expect(bundle).not.toMatch(/MAX_BUFFERED_BLOCKS\s*=\s*15/);
+  });
+
+  it('patch 10: the Quick check gives every download slot back (12 files through 5 slots)', async () => {
+    // Same contract as the SDK's download queue: 5 slots per client; a slot comes
+    // back when the seekable stream ends, is cancelled, or via onFinish.
+    let inUse = 0;
+    let most = 0;
+    const waiting: (() => void)[] = [];
+    const release = () => {
+      inUse--;
+      waiting.shift()?.();
+    };
+    const client = {
+      getFileDownloader: async (node: { uid: string }) => {
+        while (inUse >= 5) await new Promise<void>((r) => waiting.push(r));
+        most = Math.max(most, ++inUse);
+        let done = false;
+        const finish = () => {
+          if (!done) (done = true), release();
+        };
+        return {
+          onFinish: finish,
+          getSeekableStream: () => {
+            // An old revision without claimed block sizes: the SDK throws here.
+            if (node.uid.endsWith('-old')) throw new Error('Revision does not have defined claimed block sizes');
+            return new SeekableStreamForTests({ pull: (c: ReadableStreamDefaultController<Uint8Array>) => c.enqueue(new Uint8Array(4096).fill(1)), cancel: finish, seek: async () => {} });
+          },
+        };
+      },
+    };
+    const diag = new DiagnosticBaseForTests(client, { verifyContent: 'peakOnly' });
+    const findings: string[] = [];
+    const all = (async () => {
+      for (let i = 0; i < 12; i++) {
+        const node = { uid: `f${i}${i % 4 === 3 ? '-old' : ''}`, type: 'file', name: { ok: true, value: `f${i}` }, mediaType: 'image/jpeg' };
+        for await (const r of diag.verifyContentPeak(node)) findings.push(r.type);
+      }
+    })();
+    const hung = new Promise((_, rej) => setTimeout(() => rej(new Error(`hung with ${inUse} slots in use`)), 5000));
+    await Promise.race([all, hung]);
+    expect(inUse).toBe(0);
+    expect(most).toBe(1);
+    expect(findings).toEqual(['content_download_error', 'content_download_error', 'content_download_error']); // the 3 old revisions
   });
 });
 

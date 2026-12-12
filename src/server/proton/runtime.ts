@@ -298,6 +298,9 @@ export function cryptoKeyCount(): number {
 
 /** For test/crypto-keystore.test.ts: drives the real endpoint the SDK uses. */
 export { CryptoProxy };
+/** For the build-patch test (PATCHES.md #10): the classes the patched peak check uses. */
+export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
+export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;
@@ -755,9 +758,20 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
     const diag = initDiagnostic(clientParams as never);
     const node = await sdk.getNode(folderUid);
-    const it = diag.verifyNodeTree(node as never, { verifyContent: o.content, verifyThumbnails: false, expectedStructure: o.expected as never }, (p) => o.onProgress?.(p));
-    for await (const r of it as AsyncIterable<Record<string, any>>) {
-      if (o.signal?.aborted) return;
+    const it = (diag.verifyNodeTree(node as never, { verifyContent: o.content, verifyThumbnails: false, expectedStructure: o.expected as never }, (p) => o.onProgress?.(p)) as AsyncIterable<Record<string, any>>)[Symbol.asyncIterator]();
+    // Stop must end the check even while the SDK waits on a request: stop waiting
+    // and leave the fresh diagnostic client to the garbage collector.
+    const stopped = new Promise<IteratorResult<Record<string, any>>>((resolve) => {
+      if (o.signal?.aborted) resolve({ done: true, value: undefined });
+      o.signal?.addEventListener('abort', () => resolve({ done: true, value: undefined }), { once: true });
+    });
+    for (;;) {
+      const step = await Promise.race([it.next(), stopped]);
+      if (step.done || o.signal?.aborted) {
+        if (!step.done) void it.return?.(undefined)?.catch?.(() => {});
+        return;
+      }
+      const r = step.value;
       const t = String(r.type);
       if (t === 'metric' || t === 'log_warning' || t === 'log_error') continue;
       const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;

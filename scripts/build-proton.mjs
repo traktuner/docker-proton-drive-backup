@@ -23,6 +23,26 @@ const SDK_PATCHES = [
     from: 'const MAX_BUFFERED_BLOCKS = 15;',
     to: 'const MAX_BUFFERED_BLOCKS = Math.max(1, Number(process.env.PDB_SDK_BUFFERED_BLOCKS) || 6);',
   },
+  // Patch 10 (PATCHES.md): "Check on Drive" Quick reads the first KiB of each
+  // file through a seekable stream and drops it. The download slot (5 per client)
+  // comes back only when that stream ends, is cancelled or aborted, so the check
+  // hung for good after 5 files. Cancel the stream after the read; if the stream
+  // cannot even be created (no claimed block sizes), give the slot back directly.
+  {
+    file: /drive-sdk[\\/]dist[\\/]diagnostic[\\/]sdkDiagnosticBase\.js$/,
+    from: `            const stream = downloader.getSeekableStream();
+            const peak = await stream.read(1024);`,
+    to: `            let stream;
+            let peak;
+            try {
+                stream = downloader.getSeekableStream();
+                peak = await stream.read(1024);
+            } finally {
+                /* PDB patch 10: give the download slot back */
+                if (stream) await stream.reader?.cancel('peak read done').catch(()=>{});
+                else downloader.onFinish?.();
+            }`,
+  },
 ];
 const applied = new Set();
 const sdkPatches = {

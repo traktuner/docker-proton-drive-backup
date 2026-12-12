@@ -258,7 +258,11 @@ async function driveCheck([rel = 'check1k', count = '1000']: string[]) {
     const t0 = Date.now();
     const r = startCheck(set.id, level);
     if (!r.ok) throw new Error(r.error);
-    while (runningCheck()) await new Promise((x) => setTimeout(x, 1000));
+    let tick = 0;
+    while (runningCheck()) {
+      await new Promise((x) => setTimeout(x, 1000));
+      if (++tick % 30 === 0) console.error(`[spike] ${level} after ${tick} s: ${JSON.stringify(runningCheck()?.progress ?? null)}`);
+    }
     const res = lastCheck(set.id)!;
     out({ test: `drive-check-${level}`, files: Number(count), seconds: Math.round((Date.now() - t0) / 1000), requests: res.requests, checkedNodes: res.checkedNodes, ok: res.ok, messages: res.messages, per1000: { requests: Math.round((res.requests / Number(count)) * 1000), seconds: Math.round(((Date.now() - t0) / 1000 / Number(count)) * 1000) } });
   }

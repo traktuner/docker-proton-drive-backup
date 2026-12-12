@@ -215,6 +215,7 @@ export async function createRuntime(opts) {
     },
     async rename(uid, name) {
       need();
+      op('sdk', 'rename', { uid, name });
       return mutate((st) => {
         st.nodes[uid].name = name;
         return view(st.nodes[uid]);

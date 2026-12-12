@@ -4,6 +4,7 @@ import { versions } from '@/server/drive';
 import { LOCAL_ROOT } from '@/server/local';
 import { getUserInfo } from '@/server/quota';
 import { getMirrorSafetyConfig } from '@/server/mirror-safety';
+import { runtime } from '@/server/drive';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,5 +23,6 @@ export async function GET() {
     account: { email: user?.email ?? null, displayName: user?.displayName ?? null },
     quota: user?.quota ?? null,
     productUsed: user?.productUsed ?? {},
+    sdkMetrics: (await runtime().catch(() => null))?.sdkMetrics?.() ?? null,
   });
 }

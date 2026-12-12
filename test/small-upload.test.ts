@@ -81,3 +81,27 @@ describe('small-file upload', () => {
     expect(f.smallFileUpload).toBe(true);
   });
 });
+
+describe('SDK metrics', () => {
+  it('aggregates upload, download, crypto and error events in fixed counters', async () => {
+    const { SdkMetrics } = (await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href)) as {
+      SdkMetrics: new () => { onEvent(m: unknown): void; snapshot(): Record<string, any> };
+    };
+    const m = new SdkMetrics();
+    m.onEvent({ event: { eventName: 'upload', uploadedSize: 1000 } });
+    m.onEvent({ event: { eventName: 'upload', uploadedSize: 10, error: 'rate_limited' } });
+    m.onEvent({ event: { eventName: 'download', downloadedSize: 500, error: 'integrity_error' } });
+    m.onEvent({ event: { eventName: 'performance', type: 'content_encryption', bytesProcessed: 4e6, milliseconds: 100 } });
+    m.onEvent({ event: { eventName: 'decryptionError', field: 'nodeName', uid: 'secret-uid' } });
+    m.onEvent({ event: { eventName: 'apiRetrySucceeded', url: 'x', failedAttempts: 2 } });
+    for (let i = 0; i < 100; i++) m.onEvent({ event: { eventName: 'upload', uploadedSize: 1, error: `weird_${i}` } });
+    const s = m.snapshot();
+    expect(s.upload).toMatchObject({ count: 102, failed: 101, bytes: 1110 });
+    expect(Object.keys(s.upload.errors).length).toBeLessThanOrEqual(25); // bounded
+    expect(s.download).toMatchObject({ count: 1, failed: 1, errors: { integrity_error: 1 } });
+    expect(s.crypto.encryption.MBps).toBe(40);
+    expect(s.decryptionErrors).toEqual({ nodeName: 1 });
+    expect(JSON.stringify(s)).not.toContain('secret-uid');
+    expect(s.apiRetries).toEqual({ succeeded: 1, failedAttempts: 2 });
+  });
+});

@@ -5,6 +5,7 @@ import { progress } from './progress';
 import { control } from './control';
 import { runs } from './runs';
 import { claimBackupSet, releaseBackupSet } from './backup-lock';
+import { refreshFolderSize } from './folder-size';
 
 /**
  * Runs a backup set. Fire-and-forget — the UI polls status. One set runs at a
@@ -104,6 +105,9 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
     aborts.delete(id);
     setBackupRunning(false);
     invalidateFolder(); // the browse cache may predate this run's folders
+    // "On Drive: X" (one request, after the run; failures keep the old value).
+    const folderUid = backupSets.get(id)?.folderUid ?? null;
+    if (folderUid) void drive().then((d) => refreshFolderSize(d, id, folderUid, true)).catch(() => {});
   }
 }
 

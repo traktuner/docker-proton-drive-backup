@@ -133,6 +133,9 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
       </p>
       <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
         Versioned · {scheduleLabel(s)}
+        {s.driveSize && (
+          <span title={`Size of the set's folder as Proton Drive counts it, including items in the Drive trash. Updated ${new Date(s.driveSize.at).toLocaleString()}.`}> · on Drive: {fmtBytes(s.driveSize.size)}</span>
+        )}
         {s.schedule !== 'off' && s.nextRunAt && !running && <span> · next {new Date(s.nextRunAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>}
       </p>
       {fig && <p className="tnum mt-0.5 text-[0.8125rem] text-[color:var(--text)]">{fig}</p>}

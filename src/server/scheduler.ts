@@ -1,6 +1,8 @@
 import { backupSets, type BackupSet } from './db';
 import { runBackupSet } from './runner';
-import { writeGate } from './drive';
+import { writeGate, drive, uploadsBusy } from './drive';
+import { cachedFolderSize, refreshFolderSize, FOLDER_SIZE_TTL } from './folder-size';
+import { archiveSets } from './archive/sets';
 import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
 
 /**
@@ -37,10 +39,23 @@ function reconcileInterrupted() {
 
 let ticking = false;
 
+/** "On Drive: X": refresh sizes older than 6 h, a few sets per tick, never during runs. */
+async function refreshStaleSizes() {
+  if (uploadsBusy()) return;
+  const stale = [
+    ...backupSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+    ...archiveSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+  ].filter((x) => x.uid && Date.now() - (cachedFolderSize(x.id)?.at ?? 0) > FOLDER_SIZE_TTL);
+  if (!stale.length || (await writeGate())) return;
+  const d = await drive();
+  for (const x of stale.slice(0, 3)) await refreshFolderSize(d, x.id, x.uid);
+}
+
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    await refreshStaleSizes().catch(() => {});
     const now = new Date();
     const due = backupSets
       .all()

@@ -143,6 +143,8 @@ export interface DriveService {
    * caller verifies). Shorter only at the end of the file.
    */
   readRange?(nodeUid: string, offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Size of everything below a folder, computed by Proton (one request; includes trashed items). */
+  folderSize?(uid: string, signal?: AbortSignal): Promise<{ size: number; descendants: number }>;
   /** The whole active revision, verified by the SDK (block hashes, manifest), chunk by chunk. Returns bytes. */
   downloadNode?(nodeUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
 }

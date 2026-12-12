@@ -888,6 +888,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
+    folderSize: (uid, signal) =>
+      guard(async () => {
+        const r = await sdk.getFolderSize(uid, signal);
+        return { size: r.size, descendants: r.numberOfDescendants };
+      }),
     deleteNodes: (uids) => guard(async () => nodeResults(sdk.deleteNodes(uids))),
     restoreNodes: (uids) => guard(async () => nodeResults(sdk.restoreNodes(uids))),
     moveNodes: (uids, parentUid) => guard(async () => nodeResults(sdk.moveNodes(uids, parentUid))),

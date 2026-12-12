@@ -30,7 +30,8 @@ export type Op =
   | 'restoreNodes'
   | 'moveNodes'
   | 'readRange'
-  | 'downloadNode';
+  | 'downloadNode'
+  | 'folderSize';
 
 export class FakeDrive implements DriveService {
   nodes = new Map<string, FNode>();
@@ -49,6 +50,7 @@ export class FakeDrive implements DriveService {
     moveNodes: 0,
     readRange: 0,
     downloadNode: 0,
+    folderSize: 0,
   };
   /** Every call since the last reset(), in order (request counter for "0 requests" assertions). */
   get totalCalls() {
@@ -290,6 +292,19 @@ export class FakeDrive implements DriveService {
       this.changed(n.parentUid);
       return { uid, ok: true };
     });
+  }
+
+  /** Everything below a folder, trashed items included (like Proton's getFolderSize). */
+  async folderSize(uid: string) {
+    this.calls.folderSize++;
+    if (!this.nodes.get(uid)) throw new DriveError('NOT_FOUND', 'folder not found');
+    let size = 0;
+    const ids = this.descendants(uid);
+    for (const d of ids) {
+      const n = this.nodes.get(d)!;
+      size += n.revisions.reduce((a, r) => a + r.size, 0);
+    }
+    return { size, descendants: ids.length };
   }
 
   /** Permanent deletion: only for trashed nodes (like Proton). */

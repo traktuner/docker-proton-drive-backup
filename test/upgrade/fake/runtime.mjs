@@ -167,6 +167,22 @@ export async function createRuntime(opts) {
     moveNodes: nodeOp('move', (st, n, parentUid) => {
       n.parentUid = parentUid;
     }),
+    async folderSize(uid) {
+      need();
+      const st = load();
+      op('sdk', 'folderSize', { uid });
+      let size = 0;
+      let descendants = 0;
+      const walk = (p) => {
+        for (const n of Object.values(st.nodes)) if (n.parentUid === p) {
+          descendants++;
+          size += n.revisions.reduce((a, r) => a + r.size, 0);
+          walk(n.uid);
+        }
+      };
+      walk(uid);
+      return { size, descendants };
+    },
     async readRange(uid, offset, length) {
       need();
       op('sdk', 'readRange', { uid });

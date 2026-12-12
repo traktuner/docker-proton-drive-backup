@@ -335,7 +335,10 @@ export class RestAdapter {
 
   private async post(req: http.IncomingMessage, send: (s: number, b?: string, h?: Record<string, string | number>) => void, type: FileType, name: string) {
     const existing = repoCatalog.get(this.setId, type, name);
-    if (existing && existing.state !== 'gone') {
+    // A pack that is on Drive but not yet in a parity group (its first POST failed
+    // after the upload): take the body again for the parity sum, skip the upload.
+    const needsParity = !!existing && existing.state !== 'gone' && type === 'data' && !!this.o.onPackStored && !this.o.isStripeMember?.(name);
+    if (existing && existing.state !== 'gone' && !needsParity) {
       // Sent again after a finished upload: nothing to do. A retired pack that
       // restic writes again becomes live again (same content, same name).
       req.resume();
@@ -367,10 +370,14 @@ export class RestAdapter {
       if (declared !== size) return send(400, 'incomplete body');
       if (type !== 'config' && hash.digest('hex') !== name) return send(400, 'content does not match its name');
       if (ctrl.signal.aborted) return send(500, 'deleted during upload');
-      const slot = type === 'data' ? this.packSlot : this.smallSlot;
-      await slot(async () => {
-        await this.o.repo.upload(type, name, spool, size, AbortSignal.any([ctrl.signal, this.closing.signal]));
-      });
+      if (needsParity) {
+        if (existing!.state === 'retired') repoCatalog.setState(this.setId, type, name, 'ok');
+      } else {
+        const slot = type === 'data' ? this.packSlot : this.smallSlot;
+        await slot(async () => {
+          await this.o.repo.upload(type, name, spool, size, AbortSignal.any([ctrl.signal, this.closing.signal]));
+        });
+      }
       if (type === 'locks') lockCatalog.record(this.setId, name, this.o.owner);
       if (type === 'data') {
         if (this.o.onPackStored) await this.o.onPackStored(name, spool, size);

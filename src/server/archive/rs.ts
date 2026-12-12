@@ -95,10 +95,11 @@ export function rebuildPlan(k: number, lost: number[], rows: number[]): { rows: 
 
 /**
  * Worker thread source (eval: true; no imports, so it works in the Next.js
- * standalone bundle). Messages:
- *   { op: 'add', rows: string[] (in), out: string[] (out), pack: string, coefs: number[], length: number }
- *     writes out[j] = rows[j] (or zeros) ^ coefs[j]·pack, each `length` bytes long.
- * Files are processed in 4 MiB chunks: memory stays bounded.
+ * standalone bundle). One operation:
+ *   { op: 'combine', inputs: [{ path: string, coef: number }], out: string, length: number }
+ *     out = Σ coef·input, every input zero-padded to `length` bytes.
+ * Running parity sums, syndromes and rebuilt members are all such combinations.
+ * Files are processed in 4 MiB chunks, so memory stays bounded.
  */
 export const WORKER_SOURCE = `
 const { parentPort } = require('node:worker_threads');
@@ -109,35 +110,33 @@ const mul = (a, b) => (a === 0 || b === 0 ? 0 : EXP[LOG[a] + LOG[b]]);
 const tables = new Map();
 const row = (c) => { let t = tables.get(c); if (!t) { t = new Uint8Array(256); for (let b = 0; b < 256; b++) t[b] = mul(c, b); tables.set(c, t); } return t; };
 const CH = 4 << 20;
-function add(msg) {
-  const { rows, out, pack, coefs, length } = msg;
-  const pfd = fs.openSync(/*turbopackIgnore: true*/ pack, 'r');
-  const ins = rows.map((p) => (p ? fs.openSync(/*turbopackIgnore: true*/ p, 'r') : -1));
-  const outs = out.map((p) => fs.openSync(/*turbopackIgnore: true*/ p, 'w', 0o600));
-  const pbuf = Buffer.alloc(CH), buf = Buffer.alloc(CH);
+function combine(msg) {
+  const { inputs, out, length } = msg;
+  const fds = inputs.map((x) => fs.openSync(x.path, 'r'));
+  const ofd = fs.openSync(out, 'w', 0o600);
+  const acc = Buffer.alloc(CH), buf = Buffer.alloc(CH);
   try {
     for (let off = 0; off < length; off += CH) {
       const n = Math.min(CH, length - off);
-      pbuf.fill(0, 0, n);
-      fs.readSync(pfd, pbuf, 0, n, off);
-      for (let j = 0; j < out.length; j++) {
+      acc.fill(0, 0, n);
+      for (let k = 0; k < inputs.length; k++) {
+        const c = inputs[k].coef;
+        if (c === 0) continue;
         buf.fill(0, 0, n);
-        if (ins[j] >= 0) fs.readSync(ins[j], buf, 0, n, off);
-        const c = coefs[j];
-        if (c === 1) { for (let i = 0; i < n; i++) buf[i] ^= pbuf[i]; }
-        else { const t = row(c); for (let i = 0; i < n; i++) buf[i] ^= t[pbuf[i]]; }
-        fs.writeSync(outs[j], buf, 0, n, off);
+        fs.readSync(fds[k], buf, 0, n, off);
+        if (c === 1) { for (let i = 0; i < n; i++) acc[i] ^= buf[i]; }
+        else { const t = row(c); for (let i = 0; i < n; i++) acc[i] ^= t[buf[i]]; }
       }
+      fs.writeSync(ofd, acc, 0, n, off);
     }
-    for (const fd of outs) fs.fsyncSync(fd);
+    fs.fsyncSync(ofd);
   } finally {
-    fs.closeSync(pfd);
-    for (const fd of ins) if (fd >= 0) fs.closeSync(fd);
-    for (const fd of outs) fs.closeSync(fd);
+    for (const fd of fds) fs.closeSync(fd);
+    fs.closeSync(ofd);
   }
 }
 parentPort.on('message', (msg) => {
-  try { if (msg.op === 'add') add(msg); parentPort.postMessage({ id: msg.id, ok: true }); }
-  catch (e) { parentPort.postMessage({ id: msg.id, ok: false, error: String(e && e.message || e) }); }
+  try { if (msg.op === 'combine') combine(msg); parentPort.postMessage({ id: msg.id, ok: true }); }
+  catch (e) { parentPort.postMessage({ id: msg.id, ok: false, error: String((e && e.message) || e) }); }
 });
 `;

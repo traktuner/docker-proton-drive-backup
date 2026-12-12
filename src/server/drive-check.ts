@@ -1,6 +1,7 @@
 import { getDb, meta, backupSets, tx } from './db';
 import { runtime } from './drive';
-import { anyBackupSetBusy, lockActivity } from './backup-lock';
+import { anyBackupSetBusy, claimCount } from './backup-lock';
+import { normalizeProtonPath } from '@/lib/proton-path';
 import { DriveError, type CheckNode, type CheckSession, type ExpectedNode, type VerifyTreeResult } from './proton/types';
 
 /**
@@ -645,11 +646,13 @@ async function work(l: Live) {
     l.closed = true;
   };
   let failure: { e: unknown } | null = null;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     if (!rt.openCheck) throw new Error('This build cannot check on Drive.');
     session = rt.openCheck({ content: job.level === 'full' ? true : 'peakOnly', signal });
     let wake = () => {};
-    let drainUntil: number | null = null;
+    let drained: Promise<unknown> | null = null;
+    let drainOver = false;
     signal.addEventListener('abort', () => wake(), { once: true }); // the loop may be waiting on folders that hang
     const ctx: Ctx = {
       l,
@@ -661,6 +664,11 @@ async function work(l: Live) {
       rt,
       slots: { active: 0, waiting: [] },
       listed: () => wake(),
+      activity: (
+        (ids) => () =>
+          claimCount(ids)
+      )(relatedSets(job.setId)),
+      dropped: new Set(),
     };
     // A pool of folders: a new one starts as soon as one ends (a subfolder is
     // pending as soon as its parent's listing is committed). The first failure
@@ -690,11 +698,15 @@ async function work(l: Live) {
       // Once stopped, wait a few seconds for the folders in work (they save what is
       // done), not for SDK calls that may hang until their timeouts: a closed job
       // takes no late writes.
-      if (signal.aborted) drainUntil ??= Date.now() + DRAIN_MS;
+      if (signal.aborted && !drained) {
+        // At a container stop shorter than suspendChecks waits, so the last save still happens.
+        const ms = signal.reason === 'shutdown' ? DRAIN_MS / 2 : DRAIN_MS;
+        drained = new Promise<void>((r) => (drainTimer = setTimeout(r, ms))).then(() => (drainOver = true));
+      }
       const waits: Promise<unknown>[] = [...inWork.values(), new Promise<void>((r) => (wake = r))];
-      if (drainUntil != null) waits.push(new Promise((r) => setTimeout(r, Math.max(0, drainUntil! - Date.now()))));
+      if (drained) waits.push(drained);
       await Promise.race(waits);
-      if (drainUntil != null && Date.now() >= drainUntil) break;
+      if (drainOver) break;
     }
     if (failure) throw failure.e;
     checkSet(ctx);
@@ -721,6 +733,7 @@ async function work(l: Live) {
     if (e instanceof Stopped) return finish(job, { error: 'The check stopped unexpectedly. Start it again.' });
     finish(job, { error: e instanceof Error ? e.message : String(e) });
   } finally {
+    clearTimeout(drainTimer);
     session?.dispose();
   }
 }
@@ -736,6 +749,25 @@ interface Ctx {
   slots: { active: number; waiting: (() => void)[] };
   /** A folder's listing is committed: its subfolders can start. */
   listed: () => void;
+  /** Claims of the sets that can change this set's folder (itself and sets nested with it). */
+  activity: () => number;
+  /** Children whose result was dropped once because a run of such a set crossed it. */
+  dropped: Set<string>;
+}
+
+/** This set and every set whose Drive folder contains or lies inside its folder. */
+function relatedSets(setId: string): string[] {
+  const folderOf = (s: { targetPath: string; targetSubfolder: string }) => `${normalizeProtonPath(s.targetPath).replace(/\/+$/, '')}/${s.targetSubfolder}/`;
+  const me = backupSets.get(setId);
+  if (!me) return [setId];
+  const mine = folderOf(me);
+  return backupSets
+    .all()
+    .filter((s) => {
+      const f = folderOf(s);
+      return s.id === setId || f.startsWith(mine) || mine.startsWith(f);
+    })
+    .map((s) => s.id);
 }
 
 const sortKey = (c: CheckNode) => (c.name != null ? `0${c.name}` : `1${c.uid}`);
@@ -845,7 +877,10 @@ async function protonAnswers(ctx: Ctx): Promise<boolean> {
   const ok = await ctx.s
     .node(ctx.set.folderUid ?? '', signal)
     .then((n) => (ctx.s.release([n]), true))
-    .catch((e) => !transientError(e));
+    .catch((e) => {
+      if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') throw e; // continues after the next sign-in
+      return !transientError(e);
+    });
   if (signal.aborted) throw new Stopped();
   return ok;
 }
@@ -865,14 +900,17 @@ async function folder(ctx: Ctx, f: Folder): Promise<void> {
   const job = l.job;
   const db = getDb();
   checkSet(ctx);
-  // Any backup, restore, edit or download that starts from here on may change what
-  // is on Drive: then the folder is listed again (from its checkpoint).
-  const epoch = lockActivity();
-  const changed = () => lockActivity() !== epoch;
+  // A run (or edit) of this set, or of a set nested with it, that starts after the
+  // listing may change the folder: then it is listed again (from its checkpoint).
+  let epoch = ctx.activity();
+  const changed = () => ctx.activity() !== epoch;
   let node: CheckNode | null = null;
   let kids: CheckNode[];
   try {
-    const n = (node = await retry(ctx, () => s.node(f.node_uid, l.ctrl.signal)));
+    const n = (node = await retry(ctx, () => {
+      epoch = ctx.activity(); // when the gate opened: claims during a pause cost no listing
+      return s.node(f.node_uid, l.ctrl.signal);
+    }));
     kids = await retry(ctx, () => s.children(n, l.ctrl.signal));
   } catch (e) {
     if (node) s.release([node]);
@@ -898,7 +936,10 @@ async function folder(ctx: Ctx, f: Folder): Promise<void> {
     const byName = new Map((expected?.children ?? []).map((c) => [c.name, c]));
     /** The subfolders to walk (rows that exist already stay as they are). */
     const addSubfolders = () => {
-      const ins = db.prepare("INSERT OR IGNORE INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?)");
+      // A row that waits takes the newest listing (a folder replaced under the same name, an expectation that is new).
+      const ins = db.prepare(
+        "INSERT INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?) ON CONFLICT (set_id, rel) DO UPDATE SET node_uid = excluded.node_uid, expected = excluded.expected, split = excluded.split WHERE state = 'pending'",
+      );
       for (const c of kids) {
         if (!c.folder) continue;
         const part = c.name != null && / · part \d+$/.test(c.name);
@@ -936,6 +977,10 @@ async function folder(ctx: Ctx, f: Folder): Promise<void> {
       });
       ctx.listed();
     } else if (!ctx.gone()) {
+      if (changed()) {
+        relist = true; // the listing may be from before a change: list again before trusting it
+        return;
+      }
       // Listed before (restart, or again after a backup): a subfolder that is new since then is walked too.
       // Its structure was compared with the first listing; that is not repeated.
       tx(addSubfolders);
@@ -986,8 +1031,12 @@ async function folder(ctx: Ctx, f: Folder): Promise<void> {
           }
           const r = await verifyOnce(ctx, c, c.name != null ? byName.get(c.name) : undefined, node!.uid);
           if (changed()) {
-            relist = true; // it ran during this check: the result may be from before the change
-            return;
+            relist = true; // a run crossed this check: the result may be from before the change
+            // Once per item: a check that takes longer than the gap between runs (a Full check of a huge file) still ends.
+            if (!ctx.dropped.has(c.uid)) {
+              ctx.dropped.add(c.uid);
+              return;
+            }
           }
           results[i] = r;
           commit('some');
@@ -1042,7 +1091,10 @@ async function verifyOnce(ctx: Ctx, c: CheckNode, expected: ExpectedNode | undef
       answers = await ctx.s
         .node(parentUid, signal)
         .then((n) => (ctx.s.release([n]), true))
-        .catch((e) => !transientError(e));
+        .catch((e) => {
+          if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') throw e;
+          return !transientError(e);
+        });
       if (signal.aborted) throw new Stopped();
       if (!answers) backOff();
     }

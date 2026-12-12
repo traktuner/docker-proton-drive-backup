@@ -414,8 +414,9 @@ The check runs **in the background on the server**:
 - You can close the dialog or the browser. The set's row shows the progress
   ("1,200 of 394,000 items · 5.2 items/s · about 21 h left") with **Stop check**.
 - **Backups and restores come first.** While any set runs, restores, downloads or
-  runs a test restore, the check pauses; then it lists the folders it was working
-  on again (the backup may have changed them) and continues. When Proton asks the
+  runs a test restore, the check pauses and then continues. After a run of the
+  checked set (or of a set whose folder lies inside it, or contains it), it first
+  lists the folders it was working on again, since the run may have changed them. When Proton asks the
   app to slow down (429 or server errors), the check pauses and then checks one
   item at a time for a while. While Proton cannot be reached at all, the check
   waits and tries again (for about 2 hours) instead of reporting

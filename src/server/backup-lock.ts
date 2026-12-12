@@ -11,14 +11,15 @@
  */
 const g = globalThis as unknown as { __pdBusyBackupSets?: Set<string> };
 const busyBackupSets = g.__pdBusyBackupSets ?? (g.__pdBusyBackupSets = new Set<string>());
-const fg = globalThis as unknown as { __pdForeground?: { n: number; activity: number } };
-const foreground = fg.__pdForeground ?? (fg.__pdForeground = { n: 0, activity: 0 });
-if (foreground.activity === undefined) foreground.activity = 0;
+const fg = globalThis as unknown as { __pdForeground?: { n: number }; __pdClaims?: Map<string, number> };
+const foreground = fg.__pdForeground ?? (fg.__pdForeground = { n: 0 });
+/** Claims per set since the start of the process (Check on Drive lists a folder again after one). */
+const claims = fg.__pdClaims ?? (fg.__pdClaims = new Map<string, number>());
 
 export function claimBackupSet(id: string): boolean {
   if (busyBackupSets.has(id)) return false;
   busyBackupSets.add(id);
-  foreground.activity++;
+  claims.set(id, (claims.get(id) ?? 0) + 1);
   return true;
 }
 
@@ -36,16 +37,17 @@ export function isBackupSetBusy(id: string): boolean {
  */
 export function holdForeground(): () => void {
   foreground.n++;
-  foreground.activity++;
   let done = false;
   return () => {
     if (!done) (done = true), foreground.n--;
   };
 }
 
-/** Counts every claim and foreground hold: a change means something may have changed on Drive since. */
-export function lockActivity(): number {
-  return foreground.activity;
+/** How often these sets were claimed (run, edit, restore): a change means their folders on Drive may have changed. */
+export function claimCount(ids: readonly string[]): number {
+  let n = 0;
+  for (const id of ids) n += claims.get(id) ?? 0;
+  return n;
 }
 
 /** Any set running, restoring or being edited, or other foreground Drive work ("Check on Drive" waits for these). */

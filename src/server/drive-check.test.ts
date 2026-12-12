@@ -57,6 +57,8 @@ let throwsOn = new Set<string>();
 let pausesSeen = new Set<string>();
 /** Fake timers fire this much late (real timers do). */
 let lateMs = 0;
+/** Folder listings (children calls). */
+let listings = 0;
 
 const index = (n: TNode) => {
   byUid.set(n.uid, n);
@@ -94,6 +96,7 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
     },
     async children(f: CheckNode) {
       stats.total++;
+      listings++;
       need(f);
       down();
       return (byUid.get(f.uid)?.children ?? []).map(view);
@@ -181,9 +184,17 @@ const rt = {
 let now = 1_000_000;
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
+/** A run of a set (its claim); released after each test, also a failed one. */
+let runs: string[] = [];
+const claimRun = (id: string) => {
+  runs.push(id);
+  return claimBackupSet(id);
+};
+
 beforeEach(async () => {
   await suspendChecks(1000);
   releaseBackupSet('another-set');
+  for (const id of runs.splice(0)) releaseBackupSet(id);
   getDb().exec('DELETE FROM backup_sets; DELETE FROM backup_catalog; DELETE FROM drive_parts; DELETE FROM app_meta; DELETE FROM drive_check_folders;');
   setRuntimeForTests(rt);
   script = {};
@@ -199,6 +210,7 @@ beforeEach(async () => {
   throwsOn = new Set();
   pausesSeen = new Set();
   lateMs = 0;
+  listings = 0;
   now = 1_000_000;
   setCheckClockForTests({
     now: () => now,
@@ -876,7 +888,7 @@ describe('Check on Drive: the background job', () => {
     onVerify = (uid) => {
       if (uid === 'p12') {
         onVerify = null;
-        claimBackupSet('another-set');
+        claimRun(s.id);
       }
     };
     startCheck(s.id, 'quick');
@@ -892,7 +904,7 @@ describe('Check on Drive: the background job', () => {
     const t = Date.now();
     getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel = 'Chk/photos/p7.jpg'").run(s.id);
     catalog.upsertFile(s.id, 'Chk/photos/pz.jpg', 1, t, 'e'.repeat(40), t, 'pz');
-    releaseBackupSet('another-set');
+    releaseBackupSet(s.id);
     await finished();
     expect(verifies).toContain('pz');
     expect(verifies).not.toContain('p7');
@@ -915,7 +927,7 @@ describe('Check on Drive: the background job', () => {
     onVerify = (uid) => {
       if (uid === 'docs') {
         onVerify = null; // the root's first child: its listing is committed, zold waits for a place
-        claimBackupSet('another-set');
+        claimRun(s.id);
       }
     };
     startCheck(s.id, 'quick');
@@ -926,7 +938,7 @@ describe('Check on Drive: the background job', () => {
     tree.children = tree.children!.filter((c) => c.uid !== 'zold' && c.uid !== 'zkept');
     for (const u of ['zold', 'zold-f', 'zkept', 'zkept-f']) byUid.delete(u);
     getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel LIKE 'Chk/zold%'").run(s.id);
-    releaseBackupSet('another-set');
+    releaseBackupSet(s.id);
     await finished();
     const r = lastCheck(s.id)!;
     expect(r.samples).toEqual({ unreachable: ['zkept'] });
@@ -1022,12 +1034,12 @@ describe('Check on Drive: the background job', () => {
     startCheck(s.id, 'quick');
     await until(() => !!hold && active === NODE_PARALLEL);
     expect(verifies).not.toContain('p7');
-    claimBackupSet('another-set'); // a short run …
+    claimRun(s.id); // a short run …
     const photos = byUid.get('photos')!;
     photos.children = photos.children!.filter((c) => c.uid !== 'p7');
     byUid.delete('p7');
     getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel = 'Chk/photos/p7.jpg'").run(s.id);
-    releaseBackupSet('another-set'); // … over before any item in work ends
+    releaseBackupSet(s.id); // … over before any item in work ends
     hold = null;
     open();
     await finished();
@@ -1042,7 +1054,7 @@ describe('Check on Drive: the background job', () => {
     onVerify = (uid) => {
       if (uid === 'p5') {
         onVerify = null;
-        claimBackupSet('another-set');
+        claimRun(s.id);
       }
     };
     startCheck(s.id, 'quick');
@@ -1055,7 +1067,7 @@ describe('Check on Drive: the background job', () => {
     index(sub);
     catalog.upsertDir(s.id, 'Chk/photos/pnew', t, 'pnew');
     catalog.upsertFile(s.id, 'Chk/photos/pnew/f.jpg', 1, t, null, t, 'pnew-f');
-    releaseBackupSet('another-set');
+    releaseBackupSet(s.id);
     await finished();
     expect(verifies).toContain('pnew-f');
     expect(lastCheck(s.id)).toMatchObject({ ok: true });
@@ -1136,6 +1148,123 @@ describe('Check on Drive: the background job', () => {
     expect(lastCheck(s.id)).toMatchObject({ ok: false, cancelled: true });
     hold = null;
   }, 12_000);
+
+  it('runs of unrelated sets, test restores and downloads pause the check but do not make it list again', async () => {
+    const s = makeSet(30);
+    const apart = backupSets.create({ name: 'Apart', sourcePaths: ['/w'], targetPath: '/Other', mode: 'add' });
+    const sibling = backupSets.create({ name: 'Chk2', sourcePaths: ['/v'], targetPath: '/', mode: 'add' }); // "/Chk2" next to "/Chk"
+    let n = 0;
+    onVerify = () => {
+      if (++n % 5 === 0 && n <= 30) {
+        (claimRun(apart.id), releaseBackupSet(apart.id));
+        (claimRun(sibling.id), releaseBackupSet(sibling.id));
+        holdForeground()();
+      }
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(listings).toBe(3); // the set's folder, docs, photos: once each
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+  });
+
+  it('a run of a set nested in this set’s folder makes the folders in work list again', async () => {
+    const s = makeSet(30);
+    const nested = backupSets.create({ name: 'Inner', sourcePaths: ['/z'], targetPath: '/Chk', mode: 'add' });
+    const apart = backupSets.create({ name: 'Apart', sourcePaths: ['/w'], targetPath: '/Other', mode: 'add' });
+    let n = 0;
+    onVerify = () => {
+      n++;
+      if (n === 8) (claimRun(apart.id), releaseBackupSet(apart.id));
+      if (n === 12) (claimRun(nested.id), releaseBackupSet(nested.id));
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(listings).toBeGreaterThan(3);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+  });
+
+  it('an item that every run of the set crosses (a Full check of a huge file) is dropped once, then kept: the check ends', async () => {
+    const s = makeSet(10);
+    let p3 = 0;
+    onVerify = (uid) => {
+      if (uid === 'p3') {
+        p3++;
+        claimRun(s.id); // a run starts and ends while p3 is checked, every time
+        releaseBackupSet(s.id);
+      }
+    };
+    startCheck(s.id, 'full');
+    await finished();
+    expect(p3).toBe(2);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+  });
+
+  it('a sign-in that ends while a folder keeps failing: the job waits for the next sign-in, nothing is written off', async () => {
+    const s = makeSet(3);
+    const host = rt as unknown as { openCheck: typeof fakeSession };
+    const orig = host.openCheck;
+    let fails = 0;
+    host.openCheck = (o) => {
+      const x = orig(o);
+      const ch = x.children;
+      const nd = x.node;
+      x.children = async (f: CheckNode) => {
+        if (f.uid === 'docs') {
+          fails++;
+          throw new Error('fetch failed');
+        }
+        return ch(f);
+      };
+      x.node = async (uid: string) => {
+        if (fails >= 4) throw new DriveError('UNAUTHENTICATED', 'session expired'); // the probe gets a 401
+        return nd(uid);
+      };
+      return x;
+    };
+    try {
+      startCheck(s.id, 'quick');
+      await checkWorkerForTests();
+    } finally {
+      host.openCheck = orig;
+    }
+    expect(lastCheck(s.id)).toBeNull();
+    expect(checkProgress(s.id)).toMatchObject({ waiting: true });
+  });
+
+  it('a subfolder replaced under the same name while it waits is checked under its new node', async () => {
+    const s = makeSet(20);
+    const t = Date.now();
+    for (const name of ['zold', 'zkept']) {
+      catalog.upsertDir(s.id, `Chk/${name}`, t, name);
+      catalog.upsertFile(s.id, `Chk/${name}/f.txt`, 1, t, null, t, `${name}-f`);
+      tree.children!.push({ uid: name, name, folder: true, children: [{ uid: `${name}-f`, name: 'f.txt', folder: false, size: 1 }] });
+    }
+    byUid = new Map();
+    index(tree);
+    onVerify = (uid) => {
+      if (uid === 'docs') {
+        onVerify = null;
+        claimRun(s.id);
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 0);
+    expect(getDb().prepare("SELECT state FROM drive_check_folders WHERE rel = 'zkept'").get()).toEqual({ state: 'pending' });
+    // The run trashed zkept and created it again (new node, same name and content).
+    const old = tree.children!.find((c) => c.uid === 'zkept')!;
+    tree.children = tree.children!.filter((c) => c !== old);
+    const again: TNode = { uid: 'zkept2', name: 'zkept', folder: true, children: [{ uid: 'zkept2-f', name: 'f.txt', folder: false, size: 1 }] };
+    tree.children.push(again);
+    byUid.delete('zkept');
+    byUid.delete('zkept-f');
+    index(again);
+    releaseBackupSet(s.id);
+    await finished();
+    expect(verifies).toContain('zkept2-f');
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+    expect(lastCheck(s.id)!.counts).toEqual({});
+  });
 
   it('describes every category', () => {
     expect(

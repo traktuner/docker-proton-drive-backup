@@ -10,15 +10,33 @@ import { useToast } from './Toast';
 import { useAuth } from './AuthProvider';
 import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER, pad } from '@/lib/schedule';
+import VersionedRow from './versioned/VersionedRow';
+import DriveCheck from './DriveCheck';
+import type { VersionedSet } from './versioned/types';
 
 /** A set as GET /api/backup-sets returns it: the stored set plus live status. */
-interface BackupSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
+interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   nextRunAt?: number | null;
   recentRuns?: RunRow[];
   lastSuccessAt?: number | null;
   /** Local folders continued in "<name> · part N" on Drive (parts = highest part number). */
   splitFolders?: { rel: string; parts: number }[];
   progress?: Progress | null;
+  /** Proton's size of the set's folder (cached, trashed items included). */
+  driveSize?: { size: number; descendants: number; at: number } | null;
+}
+
+/** The list also holds Versioned sets (mode 'versioned', own table); they render in VersionedRow. */
+type BackupSet = FileSet;
+type ListedSet = FileSet | VersionedSet;
+const isVersioned = (s: ListedSet): s is VersionedSet => s.mode === 'versioned';
+
+/** “Server” saved a new version: 1.2 GB new, 98 % unchanged · “Server”: no changes, no new version */
+function versionedToast(n: VersionedSet): string {
+  if (n.lastMessage === 'No changes, no new version') return `“${n.name}”: no changes, no new version`;
+  const m = /^Saved a new version(.*)$/.exec(n.lastMessage ?? '');
+  if (m) return `“${n.name}” saved a new version${m[1]}`;
+  return `“${n.name}” finished — ${n.lastMessage ?? 'done'}`;
 }
 
 type PreviewResult = Omit<EnginePreview, 'ok' | 'newCount' | 'changedCount'>;
@@ -127,7 +145,13 @@ export default function BackupSets({
 }) {
   const { toast } = useToast();
   const { reportAuthError } = useAuth();
-  const [sets, setSets] = useState<BackupSet[]>([]);
+  const [allSets, setAllSets] = useState<ListedSet[]>([]);
+  const sets = allSets.filter((x): x is FileSet => !isVersioned(x));
+  const setSets = (fn: (prev: FileSet[]) => FileSet[]) => setAllSets((prev) => {
+    const files = fn(prev.filter((x): x is FileSet => !isVersioned(x)));
+    const byId = new Map(files.map((f) => [f.id, f]));
+    return prev.map((x) => (isVersioned(x) ? x : byId.get(x.id) ?? x));
+  });
   const [loading, setLoading] = useState(true);
   const [editId, setEditId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Partial<BackupSet>>({});
@@ -148,20 +172,20 @@ export default function BackupSets({
     fetch('/api/backup-sets')
       .then((r) => r.json())
       .then((d) => {
-        const next: BackupSet[] = d.backupSets ?? [];
+        const next: ListedSet[] = d.backupSets ?? [];
         // Toast when a run finishes (running → terminal).
         for (const n of next) {
-          const prev = sets.find((s) => s.id === n.id);
+          const prev = allSets.find((s) => s.id === n.id);
           if (prev?.lastStatus === 'running' && n.lastStatus !== 'running') {
-            if (n.lastStatus === 'success') toast(`“${n.name}” finished — ${n.lastMessage ?? 'done'}`, 'success');
+            if (n.lastStatus === 'success') toast(isVersioned(n) ? versionedToast(n) : `“${n.name}” finished — ${n.lastMessage ?? 'done'}`, 'success');
             else if (n.lastStatus === 'error') {
               toast(`“${n.name}” failed — ${n.lastMessage ?? 'error'}`, 'error');
               reportAuthError(n.lastMessage ?? undefined); // raise the banner if it was a session expiry
-            } else if (n.lastStatus === 'cancelled') toast(`“${n.name}” cancelled`, 'info');
+            } else if (n.lastStatus === 'cancelled') toast(isVersioned(n) ? `“${n.name}” stopped` : `“${n.name}” cancelled`, 'info');
             else if (n.lastStatus === 'paused') toast(`“${n.name}” paused`, 'info');
           }
         }
-        setSets(next);
+        setAllSets(next);
         // Drop the cancelling/pausing flags once a set is no longer running.
         const stillRunning = (id: string) => next.find((s) => s.id === id)?.lastStatus === 'running';
         const prune = (prev: Set<string>) => {
@@ -179,12 +203,12 @@ export default function BackupSets({
   }, [refreshKey]);
 
   useEffect(() => {
-    if (!sets.some((s) => s.lastStatus === 'running')) return;
+    if (!allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing'))) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') load();
     }, 1500);
     return () => clearInterval(t);
-  }, [sets]);
+  }, [allSets]);
 
   const run = async (id: string) => {
     const cur = sets.find((s) => s.id === id);
@@ -232,6 +256,7 @@ export default function BackupSets({
   };
   // Restore test: download a sample of backed-up files and compare them with the originals.
   const [restoring, setRestoring] = useState<Set<string>>(new Set());
+  const [checking, setChecking] = useState<{ id: string; name: string } | null>(null);
   const testRestore = async (id: string) => {
     const name = sets.find((s) => s.id === id)?.name;
     setRestoring((prev) => new Set(prev).add(id));
@@ -354,7 +379,7 @@ export default function BackupSets({
   };
 
   if (loading) return <p className="text-sm text-[color:var(--muted)]">Loading backup sets…</p>;
-  if (sets.length === 0)
+  if (allSets.length === 0)
     return (
       <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[color:var(--border)] px-6 py-10 text-center">
         <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[color:var(--panel-2)]">
@@ -373,8 +398,16 @@ export default function BackupSets({
     );
 
   return (
+    <>
+    {checking && <DriveCheck setId={checking.id} name={checking.name} onClose={() => setChecking(null)} onTestRestore={() => testRestore(checking.id)} />}
     <ul className="grid grid-cols-1 items-start gap-2 xl:grid-cols-2">
-      {sets.map((s) => {
+      {allSets.map((s) => {
+        if (isVersioned(s))
+          return (
+            <li key={s.id} className="min-w-0 rounded-xl border border-[color:var(--border)] bg-[color:var(--panel-2)]/40 p-3 transition hover:border-[color:var(--border-strong)]">
+              <VersionedRow s={s} reload={load} />
+            </li>
+          );
         const editing = editId === s.id;
         return (
           <li
@@ -668,12 +701,12 @@ export default function BackupSets({
                         {verifying.has(s.id) ? 'Verifying…' : 'Verify'}
                       </button>
                       <button
-                        onClick={() => testRestore(s.id)}
+                        onClick={() => setChecking({ id: s.id, name: s.name })}
                         disabled={restoring.has(s.id)}
                         className="pbtn pbtn--ghost px-2.5 py-1.5 text-[0.8125rem]"
-                        title="Restore test — download 20 random backed-up files from Drive and compare them byte for byte with the originals. Changes nothing; works during a backup."
+                        title="Check this backup on Drive (quick or full), or run a test restore of 20 random files. Changes nothing; works during a backup."
                       >
-                        {restoring.has(s.id) ? 'Testing…' : 'Test restore'}
+                        {restoring.has(s.id) ? 'Testing…' : 'Check on Drive'}
                       </button>
                       {s.mode === 'mirror' && s.lastStatus === 'error' && /confirm (the deletion )?in the set's row/.test(s.lastMessage ?? '') && (
                         <button
@@ -709,6 +742,12 @@ export default function BackupSets({
                   </p>
                   <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
                     {MODE_LABEL[s.mode]} · {scheduleLabel(s)}
+                    {s.driveSize && (
+                      <span title={`Size of the set's folder as Proton Drive counts it, including items in the Drive trash. Updated ${new Date(s.driveSize.at).toLocaleString()}.`}>
+                        {' '}
+                        · on Drive: {formatBytes(s.driveSize.size)}
+                      </span>
+                    )}
                     {s.schedule !== 'off' &&
                       s.nextRunAt &&
                       s.lastStatus !== 'running' &&
@@ -918,5 +957,6 @@ export default function BackupSets({
         );
       })}
     </ul>
+    </>
   );
 }

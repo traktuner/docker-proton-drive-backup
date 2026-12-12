@@ -17,12 +17,54 @@ interface FNode {
   trashed: boolean;
 }
 
-export type Op = 'root' | 'getNode' | 'children' | 'createFolder' | 'uploadNew' | 'uploadRevision' | 'trash' | 'rename';
+export type Op =
+  | 'root'
+  | 'getNode'
+  | 'children'
+  | 'createFolder'
+  | 'uploadNew'
+  | 'uploadRevision'
+  | 'trash'
+  | 'rename'
+  | 'deleteNodes'
+  | 'restoreNodes'
+  | 'moveNodes'
+  | 'copyNodes'
+  | 'readRange'
+  | 'downloadNode'
+  | 'folderSize';
 
 export class FakeDrive implements DriveService {
   nodes = new Map<string, FNode>();
   rootUid = 'root';
-  calls: Record<Op, number> = { root: 0, getNode: 0, children: 0, createFolder: 0, uploadNew: 0, uploadRevision: 0, trash: 0, rename: 0 };
+  calls: Record<Op, number> = {
+    root: 0,
+    getNode: 0,
+    children: 0,
+    createFolder: 0,
+    uploadNew: 0,
+    uploadRevision: 0,
+    trash: 0,
+    rename: 0,
+    deleteNodes: 0,
+    restoreNodes: 0,
+    moveNodes: 0,
+    copyNodes: 0,
+    readRange: 0,
+    downloadNode: 0,
+    folderSize: 0,
+  };
+  /** Every call since the last reset(), in order (request counter for "0 requests" assertions). */
+  get totalCalls() {
+    let n = 0;
+    for (const v of Object.values(this.calls)) n += v;
+    return n;
+  }
+  /** Change listeners (the runtime's event subscription): called with the parent folder uid. */
+  changeListeners = new Set<(folderUid: string) => void>();
+  private changed(folderUid: string | null) {
+    if (folderUid) for (const cb of this.changeListeners) cb(folderUid);
+  }
   bytesRead = 0;
   /** Fail the next N calls of an op with a code (consumed in order). */
   faults: { op: Op; code: DriveErrorCode; times: number; afterCommit?: boolean; match?: (name: string) => boolean }[] = [];
@@ -30,6 +72,15 @@ export class FakeDrive implements DriveService {
   maxChildren = Infinity;
   /** Latency of a folder listing (real listings take seconds for big folders). */
   listDelayMs = 0;
+  /** Latency of an upload after the file was read (aborts with the upload's signal). */
+  uploadDelayMs = 0;
+  /** Account storage (trashed files count, like Proton); QUOTA when exceeded. */
+  quotaBytes = Infinity;
+  get usedBytes() {
+    let n = 0;
+    for (const x of this.nodes.values()) for (const r of x.revisions) n += r.size;
+    return n;
+  }
 
   private full(parentUid: string) {
     let n = 0;
@@ -44,6 +95,7 @@ export class FakeDrive implements DriveService {
   reset() {
     for (const k of Object.keys(this.calls) as Op[]) this.calls[k] = 0;
     this.bytesRead = 0;
+    this.bytesDownloaded = 0;
   }
 
   get revisionCount() {
@@ -186,6 +238,8 @@ export class FakeDrive implements DriveService {
     if (o.throttle) await o.throttle(buf.length);
     o.onProgress?.(buf.length);
     if (buf.length !== file.size) throw new DriveError('INTEGRITY', 'size changed during upload');
+    if (o.expectedSha1 && createHash('sha1').update(buf).digest('hex') !== o.expectedSha1) throw new DriveError('INTEGRITY', 'content does not match the expected SHA-1');
+    this.sha1Pinned += o.expectedSha1 ? 1 : 0;
     return buf;
   }
 
@@ -198,6 +252,17 @@ export class FakeDrive implements DriveService {
     if (ex) throw new DriveError('NAME_CONFLICT', 'exists', { existingUid: ex.uid });
     this.full(parentUid);
     const buf = await this.read(file, o);
+    if (this.uploadDelayMs) {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, this.uploadDelayMs);
+        o.signal?.addEventListener('abort', () => {
+          clearTimeout(t);
+          reject(new DriveError('CANCELLED', 'aborted'));
+        });
+      });
+    }
+    if (o.signal?.aborted) throw new DriveError('CANCELLED', 'aborted');
+    if (this.usedBytes + buf.length > this.quotaBytes) throw new DriveError('QUOTA', 'Storage full');
     const n = this.add(parentUid, name, 'file');
     const sha1 = createHash('sha1').update(buf).digest('hex');
     const rev = { uid: randomUUID(), sha1, size: buf.length, mtimeMs: Math.round(file.mtimeMs), content: buf };
@@ -226,8 +291,141 @@ export class FakeDrive implements DriveService {
       const n = this.nodes.get(uid);
       if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
       n.trashed = true;
+      this.changed(n.parentUid);
       return { uid, ok: true };
     });
+  }
+
+  async downloadRevision(revisionUid: string, write: (chunk: Uint8Array) => Promise<void>) {
+    for (const n of this.nodes.values()) {
+      const r = n.revisions.find((x) => x.uid === revisionUid);
+      if (!r) continue;
+      await write(new Uint8Array(r.content));
+      return r.content.length;
+    }
+    throw new DriveError('NOT_FOUND', 'revision not found');
+  }
+
+  /** The revision becomes the active (last) one again. */
+  async restoreRevision(revisionUid: string) {
+    for (const n of this.nodes.values()) {
+      const i = n.revisions.findIndex((x) => x.uid === revisionUid);
+      if (i < 0) continue;
+      const [r] = n.revisions.splice(i, 1);
+      n.revisions.push(r);
+      return;
+    }
+    throw new DriveError('NOT_FOUND', 'revision not found');
+  }
+
+  /** Everything below a folder, trashed items included (like Proton's getFolderSize). */
+  async folderSize(uid: string) {
+    this.calls.folderSize++;
+    if (!this.nodes.get(uid)) throw new DriveError('NOT_FOUND', 'folder not found');
+    let size = 0;
+    const ids = this.descendants(uid);
+    for (const d of ids) {
+      const n = this.nodes.get(d)!;
+      size += n.revisions.reduce((a, r) => a + r.size, 0);
+    }
+    return { size, descendants: ids.length };
+  }
+
+  /** Permanent deletion: only for trashed nodes (like Proton). */
+  async deleteNodes(uids: string[]) {
+    this.calls.deleteNodes++;
+    this.fault('deleteNodes');
+    return uids.map((uid) => {
+      const n = this.nodes.get(uid);
+      if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
+      if (!n.trashed) return { uid, ok: false, error: 'not in trash', code: 'UNKNOWN' as const };
+      for (const d of this.descendants(uid)) this.nodes.delete(d);
+      this.nodes.delete(uid);
+      return { uid, ok: true };
+    });
+  }
+
+  async restoreNodes(uids: string[]) {
+    this.calls.restoreNodes++;
+    this.fault('restoreNodes');
+    return uids.map((uid) => {
+      const n = this.nodes.get(uid);
+      if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
+      n.trashed = false;
+      this.changed(n.parentUid);
+      return { uid, ok: true };
+    });
+  }
+
+  async moveNodes(uids: string[], parentUid: string) {
+    this.calls.moveNodes++;
+    this.fault('moveNodes');
+    return uids.map((uid) => {
+      const n = this.nodes.get(uid);
+      if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
+      if (this.childNamed(parentUid, n.name)) return { uid, ok: false, error: 'exists', code: 'NAME_CONFLICT' as const };
+      const from = n.parentUid;
+      n.parentUid = parentUid;
+      this.changed(from);
+      this.changed(parentUid);
+      return { uid, ok: true };
+    });
+  }
+
+  async copyNodes(items: { uid: string; name?: string }[], parentUid: string) {
+    this.calls.copyNodes++;
+    this.fault('copyNodes');
+    const copy = (src: FNode, parent: string, name: string): FNode => {
+      const n: FNode = { uid: randomUUID(), parentUid: parent, name, kind: src.kind, revisions: src.revisions.slice(-1).map((r) => ({ ...r, uid: randomUUID() })), trashed: false };
+      this.nodes.set(n.uid, n);
+      for (const c of [...this.nodes.values()]) if (c.parentUid === src.uid && !c.trashed) copy(c, n.uid, c.name);
+      return n;
+    };
+    return items.map(({ uid, name }) => {
+      const src = this.nodes.get(uid);
+      if (!src) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' as const };
+      const target = name ?? src.name;
+      if (this.childNamed(parentUid, target)) return { uid, ok: false, error: 'exists', code: 'NAME_CONFLICT' as const };
+      const n = copy(src, parentUid, target);
+      this.changed(parentUid);
+      return { uid, ok: true, newUid: n.uid };
+    });
+  }
+
+  private descendants(uid: string): string[] {
+    const out: string[] = [];
+    for (const n of this.nodes.values()) if (n.parentUid === uid) out.push(n.uid, ...this.descendants(n.uid));
+    return out;
+  }
+
+  private content(uid: string): Buffer {
+    const n = this.nodes.get(uid);
+    if (!n || n.kind !== 'file' || !n.revisions.length) throw new DriveError('NOT_FOUND', 'file not found');
+    const buf = Buffer.from(n.revisions[n.revisions.length - 1].content);
+    if (this.corrupt.has(n.name) && buf.length) buf[0] ^= 0xff;
+    return buf;
+  }
+
+  /** Uploads that carried an expected SHA-1. */
+  sha1Pinned = 0;
+  /** Bytes read through readRange/downloadNode (download volume). */
+  bytesDownloaded = 0;
+
+  async readRange(uid: string, offset: number, length: number) {
+    this.calls.readRange++;
+    this.fault('readRange', this.nodes.get(uid)?.name ?? '');
+    const out = this.content(uid).subarray(offset, offset + length);
+    this.bytesDownloaded += out.length;
+    return new Uint8Array(out);
+  }
+
+  async downloadNode(uid: string, write: (chunk: Uint8Array) => Promise<void>) {
+    this.calls.downloadNode++;
+    this.fault('downloadNode', this.nodes.get(uid)?.name ?? '');
+    const buf = this.content(uid);
+    for (let i = 0; i < buf.length; i += 4 << 20) await write(new Uint8Array(buf.subarray(i, i + (4 << 20))));
+    this.bytesDownloaded += buf.length;
+    return buf.length;
   }
 
   async rename(uid: string, newName: string) {
@@ -235,6 +433,7 @@ export class FakeDrive implements DriveService {
     const n = this.nodes.get(uid);
     if (!n) throw new DriveError('NOT_FOUND', 'not found');
     n.name = newName;
+    this.changed(n.parentUid);
     return this.view(n);
   }
 }

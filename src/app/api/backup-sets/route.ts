@@ -4,6 +4,11 @@ import { progress } from '@/server/progress';
 import { computeNextRun } from '@/server/scheduler';
 import { runs } from '@/server/runs';
 import { catalog } from '@/server/catalog';
+import { allArchiveViews } from '@/server/archive/view';
+import { cachedFolderSize } from '@/server/folder-size';
+import { archiveSets } from '@/server/archive/sets';
+
+const archiveSetNames = () => new Set(archiveSets.all().map((s) => s.name));
 
 export const dynamic = 'force-dynamic';
 
@@ -31,8 +36,12 @@ export async function GET() {
     lastSuccessAt: runs.lastSuccessAt(s.id),
     // Folders continued in "<name> · part N" (Proton's per-folder item limit).
     splitFolders: catalog.partsSummary(s.id),
+    // Proton's size of the set's folder (cached; trashed items included).
+    driveSize: cachedFolderSize(s.id),
   }));
-  return Response.json({ backupSets: sets, tz: process.env.TZ || 'UTC' });
+  // Versioned sets live in their own table (archive_sets) and are listed here too,
+  // with mode 'versioned' (docs/design/versioned-backup.md §13).
+  return Response.json({ backupSets: [...sets, ...allArchiveViews()], tz: process.env.TZ || 'UTC' });
 }
 
 export async function POST(req: Request) {
@@ -43,7 +52,7 @@ export async function POST(req: Request) {
     return Response.json({ error: 'name is required' }, { status: 400 });
   }
   // Names must be globally unique (the user relies on the name to tell sets apart).
-  if (backupSets.all().some((s) => s.name === name.trim())) {
+  if (backupSets.all().some((s) => s.name === name.trim()) || archiveSetNames().has(name.trim())) {
     return Response.json({ error: `A backup set named “${name.trim()}” already exists.` }, { status: 409 });
   }
   if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) {

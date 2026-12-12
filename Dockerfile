@@ -18,7 +18,26 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run sdk:check && npm run build
 
 # ---------------------------------------------------------------------------
-# Stage 2: runtime
+# Stage 2: the backup engine of Versioned sets (restic), pinned and checksummed.
+# Renovate updates version and checksum together (renovate.json regex manager);
+# scripts/fetch-restic.mjs reads the same two lines for tests and CI.
+# ---------------------------------------------------------------------------
+FROM node:26-trixie-slim AS restic
+ARG TARGETARCH
+# renovate: datasource=github-releases depName=restic/restic
+ARG RESTIC_VERSION=0.20.0
+ARG RESTIC_SHA256=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+ARG RESTIC_SHA256_ARM64=1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef
+ARG RESTIC_LICENSE_SHA256=6f08a01a9fab5b24e139a09f15cc24a73087c7bc09e3bacf099fdf2d767bf897
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf /var/lib/apt/lists/*
+# amd64 is the tested platform; the arm64 image gets the matching binary, same version.
+ADD --checksum=sha256:${RESTIC_SHA256} https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2 /restic-amd64.bz2
+ADD --checksum=sha256:${RESTIC_SHA256_ARM64} https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_arm64.bz2 /restic-arm64.bz2
+ADD --checksum=sha256:${RESTIC_LICENSE_SHA256} https://raw.githubusercontent.com/restic/restic/v${RESTIC_VERSION}/LICENSE /restic-LICENSE
+RUN bunzip2 -c "/restic-${TARGETARCH:-amd64}.bz2" > /restic && chmod 0755 /restic && /restic version
+
+# ---------------------------------------------------------------------------
+# Stage 3: runtime
 # ---------------------------------------------------------------------------
 FROM node:26-trixie-slim AS production
 WORKDIR /app
@@ -39,6 +58,10 @@ COPY --from=builder /app/node_modules/sharp ./node_modules/sharp
 COPY --from=builder /app/node_modules/@img ./node_modules/@img
 COPY --from=builder /app/node_modules/detect-libc ./node_modules/detect-libc
 COPY --from=builder /app/node_modules/semver ./node_modules/semver
+
+# The backup engine of Versioned sets (BSD-2-Clause, license next to it).
+COPY --from=restic /restic /usr/local/bin/restic
+COPY --from=restic /restic-LICENSE /usr/share/doc/restic/LICENSE
 
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
@@ -64,7 +87,10 @@ LABEL org.opencontainers.image.title="Proton Drive Backup" \
 # `user:` both work. The Proton session lives in PROTON_DRIVE_CACHE_DIR
 # (/data/proton/auth-session.json, the same file the CLI-era releases used).
 # UV_THREADPOOL_SIZE: parallel stat() on NFS/SMB sources (libuv default is 4).
+# NEXT_MANUAL_SIG_HANDLE: the app handles SIGTERM itself (src/instrumentation.ts)
+# so a running Versioned backup stops cleanly before the container exits.
 ENV NODE_ENV=production \
+    NEXT_MANUAL_SIG_HANDLE=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
     DB_PATH=/data/backup.db \

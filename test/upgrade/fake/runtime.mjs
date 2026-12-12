@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { load as rawLoad, save, op, child, add, withLock } from './state.mjs';
+import { load as rawLoad, save, op, child, add, withLock, DIR } from './state.mjs';
 const load = () => withLock(rawLoad);
 
 class DriveError extends Error {
@@ -55,12 +55,39 @@ export async function createRuntime(opts) {
   // Every mutation is one synchronous read-modify-write under the state lock, so
   // concurrent uploads of this process (and nothing else) can never lose updates.
   const mutate = (fn) => withLock(() => { const st = rawLoad(); const out = fn(st); save(st); return out; });
+  // Content is kept next to the state (Versioned sets read it back); file-mode
+  // tests only look at the metadata.
+  const BLOBS = path.join(DIR, 'blobs');
+  const blobOf = (uid, rev) => path.join(BLOBS, `${uid}.${rev}`);
   const putRevision = (n, f, o) => {
     const buf = fs.readFileSync(f.abs);
     o.onProgress?.(buf.length);
     const sha1 = createHash('sha1').update(buf).digest('hex');
+    if (o.expectedSha1 && o.expectedSha1 !== sha1) throw new DriveError('INTEGRITY', 'content does not match the expected SHA-1');
     n.revisions.push({ size: buf.length, mtimeMs: Math.round(f.mtimeMs), sha1 });
+    fs.mkdirSync(BLOBS, { recursive: true });
+    fs.writeFileSync(blobOf(n.uid, n.revisions.length), buf);
     return { nodeUid: n.uid, revisionUid: `${n.uid}:${n.revisions.length}`, sha1 };
+  };
+  const content = (uid) => {
+    const n = load().nodes[uid];
+    if (!n || n.kind !== 'file' || !n.revisions.length) throw new DriveError('NOT_FOUND', 'not found');
+    try {
+      return fs.readFileSync(blobOf(uid, n.revisions.length));
+    } catch {
+      throw new DriveError('NOT_FOUND', 'no content');
+    }
+  };
+  const nodeOp = (kind, fn) => async (uids, ...rest) => {
+    need();
+    return mutate((st) =>
+      uids.map((uid) => {
+        const n = st.nodes[uid];
+        if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' };
+        op('sdk', kind, { uid, name: n.name });
+        return fn(st, n, ...rest) ?? { uid, ok: true };
+      }),
+    );
   };
 
   const drive = {
@@ -124,8 +151,71 @@ export async function createRuntime(opts) {
         }),
       );
     },
+    deleteNodes: nodeOp('delete', (st, n) => {
+      if (!n.trashed) return { uid: n.uid, ok: false, error: 'not in trash', code: 'UNKNOWN' };
+      const drop = (uid) => {
+        for (const c of Object.values(st.nodes)) if (c.parentUid === uid) drop(c.uid);
+        const x = st.nodes[uid];
+        for (let i = 1; i <= (x?.revisions.length ?? 0); i++) fs.rmSync(blobOf(uid, i), { force: true });
+        delete st.nodes[uid];
+      };
+      drop(n.uid);
+    }),
+    restoreNodes: nodeOp('restore', (st, n) => {
+      n.trashed = false;
+    }),
+    moveNodes: nodeOp('move', (st, n, parentUid) => {
+      n.parentUid = parentUid;
+    }),
+    async copyNodes(items, parentUid) {
+      need();
+      return mutate((st) =>
+        items.map(({ uid, name }) => {
+          const src = st.nodes[uid];
+          if (!src) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' };
+          const copy = (s0, parent, nm) => {
+            const n = add(st, parent, nm, s0.kind);
+            n.revisions = s0.revisions.slice(-1).map((r) => ({ ...r }));
+            for (const c of Object.values(st.nodes)) if (c.parentUid === s0.uid && !c.trashed) copy(c, n.uid, c.name);
+            return n;
+          };
+          const n = copy(src, parentUid, name ?? src.name);
+          op('sdk', 'copy', { uid, name: n.name });
+          return { uid, ok: true, newUid: n.uid };
+        }),
+      );
+    },
+    async folderSize(uid) {
+      need();
+      const st = load();
+      op('sdk', 'folderSize', { uid });
+      let size = 0;
+      let descendants = 0;
+      const walk = (p) => {
+        for (const n of Object.values(st.nodes)) if (n.parentUid === p) {
+          descendants++;
+          size += n.revisions.reduce((a, r) => a + r.size, 0);
+          walk(n.uid);
+        }
+      };
+      walk(uid);
+      return { size, descendants };
+    },
+    async readRange(uid, offset, length) {
+      need();
+      op('sdk', 'readRange', { uid });
+      return new Uint8Array(content(uid).subarray(offset, offset + length));
+    },
+    async downloadNode(uid, write) {
+      need();
+      op('sdk', 'downloadNode', { uid });
+      const buf = content(uid);
+      for (let i = 0; i < buf.length; i += 4 << 20) await write(new Uint8Array(buf.subarray(i, i + (4 << 20))));
+      return buf.length;
+    },
     async rename(uid, name) {
       need();
+      op('sdk', 'rename', { uid, name });
       return mutate((st) => {
         st.nodes[uid].name = name;
         return view(st.nodes[uid]);

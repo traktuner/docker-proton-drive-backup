@@ -1,6 +1,10 @@
 import { backupSets, type BackupSet } from './db';
 import { runBackupSet } from './runner';
-import { writeGate } from './drive';
+import { writeGate, drive, uploadsBusy } from './drive';
+import { cachedFolderSize, refreshFolderSize, FOLDER_SIZE_TTL } from './folder-size';
+import { archiveSets } from './archive/sets';
+import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
+import { yieldMaintenance } from './archive/runner';
 
 /**
  * Minimal in-process scheduler. Ticks once a minute and runs any backup set
@@ -31,19 +35,36 @@ function reconcileInterrupted() {
       backupSets.markInterrupted(s.id);
     }
   }
+  reconcileArchiveInterrupted(); // Versioned sets: own table (src/server/archive)
 }
 
 let ticking = false;
+
+/** "On Drive: X": refresh sizes older than 6 h, a few sets per tick, never during runs. */
+async function refreshStaleSizes() {
+  if (uploadsBusy()) return;
+  const stale = [
+    ...backupSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+    ...archiveSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+  ].filter((x) => x.uid && Date.now() - (cachedFolderSize(x.id)?.at ?? 0) > FOLDER_SIZE_TTL);
+  if (!stale.length || (await writeGate())) return;
+  const d = await drive();
+  for (const x of stale.slice(0, 3)) await refreshFolderSize(d, x.id, x.uid);
+}
 
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    await refreshStaleSizes().catch(() => {});
     const now = new Date();
     const due = backupSets
       .all()
       .filter((s) => s.schedule !== 'off' && s.lastStatus !== 'running' && isDue(s, now));
-    if (due.length === 0) return;
+    if (due.length === 0) {
+      if (archiveAnythingDue(now) && !(await writeGate())) await archiveTick(now);
+      return;
+    }
 
     const blocked = await writeGate();
     if (blocked) {
@@ -58,6 +79,8 @@ async function tick() {
       }
       return;
     }
+    // File-set backups come first too: a running Versioned maintenance yields.
+    yieldMaintenance();
     for (const s0 of due) {
       // Re-read: an earlier run of this tick can take hours; the user may have
       // switched the schedule off, paused, or already run this set meanwhile.
@@ -66,6 +89,7 @@ async function tick() {
       console.log('[scheduler] running backup set %s (%s)', s.name, s.id);
       await runBackupSet(s.id); // runs one after the other (runner queue)
     }
+    await archiveTick(new Date());
   } catch (e) {
     console.error('[scheduler] tick error', e);
   } finally {

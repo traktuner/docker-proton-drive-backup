@@ -6,6 +6,7 @@ import { catalog } from './catalog';
 import { LOCAL_ROOT, resolveLocal, sanitizeSegment } from './local';
 import { DOW, pad } from '@/lib/schedule';
 import { isBackupSetBusy } from './backup-lock';
+import { archiveSets } from './archive/sets';
 import {
   classifySourceListChange,
   planSourceAdditions,
@@ -46,7 +47,26 @@ export function exportConfig(): string {
     if (s.includeHidden) item.includeHidden = true;
     return item;
   });
-  return YAML.stringify({ version: 1, backupSets: sets });
+  // Versioned sets: listed for reference, without the recovery key. Importing a
+  // config never creates them (they need their key): use "Import existing versioned
+  // backup". Older importers ignore the field.
+  const versionedSets = archiveSets.all().map((s) => {
+    const item: Record<string, unknown> = {
+      name: s.name,
+      sources: s.sourcePaths.map(relSource),
+      target: s.targetPath,
+      folder: s.folderName,
+      schedule: s.schedule,
+      keepVersions: s.retention,
+      extraProtection: s.protection,
+    };
+    if (s.schedule === 'daily' || s.schedule === 'weekly') item.time = `${pad(s.scheduleHour)}:${pad(s.scheduleMinute)}`;
+    if (s.schedule === 'weekly') item.dayOfWeek = DOW[s.scheduleDow];
+    if (s.excludes.length) item.excludes = s.excludes;
+    if (s.includeHidden) item.includeHidden = true;
+    return item;
+  });
+  return YAML.stringify({ version: 1, backupSets: sets, ...(versionedSets.length && { versionedSets }) });
 }
 
 export interface ImportResult {

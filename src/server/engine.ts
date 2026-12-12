@@ -1,16 +1,16 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fsp } from 'node:fs';
-import { walkSourceStream, relToLocalRoot, sourceMark } from './local';
+import { walkSourceStream, relToLocalRoot, sourceMark, LOCAL_ROOT } from './local';
 import { catalog, diffFile, type CatalogEntry, type CatalogFile } from './catalog';
-import { backupSets, type BackupSet, type SourceMark } from './db';
+import { backupSets, tx, type BackupSet, type SourceMark } from './db';
 import { normalizeProtonPath } from '../lib/proton-path';
 import type { SkippedFile } from './runs';
 import { getUploadConfig } from './upload-config';
 import { getMirrorSafetyConfig } from './mirror-safety';
 import { mediaTypeFor } from './mime';
 import { makeThrottle } from './traffic';
-import { DriveError, driveErrorCode, type DriveService, type RemoteNode } from './proton/types';
+import { DriveError, driveErrorCode, type DriveErrorCode, type DriveService, type RemoteNode, type UploadOptions } from './proton/types';
 
 /**
  * Backup engine on the Proton Drive SDK.
@@ -1017,6 +1017,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   let scanned = 0;
   let emptyDirsMade = 0;
   let symlinkCount = 0;
+  let movedCount = 0;
   const pendingDirs = new Fifo<string>(); // empty local folders still to create on Drive
   // While an existing Drive folder is listed: adopt every entry that matches the
   // local file (same size and modification time), in transactions of one chunk —
@@ -1160,10 +1161,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   };
 
   /** Upload one file (new or changed), with reconciliation and retries. */
-  const processFile = async (f: { abs: string; rel: string; size: number; mtimeMs: number }, verdict: 'new' | 'changed', cat?: CatalogFile) => {
+  const processFile = async (f: { abs: string; rel: string; size: number; mtimeMs: number }, verdict: 'new' | 'changed', cat?: CatalogFile, localSha1?: string) => {
     const relDir = path.posix.dirname(f.rel);
     const name = path.posix.basename(f.rel);
-    const opts = {
+    const opts: UploadOptions = {
+      // The SHA-1 the change check computed: the SDK verifies the upload against it.
+      ...(localSha1 && { expectedSha1: localSha1 }),
       mediaType: mediaTypeFor(name),
       thumbnails: !spec.skipThumbnails,
       signal: hooks.signal,
@@ -1299,6 +1302,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
           noteFailed(f.rel, describeUploadError(e));
           return;
         }
+        if (code === 'INTEGRITY' && opts.expectedSha1) {
+          // Changed after we hashed it: upload what is there now, once, without the pin.
+          log(`  note: ${f.rel} changed during upload; uploading the current content`);
+          delete opts.expectedSha1;
+          continue;
+        }
         if (code === 'NOT_FOUND' && attempt === 1) {
           // A cached folder uid went stale (folder deleted on Drive): resolve again.
           await ctx.forgetDir(relDir);
@@ -1316,6 +1325,222 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
         return;
       }
     }
+  };
+
+  /* ---- Moved or renamed locally (server-side move/copy instead of an upload) ---- */
+  // A new file B whose content equals a recorded file A that is gone from disk:
+  // same size, modification time (±2 s) and SHA-1. Backup and Add copy A's node on
+  // Drive (A stays, as these modes keep deleted files); Mirror moves it, after the
+  // walk, through the same safety gate as deletions, and only with exactly one match.
+  const detectMoves = process.env.PDB_DETECT_MOVES !== '0' && !!drive.moveNodes && !!drive.copyNodes;
+  const MOVE_CAP = Math.max(0, Number(process.env.PDB_MOVE_CAP) || 20_000); // deferred moves held in memory
+  const claimed = new Set<string>(); // A rels already used by a move this run
+  interface PendingMove {
+    file: { abs: string; rel: string; size: number; mtimeMs: number };
+    from: { rel: string; nodeUid: string; sha1: string };
+  }
+  const pendingMoves: PendingMove[] = [];
+  const subPrefix = spec.subfolder + '/';
+  const absOfRel = (rel: string) => (rel.startsWith(subPrefix) ? path.join(LOCAL_ROOT, rel.slice(subPrefix.length)) : null);
+  /** Gone for sure: ENOENT/ENOTDIR only (EACCES, EIO, ESTALE are not "gone"); lstat, so a dangling link is present. */
+  const goneLocally = async (abs: string) => {
+    try {
+      await fsp.lstat(/*turbopackIgnore: true*/ abs);
+      return false;
+    } catch (e) {
+      const c = (e as NodeJS.ErrnoException).code;
+      return c === 'ENOENT' || c === 'ENOTDIR';
+    }
+  };
+  const moveSource = async (f: { abs: string; rel: string; size: number; mtimeMs: number }) => {
+    if (!detectMoves || f.size === 0) return null;
+    if (spec.mode === 'mirror' && pendingMoves.length >= MOVE_CAP) return null; // over the cap: upload as before
+    const rows = catalog.byShape(spec.setId, f.size, f.mtimeMs).filter((r) => r.rel !== f.rel && !claimed.has(r.rel));
+    if (!rows.length || rows.length > 8) return null;
+    const gone: typeof rows = [];
+    for (const r of rows) {
+      const a = absOfRel(r.rel);
+      if (a && (await goneLocally(a))) gone.push(r);
+    }
+    const sha1 = gone.length ? await sha1File(f.abs).catch(() => null) : null;
+    const match = gone.filter((r) => r.sha1 === sha1 && !claimed.has(r.rel));
+    // Mirror moves A away, so A must be unambiguous; a copy may come from any match.
+    if (!match.length || (spec.mode === 'mirror' && match.length !== 1)) return null;
+    claimed.add(match[0].rel);
+    return { rel: match[0].rel, nodeUid: match[0].nodeUid, sha1: match[0].sha1 };
+  };
+  /** A's node is still what the catalog says: same place, name, kind, size and SHA-1, not trashed. */
+  const nodeIsRecorded = async (from: PendingMove['from'], size: number): Promise<RemoteNode | null> => {
+    const node = await drive.getNode(from.nodeUid);
+    if (!node || node.trashed || node.kind !== 'file' || node.name !== path.posix.basename(from.rel) || node.size !== size) return null;
+    if (node.sha1 && node.sha1 !== from.sha1) return null;
+    const parents = await ctx.folders(path.posix.dirname(from.rel), false);
+    return parents.includes(node.parentUid ?? '') ? node : null;
+  };
+  /** Transient Proton errors are retried (as uploads are), not answered with a full upload. */
+  const retrying = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        const c = driveErrorCode(e);
+        if (c && c !== 'INTEGRITY' && TRANSIENT.has(c) && attempt < 4 && !shouldCancel()) {
+          await sleepUnless(retryDelay(c, attempt), shouldCancel);
+          continue;
+        }
+        throw e;
+      }
+    }
+  };
+  const opOk = (r: { ok: boolean; code?: DriveErrorCode; error?: string } | undefined, what: string) => {
+    if (!r?.ok) throw new DriveError(r?.code ?? 'UNKNOWN', `${what}: ${r?.error ?? 'no result'}`);
+  };
+  /**
+   * Move node (file or folder) from `fromRel` to `toRel`. The target name must be
+   * free; same folder = rename only. If the rename after a move fails, the node goes
+   * back where it was, so no untracked item is left behind.
+   */
+  const moveNode = async (node: RemoteNode, fromRel: string, toRel: string) => {
+    const toDir = path.posix.dirname(toRel);
+    const toName = path.posix.basename(toRel);
+    if (await ctx.lookup(toDir, toName)) throw new DriveError('NAME_CONFLICT', `${toRel} already exists on Drive`);
+    const folders = await ctx.folders(toDir, true);
+    const parentUid = folders[folders.length - 1];
+    const moved = node.parentUid !== parentUid;
+    if (moved) opOk((await retrying(() => drive.moveNodes!([node.uid], parentUid)))[0], 'move');
+    if (toName !== path.posix.basename(fromRel)) {
+      try {
+        await retrying(() => drive.rename(node.uid, toName));
+      } catch (e) {
+        if (moved && node.parentUid) await drive.moveNodes!([node.uid], node.parentUid).catch(() => {});
+        throw e;
+      }
+    }
+    ctx.noteChild(parentUid, { ...node, parentUid, name: toName, trashed: false });
+  };
+  /** Backup/Add: copy A's node to B on the server. False: upload B instead. */
+  const copyInstead = async (f: PendingMove['file'], from: PendingMove['from']): Promise<boolean> => {
+    const relDir = path.posix.dirname(f.rel);
+    const name = path.posix.basename(f.rel);
+    try {
+      if (!(await nodeIsRecorded(from, f.size))) return false;
+      if (await ctx.lookup(relDir, name)) return false; // something is there: the upload path decides
+      const folders = await ctx.folders(relDir, true);
+      const parentUid = folders[folders.length - 1];
+      const [r] = await retrying(() => drive.copyNodes!([{ uid: from.nodeUid, name }], parentUid));
+      if (!r?.ok || !r.newUid) return false;
+      record(f.rel, f.size, f.mtimeMs, from.sha1, r.newUid);
+      ctx.noteChild(parentUid, { uid: r.newUid, parentUid, name, kind: 'file', size: f.size, mtimeMs: f.mtimeMs, sha1: from.sha1, mediaType: null, trashed: false });
+      newCount--;
+      movedCount++;
+      return true;
+    } catch (e) {
+      if (driveErrorCode(e) === 'UNAUTHENTICATED') sessionDead = true;
+      return false;
+    }
+  };
+
+  /**
+   * Mirror, after the gate allowed deletions: carry out the moves. Only an A that the
+   * walk reported as removed (itself or a folder above it) is moved, so the gate
+   * counted it. A removed folder whose recorded files ALL moved, with the same
+   * layout, into one folder that did not exist before is moved as a whole; the rest
+   * moves file by file. Moved items leave `stale`; anything else is uploaded instead.
+   */
+  const applyMoves = async (moves: PendingMove[], staleIn: CatalogEntry[], logf: (m: string) => void) => {
+    const staleRels = new Set(staleIn.map((e) => e.rel));
+    const inStale = (rel: string) => {
+      for (let r = rel; r.includes('/'); r = r.slice(0, r.lastIndexOf('/'))) if (staleRels.has(r)) return true;
+      return staleRels.has(rel);
+    };
+    const leaveStale = new Set<CatalogEntry>();
+    let moved = 0;
+    let dead = false;
+    let stopped = false;
+    const fallback: PendingMove['file'][] = [];
+    const byFrom = new Map<string, PendingMove>();
+    for (const m of moves) {
+      if (inStale(m.from.rel)) byFrom.set(m.from.rel, m);
+      else fallback.push(m.file); // not counted by the gate: never moved
+    }
+    // Whole folders.
+    for (const d of staleIn.filter((e) => e.kind === 'dir' && e.nodeUid)) {
+      if (shouldCancel()) {
+        stopped = true;
+        break;
+      }
+      const files = catalog.filesBelow(spec.setId, d.rel);
+      if (!files.length || !files.every((f) => byFrom.has(f))) continue;
+      if (catalog.parts(spec.setId, d.rel).length) continue; // continuation folders: file by file
+      const targets = new Set(
+        files.map((f) => {
+          const m = byFrom.get(f)!;
+          const suffix = f.slice(d.rel.length);
+          return m.file.rel.endsWith(suffix) ? m.file.rel.slice(0, m.file.rel.length - suffix.length) : '';
+        }),
+      );
+      const to = targets.size === 1 ? [...targets][0] : '';
+      if (!to || catalog.hasDir(spec.setId, to) || catalog.getFile(spec.setId, to)) continue;
+      try {
+        const node = await drive.getNode(d.nodeUid!);
+        const parents = await ctx.folders(path.posix.dirname(d.rel), false);
+        if (!node || node.trashed || node.kind !== 'folder' || node.name !== path.posix.basename(d.rel) || !parents.includes(node.parentUid ?? '')) continue;
+        await moveNode(node, d.rel, to);
+      } catch (e) {
+        if (driveErrorCode(e) === 'UNAUTHENTICATED') {
+          dead = true;
+          break;
+        }
+        logf(`  could not move folder ${d.rel} on Drive (${describeUploadError(e)}); moving its files one by one`);
+        continue;
+      }
+      try {
+        tx(() => {
+          catalog.movePrefix(spec.setId, d.rel, to);
+          for (const f of files) {
+            const m = byFrom.get(f)!;
+            record(m.file.rel, m.file.size, m.file.mtimeMs, m.from.sha1, m.from.nodeUid);
+          }
+        });
+      } catch (e) {
+        // Drive moved, the records did not: the next run adopts what it finds there.
+        logf(`  ${d.rel} → ${to}: moved on Drive, records not updated (${errMsg(e)})`);
+      }
+      for (const f of files) byFrom.delete(f);
+      leaveStale.add(d);
+      moved += files.length;
+      logf(`  ${d.rel} → ${to}: moved on Drive as a whole`);
+    }
+    // Single files.
+    const movedRels = new Set<string>();
+    for (const m of byFrom.values()) {
+      if (dead || stopped || shouldCancel()) {
+        stopped ||= !dead;
+        if (dead) fallback.push(m.file);
+        continue;
+      }
+      try {
+        const node = await nodeIsRecorded(m.from, m.file.size);
+        if (!node) {
+          fallback.push(m.file);
+          continue;
+        }
+        await moveNode(node, m.from.rel, m.file.rel);
+        tx(() => {
+          catalog.remove(spec.setId, [m.from.rel]);
+          record(m.file.rel, m.file.size, m.file.mtimeMs, m.from.sha1, m.from.nodeUid);
+        });
+        movedRels.add(m.from.rel);
+        moved++;
+        report('/' + path.posix.dirname(m.file.rel));
+      } catch (e) {
+        if (driveErrorCode(e) === 'UNAUTHENTICATED') dead = true;
+        else logf(`  could not move ${m.from.rel} on Drive (${describeUploadError(e)}); uploading ${m.file.rel} instead`);
+        fallback.push(m.file);
+      }
+    }
+    const stale = staleIn.filter((e) => !leaveStale.has(e) && !movedRels.has(e.rel));
+    return { moved, stale, fallback, sessionDead: dead, stopped };
   };
 
   // 4. Walk + diff. Mirror finds local removals per folder (no per-file writes).
@@ -1427,6 +1652,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       if (ctx.isExcluded(file.rel)) continue; // excluded = left alone (and kept on Drive)
       const cat = catalog.getFile(spec.setId, file.rel);
       let verdict = diffFile(file, cat);
+      let localSha1: string | undefined;
       if (spec.mode === 'add' && cat) verdict = 'unchanged'; // add never updates
       if (verdict === 'hash') {
         // Same size, mtime drifted. Compare content: against our recorded digest, or
@@ -1440,6 +1666,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
             known = remote && !remote.trashed ? remote.sha1 : null;
           }
           const local = known ? await sha1File(file.abs) : null;
+          localSha1 = local ?? undefined;
           if (known && local === known) {
             unchangedCount++;
             record(file.rel, file.size, file.mtimeMs, local, uid); // refresh mtime: no hashing next time
@@ -1481,7 +1708,20 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       }
       if (verdict === 'new') newCount++;
       else changedCount++;
-      await schedule(() => processFile(file, verdict as 'new' | 'changed', cat));
+      if (verdict === 'new' && detectMoves) {
+        const f = { abs: file.abs, rel: file.rel, size: file.size, mtimeMs: file.mtimeMs };
+        await schedule(async () => {
+          const from = await moveSource(f);
+          if (from && spec.mode === 'mirror') {
+            pendingMoves.push({ file: f, from }); // after the walk, through the deletion gate
+            return;
+          }
+          if (from && (await copyInstead(f, from))) return;
+          await processFile(f, 'new', cat, localSha1);
+        });
+        continue;
+      }
+      await schedule(() => processFile(file, verdict as 'new' | 'changed', cat, localSha1));
     }
     if (cancelled || sessionDead) break;
     removed?.finish();
@@ -1501,17 +1741,45 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
 
   if (sessionDead) return result(SESSION_EXPIRED_MSG);
 
-  // 5. Mirror deletions (never on cancel).
+  // 5. Mirror deletions (never on cancel). Pending moves are part of them: their
+  // old paths are in `stale`, so the gate counts them like deletions.
   let deletedCount = 0;
   let deletionSkipped: string | null = null;
+  const uploadPending = async () => {
+    // The gate (or a cancel) said no: the moved files are uploaded like new ones.
+    for (const m of pendingMoves.splice(0)) await schedule(() => processFile(m.file, 'new'));
+    await Promise.allSettled([...inflight]);
+  };
   if (spec.mode === 'mirror' && !cancelled) {
-    const stale = removed!.removed;
+    let stale = removed!.removed;
     if (stale.length || missingSources.length) {
       deletionSkipped = deletionGate(spec, marksNow, failedCount, staleWeight(spec.setId, stale), catalog.count(spec.setId), DELETE_SAFETY_PCT);
       if (deletionSkipped) {
         log(`Safety: ${deletionSkipped} — deletion skipped.`);
+        await uploadPending();
+        if (sessionDead) return result(SESSION_EXPIRED_MSG);
       } else {
-        const d = await planAndDelete(ctx, stale, shouldCancel, log);
+        const failedBefore = failedCount;
+        if (pendingMoves.length) {
+          const m = await applyMoves(pendingMoves.splice(0), stale, log);
+          movedCount += m.moved;
+          newCount -= m.moved;
+          stale = m.stale;
+          if (m.sessionDead) return result(SESSION_EXPIRED_MSG);
+          if (m.stopped) cancelled = true;
+          for (const f of m.fallback) if (!cancelled) await schedule(() => processFile(f, 'new'));
+          await Promise.allSettled([...inflight]);
+          // A fallback upload that met an expired session is not a failed upload, and
+          // its old copy must not be trashed either: stop here.
+          if (sessionDead) return result(SESSION_EXPIRED_MSG);
+        }
+        // A move fell back to an upload that failed: "gone locally" cannot be trusted
+        // for its old copy, so nothing is deleted this run (as for any failed upload).
+        if (failedCount > failedBefore) {
+          deletionSkipped = `${failedCount - failedBefore} file(s) failed to upload — "gone locally" can't be trusted until uploads succeed`;
+          log(`Safety: ${deletionSkipped} — deletion skipped.`);
+        }
+        const d = deletionSkipped || cancelled ? { deleted: 0, failed: 0, sessionDead: false } : await planAndDelete(ctx, stale, shouldCancel, log);
         deletedCount = d.deleted;
         failedCount += d.failed;
         if (d.sessionDead) return result(SESSION_EXPIRED_MSG, { deletedCount });
@@ -1519,6 +1787,11 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       }
     }
   }
+
+  // Not applied (no deletion step ran): upload them like new files, unless cancelled.
+  if (pendingMoves.length && !cancelled) await uploadPending();
+  pendingMoves.length = 0;
+  if (sessionDead) return result(SESSION_EXPIRED_MSG);
 
   // Remember how the sources looked, for the next run's mount check — but only after
   // a run that saw them intact (or a confirmed change), so an offline share can
@@ -1532,6 +1805,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   for (const abs of missingSources) noteFailed(relToLocalRoot(abs) || abs, 'source folder is missing on disk (NAS share offline?) — nothing from it was backed up');
   const parts = [`${doneFiles} uploaded`, `${unchangedCount} unchanged`];
   if (adoptedCount) parts.push(`${adoptedCount} already on Drive`);
+  if (movedCount) parts.push(`${movedCount} ${spec.mode === 'mirror' ? 'moved' : 'copied'} on Drive (moved or renamed locally)`);
   if (spec.mode === 'mirror' && !cancelled && !deletionSkipped) parts.push(`${deletedCount} removed`);
   if (deletionSkipped) parts.push(`deletion skipped for safety (${deletionSkipped})`);
   if (symlinkCount) parts.push(`${symlinkCount} symbolic link${symlinkCount === 1 ? '' : 's'} not followed`);

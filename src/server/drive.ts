@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { backupSets, meta } from './db';
 import { startGcStats } from './gc-stats';
+import { noteFolderChanged } from './archive/events';
 import { PROTON_ROOT, normalizeProtonPath } from '../lib/proton-path';
 
 export { normalizeProtonPath };
@@ -91,7 +92,10 @@ export async function runtime(): Promise<ProtonRuntime> {
           (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(`[proton] ${msg}`);
         },
       });
-      rt.onFolderChanged((uid) => nameIndex().delete(uid));
+      rt.onFolderChanged((uid) => {
+        nameIndex().delete(uid);
+        noteFolderChanged(uid); // Versioned sets: drift check at the next run
+      });
       rt.onSessionLost(() => markSessionLost());
       return rt; // events start with the first Drive activity (see noteActivity)
     })();

@@ -21,14 +21,47 @@ nothing. Rollback works too. See [docs/UPGRADE.md](docs/UPGRADE.md).
 
 ## Security
 
-### No built-in authentication
+### Web password (optional)
 
-The web UI and all API routes have no authentication. Anyone who can reach the
-port can browse your local files, browse and trash Drive files, create and run
-backups, and sign the app out of Proton. Run it on a trusted network or behind a
-reverse proxy that enforces its own login (nginx, Traefik, Caddy, Cloudflare).
-Do not expose the port to the internet. If in doubt, bind it to localhost or a
-private interface, for example `127.0.0.1:3005:3000`.
+By default the web UI and the API have no login. Anyone who can reach the port
+can browse your local files, browse, download and trash Drive files, restore
+versions of Versioned sets, create and run backups, and sign the app out of
+Proton.
+
+To require a password, open **Settings → Security → Set a password**. One
+password protects the whole app; there are no user accounts. Or set
+`WEB_PASSWORD` in the container environment: it takes precedence, and the UI then
+cannot change or turn it off.
+
+- Browsers sign in on a sign-in page and stay signed in for 30 days. The session
+  renews while you use the app. To sign out, click the sign-out button next to the
+  settings gear. Changing or removing the password signs out every browser.
+- Scripts can send HTTP Basic auth with any user name and the password, for
+  example `curl -u admin:PASSWORD http://host:3005/api/backup-sets`.
+- `/api/health` stays open for the container healthcheck.
+- After 5 wrong passwords from one address, and after 20 wrong passwords from all
+  addresses together, sign-in waits before it accepts the next try. The wait
+  starts at 2 s, doubles with each further wrong password, and stops at 5 minutes.
+- The password is stored as a scrypt hash in `/data/web-auth.json` (mode 0600).
+
+**Reset a forgotten password.** The sign-in page does not show how, on purpose.
+Delete `web-auth.json` from the data volume, then reload the page. The app is
+open again and you can set a new password in Settings. You do not need to restart
+the container:
+
+```sh
+docker exec proton-drive-backup rm /data/web-auth.json   # use your container name
+# or delete it on the host, in the folder you mount as /data
+```
+
+Do the same if the sign-in page says the password file is damaged: the app stays
+locked until the file is gone. With `WEB_PASSWORD`, change the variable and
+restart the container instead.
+
+The password protects the app on your network. It does not replace TLS. Do not
+expose the port to the internet. If you need access from outside, use a VPN or a
+reverse proxy with HTTPS (nginx, Traefik, Caddy, Cloudflare). Behind HTTPS
+(`X-Forwarded-Proto: https`), the session cookie is marked `Secure`.
 
 ### Session at rest
 
@@ -133,6 +166,7 @@ way, overlapping sources are rejected, and a queued or running set stays locked.
 | Add new | Uploads files that are not on Drive yet. Never updates or deletes. Suits write-once archives. |
 | Backup (recommended) | Uploads new files and re-uploads changed ones. Files you delete locally stay on Drive. |
 | Mirror | Like Backup, but also moves files you deleted locally to the Drive trash, within the folders the set backs up. |
+| Versioned | Keeps earlier versions and stores identical data only once. On Drive the set is encrypted data blocks, not single files; you browse and restore it with this app. See [Versioned backups](#versioned-backups). |
 
 In Backup and Mirror, a changed file becomes a new revision of the same Drive
 file, so earlier versions stay in Drive's version history. Folders are created on
@@ -161,6 +195,140 @@ The set's target folder is tracked by its Drive node, not its name. If you renam
 it on Drive, the app follows. If it was moved, deleted or replaced by a new folder
 with the same name, the run stops before writing and tells you; **Verify**
 re-checks the set and starts it over if the folder is really gone.
+
+## Versioned backups
+
+A Versioned set keeps earlier versions of your files and stores identical data
+only once. It suits many versions, duplicates, server data, database dumps and VM
+images. Unlike the other modes, Drive does not hold your files one by one: it
+holds encrypted, deduplicated data blocks. You browse versions and restore files
+with this app (or, in an emergency, without it: see
+[Restore without the app](#restore-without-the-app)).
+
+The backup engine is [restic](https://restic.net) 0.20.0, which ships in the image.
+The app runs it and stores its repository on Proton Drive through the same
+Proton session as everything else. A Versioned set is a standard restic
+repository.
+
+**Create a set.** Pick the **Versioned** tile, choose sources and a Drive folder as
+usual, then:
+
+- **Keep versions**: Recommended (7 daily, 4 weekly, 12 monthly, 3 yearly), every
+  version, or your own rule.
+- **Extra protection**: Off, Standard (any 2 of 16 lost data blocks can be rebuilt,
+  about 13 % more space) or High (any 4 of 16, about 25 %). Choose it when you
+  create the set: switched on later, it covers new data at once, but data already
+  stored only at about 4 GB per weekly maintenance.
+
+Before the set is created, the app shows its **recovery key**. Without it nobody
+can restore the backup, not even you. Copy it or download the recovery file (key
+plus the repository's key file and config, about 1 KB), and keep it somewhere
+else than this server. By default the app also keeps a copy in the backup folder
+on Drive; anyone you share that folder with can then open the backup too.
+
+**On Drive** the set is one folder, `<name> (versioned)`, with exactly two entries:
+
+```
+<name> (versioned)/
+  ! DO NOT TOUCH - READ ME.txt
+  backup data - do not modify/
+    owner.json          which installation writes this backup
+    repo/               the restic repository
+    parity/             extra protection (if on)
+    key/                copy of the recovery key (if on)
+```
+
+Do not rename, move or delete anything in it. If something was deleted by
+mistake, restore it from the Drive trash and click **Verify**. The app also moves
+a moved or trashed data block back by itself when it needs it.
+
+**Runs.** A run reads the sources, uploads only data that is not stored yet, and
+saves a new version at the end. A run without changes saves no version and costs
+only a few Proton requests. Versioned sets have **Stop** instead of Pause: data
+already uploaded is kept, and the next run uploads only what is missing. A run
+that waits behind another one can be stopped before it starts. On `docker stop`
+the app stops a running Versioned backup cleanly; give the container at least
+30 seconds for that (`stop_grace_period: 60s` in the example compose file). If a
+source is missing, is an empty mount point, or has far fewer files than the last
+version (the Mirror safety share in Settings), the run saves no version. Use
+**Run with “confirm sources”** if you removed the files on purpose.
+
+**Maintenance** runs weekly (default Sunday 03:00, change it under **Edit**):
+**Verify** reads 1/52 of the data each week, so every block is read once a year,
+and **Clean up** removes versions that “Keep versions” no longer keeps and frees
+their space. A scheduled backup ends a running maintenance cleanly; it continues
+the next week. Both are also buttons in the set's row.
+
+**Restore.** **Versions** shows every version and its files without contacting
+Proton (the file list of the newest and recently opened versions is kept in the
+database). Download one file, or one folder as ZIP. To restore a mixed selection
+or a large folder, add a writable `/restore` volume (see
+[`docker-compose.yml`](docker-compose.yml)): **Restore to folder** writes into a
+new folder `/restore/<set>/<date-time>/` and never overwrites anything.
+
+**Import** (Import → *Import existing versioned backup*) adds a Versioned backup
+from Drive to this app, for example after a reinstall: open the Drive folder that
+holds it on the right, then give the recovery key or the recovery file. If
+another installation still writes to it, the app asks before it takes over; two
+installations must never write the same backup.
+
+**Delete** offers two choices: remove the set from this app (the backup stays on
+Drive; you need the recovery key to use it again), or delete the backup and all
+versions (the folder goes to the Drive trash).
+
+**Local data** lives in `/data/archive/<set-id>/`: the key (mode 0600), the
+engine's cache, a block cache (2 GB by default, **Edit → Advanced**) and spool
+files of the running upload. **Settings → System → Versioned backups** shows the
+cache size and clears it; the next run rebuilds it from Drive. If `/data` is lost,
+import the backup again with the recovery key or file.
+
+**Requests and memory.** One data block of about 32 MiB is uploaded at a time. The
+engine keeps its index in memory: plan about 1 GiB for 1 TB of data on top of the
+app's own memory.
+
+## Restore without the app
+
+You need the Proton sign-in and the recovery key or recovery file of the set.
+
+**First way: rescue mode of the same image.** It needs no configuration and no old
+data volume:
+
+```bash
+mkdir restore
+docker run --rm -it -p 127.0.0.1:3005:3005 -v ./restore:/restore \
+  ghcr.io/traktuner/docker-proton-drive-backup:latest rescue
+```
+
+Open http://127.0.0.1:3005, sign in to Proton, open the Drive folder that holds
+`<name> (versioned)`, click **Import this backup**, give the recovery key or file,
+then open **Versions** and restore into `/restore`.
+
+**Second way: download and restic.** The data is a standard restic repository in
+`<name> (versioned)/backup data - do not modify/repo`, and the recovery key is its
+password. Download that `repo` folder with Proton's own apps (the Drive web app
+or the desktop app), then run [restic](https://restic.net) on the local copy.
+`--no-lock` keeps restic from writing to it:
+
+```bash
+restic -r ./repo --no-lock snapshots
+restic -r ./repo --no-lock restore latest --target ./restored
+```
+
+Third-party tools such as rclone may work but are not supported.
+
+If the repository's `config` or `keys/` file is lost on Drive, the recovery file
+holds copies of both.
+
+### Moved and renamed files
+
+When a file was moved or renamed on disk, a run finds the recorded file with the
+same size, modification time and SHA-1 that is gone from its old place. If there is
+exactly one, Mirror moves (and renames) it on Drive, and Backup and Add new copy it
+there (the old one stays, as these modes keep deleted files): no upload. A folder
+whose files all moved together is moved as a whole in Mirror. In Mirror, moves
+count toward the deletion safety share like deletions; when the share blocks the
+deletion step, the moved files are uploaded instead. **Preview** shows such files as
+uploads. `PDB_DETECT_MOVES=0` turns this off.
 
 ## Mirror safety
 
@@ -226,9 +394,24 @@ A file is skipped when:
   link never causes the file or folder it replaced to be trashed. To back up a
   link's target, add the target as a source.
 
+## Check on Drive
+
+**Check on Drive** in a set's row checks what is on Drive against what the set
+uploaded, with the Proton Drive SDK's own checks:
+
+- **Quick check**: every file and folder on Drive is compared with the backup
+  record (name, size, SHA-1), signatures and metadata are checked, and the first
+  block of every file is decrypted. Few downloads.
+- **Full check**: the same, and every byte is downloaded and verified.
+
+The result is a short list in plain words ("12 files differ from the backup
+record", "3 items cannot be decrypted"). Items on Drive that the set did not
+upload (for example files excluded later) are listed but are not an error. One
+check runs at a time; it changes nothing and can run during a backup.
+
 ## Test restore
 
-**Test restore** on a set downloads 20 random backed-up files from Drive,
+**Test restore** (under **Check on Drive**) downloads 20 random backed-up files from Drive,
 decrypted exactly as a restore would, and compares them byte for byte with the
 originals. It changes nothing and can run during a backup. Files over 512 MiB are
 not sampled, and files that changed locally since the backup are skipped. The API
@@ -249,7 +432,10 @@ To create backup sets without the UI, mount a `/config` directory with a
 start, matching sets by name, so importing the same file again changes nothing.
 Only the keys the file contains are changed; a key it leaves out keeps the set's
 current value. Get the format with **Export** on the Files page. You still sign in
-once in the browser. See volume `(3)` in [`docker-compose.yml`](docker-compose.yml).
+once in the browser. See volume `(4)` in [`docker-compose.yml`](docker-compose.yml).
+Versioned sets appear in the export under `versionedSets` for reference, without
+their keys; importing a config never creates them (use *Import existing versioned
+backup*).
 
 ## Settings
 
@@ -267,6 +453,9 @@ web UI, and applies a change within a second, also to a running backup. The
 [Mirror safety](#mirror-safety).
 
 **Display → Text size** scales the whole interface. It is stored per browser.
+
+**Security → Web password** turns the optional password on or off, changes it,
+and signs this browser out. See [Web password](#web-password-optional).
 
 **System** shows the app, image and SDK versions, whether a newer release is
 available, the timezone and the mount paths.
@@ -298,6 +487,7 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PROTON_DRIVE_CACHE_DIR` | `/data/proton` | Holds the session file `auth-session.json`; must persist |
 | `HOME` | `/data/proton` | Kept on the writable `/data` volume so a read-only root and a non-root user both work |
 | `PUID` / `PGID` | unset | If set and the container starts as root, chown `/data` and drop to this user and group |
+| `WEB_PASSWORD` | unset | Password for the web UI and API. If set, it takes precedence over the password set in Settings, and the UI cannot change it. See [Web password](#web-password-optional) |
 | `GITHUB_REPO` | `traktuner/docker-proton-drive-backup` | Repository for the update check; change it if you run a fork |
 | `PROTON_DRIVE_BASE_URL` | SDK default | Proton API host. Do not change |
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
@@ -306,6 +496,10 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PDB_DIR_BACKLOG_CAP` | `100000` | Empty folders queued for creation before the scan waits (about 10 MiB per 100,000) |
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |
 | `PDB_DEBUG` | unset | `1` logs SDK requests and debug messages |
+| `RESTORE_DIR` | `/restore` | Target of "Restore to folder" for Versioned sets (optional writable volume) |
+| `PDB_DETECT_MOVES` | on | `0` uploads moved or renamed files again instead of moving or copying them on Drive |
+| `PDB_SMALL_FILE_UPLOAD` | on | `0` turns off the one-request upload of files under 128 KiB |
+| `PDB_PACK_SIZE_MIB` | `32` | Size of the data blocks of Versioned sets, 4 to 128 MiB |
 
 `PROTON_DRIVE_CLI`, `PROTON_DRIVE_CREDENTIALS_STORE`, `PROTON_DRIVE_LOG_LEVEL` and
 `BUN_JSC_forceRAMSize` were used by the 0.x releases and are now ignored. Leaving
@@ -388,7 +582,9 @@ version. The 0.x releases were tagged `<cliVersion>-<revision>`, for example
 
 ## API
 
-All routes are unauthenticated; see [Security](#security).
+Without a [web password](#web-password-optional), all routes are unauthenticated.
+With one, every route except `/api/health` and the sign-in routes needs the session
+cookie or HTTP Basic auth.
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -402,7 +598,9 @@ All routes are unauthenticated; see [Security](#security).
 | POST | `/api/drive/folder` | Create a Drive folder |
 | POST | `/api/drive/trash` | Trash a Drive item; refuses a backup target or a folder that contains one |
 | POST | `/api/drive/refresh-cache` | Drop cached Drive listings |
-| GET | `/api/drive/revisions?path=` | Revisions of a Drive file |
+| GET | `/api/drive/revisions?path=` · `?node=` | Revisions of a Drive file ("Earlier revisions" in the Drive pane) |
+| GET | `/api/drive/revisions/download?revision=&name=` | Download one revision (decrypted, verified, streamed) |
+| POST | `/api/drive/revisions/restore` | Make an earlier revision current again `{ revision, node }` |
 | GET | `/api/drive/download?revision=` | Download a revision; disabled unless `PDB_ENABLE_DOWNLOAD=1` |
 | GET/POST | `/api/backup-sets` | List or create backup sets |
 | GET/PATCH/DELETE | `/api/backup-sets/:id` | Read, update or delete a set |
@@ -412,7 +610,17 @@ All routes are unauthenticated; see [Security](#security).
 | POST | `/api/backup-sets/:id/verify` | Check the catalog against Drive; `?content=1` also compares the SHA-1 of every file |
 | POST | `/api/backup-sets/:id/dry-run` | Preview the next run |
 | POST | `/api/backup-sets/:id/restore-test?files=` | Test restore (default 20 files, at most 200) |
+| GET/POST/DELETE | `/api/backup-sets/:id/drive-check?level=quick\|full` | Check on Drive: state and last result, start, cancel |
 | GET/POST | `/api/config` | Export or import backup sets as YAML |
+| GET/POST | `/api/versioned-sets` | List Versioned sets, or create one from a draft |
+| POST | `/api/versioned-sets/draft` | New recovery key (nothing is created yet); `GET …/draft/:id/recovery-file` downloads its recovery file |
+| POST | `/api/versioned-sets/import` | Import an existing Versioned backup (`secret` = key or recovery file) |
+| GET/PATCH/DELETE | `/api/versioned-sets/:id` | Read, update or delete (`{ mode: "remove" \| "delete" }`) |
+| POST | `/api/versioned-sets/:id/run` · `/stop` · `/verify` · `/cleanup` · `/repair` | Run, stop, maintain or repair |
+| GET | `/api/versioned-sets/:id/versions` · `/tree` · `/file-versions` | Versions and their files (no Proton request) |
+| GET | `/api/versioned-sets/:id/download?snapshot=&path=&kind=file\|zip` | One file, or one folder as ZIP |
+| POST | `/api/versioned-sets/:id/restore` | Restore into `/restore/<set>/<date-time>/` |
+| POST | `/api/versioned-sets/:id/recovery-key` | Show the key or (`?file=1`) the recovery file; needs the web password or the set name |
 | GET | `/api/settings` | Settings, versions and account |
 | GET/POST | `/api/settings/uploads` | Read or change parallel uploads and the speed limit |
 | GET/POST | `/api/settings/mirror-safety` | Read or change the Mirror deletion threshold |
@@ -420,7 +628,11 @@ All routes are unauthenticated; see [Security](#security).
 | GET | `/api/quota` | Drive storage use |
 | GET | `/api/version` | App, image and SDK version |
 | GET | `/api/diagnostics` | Memory, request and cache counters (no secrets) |
-| GET | `/api/health` | Health check used by the image |
+| GET | `/api/health` | Health check used by the image (always open) |
+| GET | `/api/web-auth` | `{ enabled, managedByEnv, signedIn }` (always open) |
+| POST | `/api/web-auth/login` | Sign in with `{ password }`; sets the session cookie (always open) |
+| POST | `/api/web-auth/logout` | Sign this browser out |
+| POST/DELETE | `/api/web-auth/password` | Set or change the password `{ password, current }`, or turn it off `{ current }` |
 
 ## Troubleshooting
 
@@ -483,6 +695,7 @@ src/
     proton/vendor/        # pinned upstream account module and UPSTREAM.json
     drive.ts              # runtime loader, paths, sign-in, account binding
     engine.ts             # backup engine (add, backup, mirror), preview, verify, test restore
+    archive/              # Versioned sets: restic REST adapter, catalog, runs, parity
     scheduler.ts          # in-process scheduler
     local.ts              # local browsing and the scanner thread
     db.ts                 # SQLite (node:sqlite) and schema migration
@@ -494,6 +707,8 @@ Dockerfile · docker-compose.yml · docker-entrypoint.sh
 
 [MIT](LICENSE) © traktuner.
 
+The image includes [restic](https://github.com/restic/restic) (BSD 2-Clause, ©
+Alexander Neumann and contributors; license in `/usr/share/doc/restic/LICENSE`).
 The image bundles the Proton Drive SDK, `@protontech/crypto` and Proton's account
 module (MIT, © Proton AG; see `dist-proton/runtime.mjs.LEGAL.txt` and
 `src/server/proton/vendor/account/LICENSE.md`). Using Proton's services is subject

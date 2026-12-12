@@ -5,15 +5,30 @@ import { progress } from './progress';
 import { control } from './control';
 import { runs } from './runs';
 import { claimBackupSet, releaseBackupSet } from './backup-lock';
+import { refreshFolderSize } from './folder-size';
 
 /**
  * Runs a backup set. Fire-and-forget — the UI polls status. One set runs at a
  * time (the engine parallelises inside a run); queued sets wait their turn.
  */
-let runChain: Promise<unknown> = Promise.resolve();
-
-const g = globalThis as unknown as { __pdAborts?: Map<string, AbortController> };
+const g = globalThis as unknown as { __pdAborts?: Map<string, AbortController>; __pdRunChain?: { p: Promise<unknown> } };
 const aborts = g.__pdAborts ?? (g.__pdAborts = new Map());
+// On globalThis: Next.js may load this module more than once per process, and
+// backup runs of every set (file modes and Versioned) share this one queue.
+const chain = g.__pdRunChain ?? (g.__pdRunChain = { p: Promise.resolve() });
+
+/** Run fn after every run queued before it (one run at a time, process-wide). */
+export async function enqueueRun<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = chain.p;
+  let release!: () => void;
+  chain.p = new Promise<void>((r) => (release = r));
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
 
 export interface RunRequest {
   /** One-shot confirmation of the sources' current state (emptied / remounted on purpose). */
@@ -23,14 +38,9 @@ export interface RunRequest {
 export async function runBackupSet(id: string, req: RunRequest = {}): Promise<void> {
   // Claim synchronously, before the first await: a queued set is not editable.
   if (!claimBackupSet(id)) return;
-  const prev = runChain;
-  let release!: () => void;
-  runChain = new Promise<void>((r) => (release = r));
-  await prev.catch(() => {});
   try {
-    await doRun(id, req);
+    await enqueueRun(() => doRun(id, req));
   } finally {
-    release();
     releaseBackupSet(id);
   }
 }
@@ -95,6 +105,9 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
     aborts.delete(id);
     setBackupRunning(false);
     invalidateFolder(); // the browse cache may predate this run's folders
+    // "On Drive: X" (one request, after the run; failures keep the old value).
+    const folderUid = backupSets.get(id)?.folderUid ?? null;
+    if (folderUid) void drive().then((d) => refreshFolderSize(d, id, folderUid, true)).catch(() => {});
   }
 }
 

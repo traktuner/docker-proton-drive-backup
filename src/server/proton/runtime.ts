@@ -23,7 +23,6 @@ import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
 import { computeKeyPassword, generateKeySalt, getRandomSrpVerifier, getSrp } from '@protontech/crypto/srp';
 import {
   NodeType,
-  NullFeatureFlagProvider,
   OpenPGPCryptoWithCryptoProxy,
   ProtonDriveClient,
   VERSION as SDK_VERSION,
@@ -33,6 +32,8 @@ import {
   type EventSubscription,
 } from '@protontech/drive-sdk';
 import { generateAdditionalNodeMetadata } from '@protontech/drive-sdk/dist/additionalNodeMetadata';
+// No exports map in the SDK (PATCHES.md): the diagnostic module by its dist path.
+import { initDiagnostic } from '@protontech/drive-sdk/dist/diagnostic';
 import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telemetry';
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
@@ -50,6 +51,8 @@ import {
   type RuntimeOptions,
   type UpdateNotice,
   type UploadOptions,
+  type VerifyTreeOptions,
+  type VerifyTreeResult,
   type UploadResult,
 } from './types';
 
@@ -450,6 +453,155 @@ function semaphore(n: number) {
 }
 
 /* ------------------------------------------------------------------------ */
+/* SDK telemetry metrics (diagnostics)                                       */
+/* ------------------------------------------------------------------------ */
+
+type Counts = Record<string, number>;
+const bump = (c: Counts, k: string, n = 1) => {
+  // Bounded: categories come from the SDK's fixed enums; anything else is "other".
+  const key = Object.keys(c).length < 24 || k in c ? k : 'other';
+  c[key] = (c[key] ?? 0) + n;
+};
+
+/**
+ * The SDK's metric events, aggregated in fixed-size counters (no per-file data):
+ * uploads, downloads, content encryption/decryption throughput, decryption and
+ * verification errors, API retries. Shown in the diagnostics export.
+ */
+export class SdkMetrics {
+  since = Date.now();
+  upload = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  download = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  crypto = { encryption: { count: 0, bytes: 0, ms: 0 }, decryption: { count: 0, bytes: 0, ms: 0 } };
+  decryptionErrors: Counts = {};
+  verificationErrors: Counts = {};
+  blockVerification = { errors: 0, retryHelped: 0 };
+  apiRetries = { succeeded: 0, failedAttempts: 0 };
+  longWaits = 0;
+
+  onEvent(m: { event?: Record<string, unknown> }) {
+    const e = m?.event ?? {};
+    switch (e.eventName) {
+      case 'upload':
+        this.upload.count++;
+        this.upload.bytes += Number(e.uploadedSize ?? 0);
+        if (e.error) {
+          this.upload.failed++;
+          bump(this.upload.errors, String(e.error));
+        }
+        break;
+      case 'download':
+        this.download.count++;
+        this.download.bytes += Number(e.downloadedSize ?? 0);
+        if (e.error) {
+          this.download.failed++;
+          bump(this.download.errors, String(e.error));
+        }
+        break;
+      case 'performance': {
+        const t = e.type === 'content_encryption' ? this.crypto.encryption : this.crypto.decryption;
+        t.count++;
+        t.bytes += Number(e.bytesProcessed ?? 0);
+        t.ms += Number(e.milliseconds ?? 0);
+        break;
+      }
+      case 'decryptionError':
+        bump(this.decryptionErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'verificationError':
+        bump(this.verificationErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'blockVerificationError':
+        this.blockVerification.errors++;
+        if (e.retryHelped) this.blockVerification.retryHelped++;
+        break;
+      case 'apiRetrySucceeded':
+        this.apiRetries.succeeded++;
+        this.apiRetries.failedAttempts += Number(e.failedAttempts ?? 0);
+        break;
+      case 'debounceLongWait':
+        this.longWaits++;
+        break;
+    }
+  }
+
+  snapshot() {
+    const mbps = (t: { bytes: number; ms: number }) => (t.ms > 0 ? Math.round((t.bytes / 1e6 / (t.ms / 1000)) * 10) / 10 : null);
+    return {
+      since: this.since,
+      upload: { ...this.upload, errors: { ...this.upload.errors } },
+      download: { ...this.download, errors: { ...this.download.errors } },
+      crypto: {
+        encryption: { ...this.crypto.encryption, MBps: mbps(this.crypto.encryption) },
+        decryption: { ...this.crypto.decryption, MBps: mbps(this.crypto.decryption) },
+      },
+      decryptionErrors: { ...this.decryptionErrors },
+      verificationErrors: { ...this.verificationErrors },
+      blockVerification: { ...this.blockVerification },
+      apiRetries: { ...this.apiRetries },
+      longWaits: this.longWaits,
+    };
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Feature flags: the SDK's small-file upload                               */
+/* ------------------------------------------------------------------------ */
+
+/** The SDK sends a file as one request when (size + thumbnails) × 1.1 < 128 KiB. */
+export const SMALL_UPLOAD_LIMIT = 128 * 1024;
+export const smallUploadEligible = (size: number) => size * 1.1 < SMALL_UPLOAD_LIMIT;
+
+/**
+ * Feature flags the app gives the SDK. Only DriveSmallFileUpload is on: a new
+ * file or revision under 128 KiB is one request (POST …/files/small) instead of
+ * draft → block URLs → block upload → commit. `PDB_SMALL_FILE_UPLOAD=0` turns it
+ * off; if Proton answers the small endpoint with "not available", it is switched
+ * off for the rest of the process.
+ */
+export class AppFeatureFlags {
+  smallFileUpload = process.env.PDB_SMALL_FILE_UPLOAD !== '0';
+  disabledReason: string | null = null;
+  async isEnabled(flagName: string): Promise<boolean> {
+    return flagName === 'DriveSmallFileUpload' && this.smallFileUpload;
+  }
+  disableSmallFileUpload(reason: string): boolean {
+    if (!this.smallFileUpload) return false;
+    this.smallFileUpload = false;
+    this.disabledReason = reason;
+    return true;
+  }
+}
+
+/**
+ * Does this error mean "the small-file endpoint is not available" (as opposed to
+ * a normal upload error such as a name conflict, quota or a missing folder)?
+ */
+export function smallUploadUnavailable(e: unknown): boolean {
+  const err = e as { statusCode?: number; code?: number; name?: string; message?: string } | null;
+  if (!err) return false;
+  if (err.name === 'NodeWithSameNameExistsValidationError') return false;
+  if (err.code === 2501 || err.code === 200300 || err.code === 200301 || err.code === 200001 || err.code === 200002 || err.code === 200003) return false;
+  if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) return true;
+  return /feature|not (available|enabled|supported|allowed)|unknown (route|endpoint)/i.test(String(err.message ?? ''));
+}
+
+/**
+ * Run an upload; when the small-file path was used and Proton says it is not
+ * available, turn the flag off and try once more through the normal path.
+ */
+export async function withSmallUploadFallback<T>(flags: AppFeatureFlags, size: number, fn: () => Promise<T>, log: (m: string) => void): Promise<T> {
+  const usedSmall = flags.smallFileUpload && smallUploadEligible(size);
+  try {
+    return await fn();
+  } catch (e) {
+    if (!usedSmall || !smallUploadUnavailable(e)) throw e;
+    if (flags.disableSmallFileUpload(String((e as Error)?.message ?? e).slice(0, 200))) log('Proton does not accept small-file uploads for this account; using the normal upload from now on');
+    return await fn();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Runtime                                                                   */
 /* ------------------------------------------------------------------------ */
 
@@ -546,6 +698,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   // The SDK's default telemetry prints every API request (INFO) and every metric to
   // the console: tens of thousands of lines per run. Route it through our logger
   // instead: warnings and errors always, the rest only with PDB_DEBUG.
+  const metrics = new SdkMetrics();
   const telemetry = new Telemetry({
     logFilter: new LogFilter({ globalLevel: process.env.PDB_DEBUG ? LogLevel.DEBUG : LogLevel.WARNING }),
     logHandlers: [
@@ -557,14 +710,21 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         },
       },
     ],
-    metricHandlers: [{ onEvent: (m: { event: { eventName?: string } }) => log('debug', `metric ${m.event?.eventName ?? ''}`) }],
+    metricHandlers: [
+      {
+        onEvent: (m: { event: Record<string, unknown> }) => {
+          metrics.onEvent(m);
+          log('debug', `metric ${String(m.event?.eventName ?? '')}`);
+        },
+      },
+    ],
   } as never);
 
-  const sdk = new ProtonDriveClient({
-    telemetry: telemetry as never,
+  const flags = new AppFeatureFlags();
+  // Everything the SDK client needs except caches and telemetry (shared with the
+  // diagnostic client of "Check on Drive", which brings its own).
+  const clientParams = {
     httpClient: httpClient as never,
-    entitiesCache: entitiesCache as never,
-    cryptoCache: cryptoCache as never,
     account: {
       getOwnPrimaryAddress: () => addresses.getOwnPrimaryAddress(),
       getOwnAddresses: () => addresses.getOwnAddresses(),
@@ -575,9 +735,56 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy as never),
     srpModule: { getSrp, computeKeyPassword, generateKeySalt, getRandomSrpVerifier } as never,
     config: { baseUrl, clientUid: opts.clientUid },
-    featureFlagProvider: new NullFeatureFlagProvider(),
+    featureFlagProvider: flags,
     latestEventIdProvider: { getLatestEventId: async () => latestEvent },
+  };
+  const sdk = new ProtonDriveClient({
+    ...clientParams,
+    telemetry: telemetry as never,
+    entitiesCache: entitiesCache as never,
+    cryptoCache: cryptoCache as never,
   } as never);
+
+  /**
+   * "Check on Drive" (SDK diagnostic module): walks a folder with a fresh client
+   * (no entity cache, by design), checks structure, signatures, metadata and —
+   * at 'peakOnly' the first block, at true the whole content — and compares with
+   * the expected tree. Results are reduced to safe fields (no keys, no content).
+   */
+  async function* verifyTree(folderUid: string, o: VerifyTreeOptions): AsyncGenerator<VerifyTreeResult> {
+    if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+    const diag = initDiagnostic(clientParams as never);
+    const node = await sdk.getNode(folderUid);
+    const it = diag.verifyNodeTree(node as never, { verifyContent: o.content, verifyThumbnails: false, expectedStructure: o.expected as never }, (p) => o.onProgress?.(p));
+    for await (const r of it as AsyncIterable<Record<string, any>>) {
+      if (o.signal?.aborted) return;
+      const t = String(r.type);
+      if (t === 'metric' || t === 'log_warning' || t === 'log_error') continue;
+      const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;
+      const name = sensitive?.name?.ok ? sensitive.name.value : (r.expectedNode?.name as string | undefined);
+      const detail =
+        t === 'http_error'
+          ? `HTTP ${r.response?.status ?? '?'}`
+          : t === 'sdk_error'
+            ? String(r.call ?? '')
+            : t === 'fatal_error'
+              ? String(r.message ?? '').slice(0, 200)
+              : t === 'unverified_author'
+                ? String(r.authorType ?? '')
+                : t === 'content_integrity_error' || t === 'expected_structure_integrity_error'
+                  ? [r.claimedSizeInBytes !== r.computedSizeInBytes && r.computedSizeInBytes != null ? 'size' : '', r.claimedSha1 && r.computedSha1 && r.claimedSha1 !== r.computedSha1 ? 'sha1' : ''].filter(Boolean).join(',')
+                  : undefined;
+      yield {
+        type: t,
+        nodeUid: r.safeNodeDetails?.nodeUid,
+        parentUid: r.parentNodeUid ?? sensitive?.parentUid ?? undefined,
+        name,
+        expected: r.expectedNode ? { sha1: r.expectedNode.expectedSha1, size: r.expectedNode.expectedSizeInBytes } : undefined,
+        claimed: t === 'expected_structure_integrity_error' ? { sha1: r.claimedSha1, size: r.claimedSizeInBytes } : undefined,
+        detail,
+      };
+    }
+  }
 
   /* ---------------- events (cache coherence) ---------------- */
   const folderChangedCbs = new Set<(uid: string) => void>();
@@ -692,6 +899,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       modificationTime: file.mtimeMs > 0 ? new Date(Math.round(file.mtimeMs)) : undefined,
       ...(additionalMetadata && { additionalMetadata }),
       ...(o.overrideDraft && { overrideExistingDraftByOtherClient: true }),
+      ...(o.expectedSha1 && { expectedSha1: o.expectedSha1 }),
     };
   };
 
@@ -782,9 +990,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
       }),
     uploadNew: (parentUid, name, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     uploadRevision: (nodeUid, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     trash: (uids) =>
       guard(async () => {
         const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];
@@ -830,7 +1038,139 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
+    downloadRevision: (revisionUid, write, parentSignal) =>
+      guard(async () => {
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
+        const dl = await sdk.getFileRevisionDownloader(revisionUid, signal);
+        let n = 0;
+        const sink = new WritableStream<Uint8Array>({
+          async write(chunk) {
+            await write(chunk);
+            n += chunk.byteLength;
+          },
+        });
+        await dl.downloadToStream(sink).completion();
+        return n;
+        } finally {
+          scoped.dispose();
+        }
+      }),
+    restoreRevision: (revisionUid) => guard(async () => sdk.restoreRevision(revisionUid)),
+    folderSize: (uid, signal) =>
+      guard(async () => {
+        const r = await sdk.getFolderSize(uid, signal);
+        return { size: r.size, descendants: r.numberOfDescendants };
+      }),
+    deleteNodes: (uids) => guard(async () => nodeResults(sdk.deleteNodes(uids))),
+    restoreNodes: (uids) => guard(async () => nodeResults(sdk.restoreNodes(uids))),
+    moveNodes: (uids, parentUid) => guard(async () => nodeResults(sdk.moveNodes(uids, parentUid))),
+    copyNodes: (items, parentUid) =>
+      guard(async () => {
+        const out: { uid: string; ok: boolean; newUid?: string; error?: string; code?: DriveErrorCode }[] = [];
+        for await (const r of sdk.copyNodes(items.map((x) => (x.name ? { uid: x.uid, name: x.name } : x.uid)), parentUid) as AsyncIterable<{ uid: string; ok: boolean; newUid?: string; error?: unknown }>) {
+          if (r.ok) out.push({ uid: r.uid, ok: true, newUid: r.newUid });
+          else {
+            const m = mapError(r.error);
+            out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+          }
+        }
+        return out;
+      }),
+    readRange: (nodeUid, offset, length, parentSignal) =>
+      guard(async () => {
+        // A child signal per read (PROJECT-TRAPS: the SDK adds an 'abort' listener it
+        // never removes), detached in finally.
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
+        // getFileDownloader takes one of the SDK's 5 download slots; it is given back
+        // only when the stream ends or is cancelled. Always cancel in finally.
+        const dl = await sdk.getFileDownloader(nodeUid, signal);
+        let stream: ReturnType<typeof dl.getSeekableStream>;
+        try {
+          stream = dl.getSeekableStream();
+        } catch (e) {
+          // No claimed block sizes (very old revision): read it whole, keep the range.
+          const out = new Uint8Array(length);
+          let pos = 0;
+          let got = 0;
+          const sink = new WritableStream<Uint8Array>({
+            write(chunk) {
+              const from = Math.max(offset - pos, 0);
+              const to = Math.min(chunk.byteLength, offset + length - pos);
+              if (to > from) {
+                out.set(chunk.subarray(from, to), got);
+                got += to - from;
+              }
+              pos += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          void e;
+          return out.subarray(0, got);
+        }
+        const reader = (stream as unknown as { reader?: ReadableStreamDefaultReader }).reader;
+        try {
+          await stream.seek(offset);
+          const parts: Uint8Array[] = [];
+          let got = 0;
+          while (got < length) {
+            const { value, done } = await stream.read(length - got);
+            if (value?.byteLength) {
+              parts.push(value);
+              got += value.byteLength;
+            }
+            if (done) break;
+          }
+          if (parts.length === 1) return parts[0];
+          const out = new Uint8Array(got);
+          let at = 0;
+          for (const p of parts) {
+            out.set(p, at);
+            at += p.byteLength;
+          }
+          return out;
+        } finally {
+          // The stream holds its own reader (locked), so cancel through it.
+          await (reader ? reader.cancel('done') : stream.cancel('done')).catch(() => {});
+        }
+        } finally {
+          scoped.dispose();
+        }
+      }),
+    downloadNode: (nodeUid, write, parentSignal) =>
+      guard(async () => {
+        const scoped = scopedSignal(parentSignal);
+        try {
+          const dl = await sdk.getFileDownloader(nodeUid, scoped.signal);
+          let n = 0;
+          const sink = new WritableStream<Uint8Array>({
+            async write(chunk) {
+              await write(chunk);
+              n += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          return n;
+        } finally {
+          scoped.dispose();
+        }
+      }),
   };
+
+  async function nodeResults(it: AsyncIterable<{ uid: string; ok: boolean; error?: unknown }>) {
+    const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];
+    for await (const r of it) {
+      if (r.ok) out.push({ uid: r.uid, ok: true });
+      else {
+        const m = mapError(r.error);
+        out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+      }
+    }
+    return out;
+  }
 
   return {
     versions: {
@@ -881,6 +1221,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     onSessionLost: (cb) => void lostCbs.add(cb),
     notices: () => [...notices],
     requestStats: () => ({ total: stats.total, byEndpoint: { ...stats.byEndpoint }, byStatus: { ...stats.byStatus } }),
+    sdkMetrics: () => metrics.snapshot(),
+    verifyTree,
     async dispose() {
       loginAbort?.abort();
       stopEvents();

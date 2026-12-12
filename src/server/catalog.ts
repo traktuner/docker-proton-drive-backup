@@ -147,6 +147,44 @@ export const catalog = {
    * WAL frame) per file, the whole batch commits once. Callers MUST flush all
    * pending touches before stale() runs, or unflushed files would look stale.
    */
+  /**
+   * Files with this size and modification time (±2 s) that have a Drive node and
+   * a SHA-1: candidates for "moved or renamed locally" (index idx_catalog_size).
+   */
+  byShape(setId: string, size: number, mtimeMs: number, limit = 9): { rel: string; sha1: string; nodeUid: string; size: number; mtimeMs: number }[] {
+    return stmt(
+      `SELECT rel, sha1, node_uid AS nodeUid, size, mtime_ms AS mtimeMs FROM backup_catalog
+       WHERE set_id = ? AND kind = 'file' AND size = ? AND mtime_ms BETWEEN ? AND ? AND node_uid IS NOT NULL AND sha1 IS NOT NULL LIMIT ?`,
+    ).all(setId, size, mtimeMs - 2000, mtimeMs + 2000, limit) as unknown as { rel: string; sha1: string; nodeUid: string; size: number; mtimeMs: number }[];
+  },
+
+  /** Rels of all files below a folder (key range: case-sensitive, uses the primary key). */
+  filesBelow(setId: string, rel: string): string[] {
+    return (
+      stmt(`SELECT rel FROM backup_catalog WHERE set_id = ? AND rel > ? || '/' AND rel < ? || '0' AND kind = 'file'`).all(setId, rel, rel) as { rel: string }[]
+    ).map((r) => r.rel);
+  },
+
+  /** Rewrite the rel prefix `from` → `to` (a folder moved as a whole); key ranges, case-sensitive. */
+  movePrefix(setId: string, from: string, to: string): void {
+    tx(() => {
+      for (const table of ['backup_catalog', 'drive_parts', 'listed_dirs']) {
+        getDb()
+          .prepare(`UPDATE ${table} SET rel = ? || substr(rel, length(?) + 1) WHERE set_id = ? AND (rel = ? OR (rel > ? || '/' AND rel < ? || '0'))`)
+          .run(to, from, setId, from, from, from);
+      }
+    });
+  },
+
+  /**
+   * The current content of this Drive file changed outside a run (an earlier
+   * revision was restored): the next run must compare the local file with Drive
+   * again. An impossible size makes it "changed"; the run then adopts or uploads.
+   */
+  markNodeChanged(nodeUid: string): number {
+    return Number(stmt("UPDATE backup_catalog SET size = -1, sha1 = NULL WHERE node_uid = ? AND kind = 'file'").run(nodeUid).changes);
+  },
+
   touchMany(setId: string, rels: string[], seenAt: number): void {
     ensure();
     const s = stmt(SQL.touch);

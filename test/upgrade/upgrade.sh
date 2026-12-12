@@ -16,7 +16,10 @@
 #   D. rollback to the old image works AFTER the new one refreshed the token and
 #      uploaded a revision, and rolling forward again is still a no-op;
 #   E. killing the container in the middle of the migration (large catalog) and
-#      restarting twice ends in a consistent, migrated database.
+#      restarting twice ends in a consistent, migrated database;
+#   V. a Versioned set (2.x, own tables) runs on the new image; a rollback to the
+#      CLI-era image and to the last 1.x image neither lists nor runs it and leaves
+#      its Drive folder untouched; rolling forward it is back and unchanged.
 # Only the Drive backend is a fake (test/upgrade/fake: a CLI for the old image,
 # an SDK runtime for the new one, sharing one remote state), so the run needs no
 # Proton account. tests/live covers the real Proton session separately.
@@ -24,6 +27,9 @@ set -euo pipefail
 
 ROOT=${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 OLD_IMAGE=${OLD_IMAGE:-ghcr.io/traktuner/docker-proton-drive-backup:0.9.0-21}
+# The last 1.x release: the rollback target for Versioned sets (schema 4 → 3).
+V1_IMAGE=${V1_IMAGE:-ghcr.io/traktuner/docker-proton-drive-backup:1.0.3}
+SCHEMA=4
 NEW_IMAGE=${NEW_IMAGE:-pdb:sdk}
 PORT=${PORT:-13080}
 W=${WORK:-$(mktemp -d "${TMPDIR:-/tmp}/pdb-upgrade-XXXXXX")}
@@ -68,6 +74,7 @@ mark() { wc -l <"$W/fake-drive/ops.log" 2>/dev/null || echo 0; }
 log "Workdir $W  (old: $OLD_IMAGE  new: $NEW_IMAGE)"
 # The published image is pulled like a user would; the new one must be built locally.
 docker image inspect "$OLD_IMAGE" >/dev/null 2>&1 || docker pull --platform linux/amd64 "$OLD_IMAGE" >/dev/null
+docker image inspect "$V1_IMAGE" >/dev/null 2>&1 || docker pull --platform linux/amd64 "$V1_IMAGE" >/dev/null
 docker image inspect "$NEW_IMAGE" >/dev/null 2>&1 || { echo "build $NEW_IMAGE first (docker build -t $NEW_IMAGE .)" >&2; exit 2; }
 mkdir -p "$W/data" "$W/sources" "$W/fake-drive"
 # The documented compose file, unchanged except host port, name and image tag.
@@ -130,9 +137,9 @@ echo "  sets=$(echo "$SETS_BEFORE" | wc -l) catalog=[$CAT_BEFORE] runs=$RUNS_BEF
 log "B. Upgrade: same compose file, same /data, only the image changes"
 M0=$(mark)
 use_image "$NEW_IMAGE"
-check "migration ran once" bash -c "docker logs pdbupgrade 2>&1 | grep -c 'schema migrated 0 -> 3' | grep -qx 1"
+check "migration ran once" bash -c "docker logs pdbupgrade 2>&1 | grep -c 'schema migrated 0 -> $SCHEMA' | grep -qx 1"
 check "pre-migration snapshot is a consistent, unmigrated DB" bash -c "[ \"\$(sqlite3 -readonly '$W/data/backup.db.pre-sdk.bak' 'PRAGMA integrity_check; PRAGMA user_version;' | tr '\n' ' ')\" = 'ok 0 ' ]"
-check "schema version is 3" eq "$(db 'PRAGMA user_version')" 3
+check "schema version is $SCHEMA" eq "$(db 'PRAGMA user_version')" $SCHEMA
 check "all sets, schedules and excludes unchanged" eq "$(db "SELECT id||'|'||name||'|'||mode||'|'||schedule||'|'||schedule_hour||'|'||schedule_minute||'|'||schedule_dow||'|'||COALESCE(excludes,'') FROM backup_sets ORDER BY id")" "$SETS_BEFORE"
 check "catalog rows unchanged" eq "$(db "SELECT set_id||':'||COUNT(*) FROM backup_catalog GROUP BY set_id ORDER BY set_id")" "$CAT_BEFORE"
 check "run history kept" bash -c "[ $(db 'SELECT COUNT(*) FROM backup_runs') -ge $RUNS_BEFORE ]"
@@ -163,8 +170,48 @@ check "new: run after changing ONE file succeeds" eq "$(run_set Photos)" success
 check "exactly one new revision" eq "$(ops sdk uploadRevision "$M1")" 1
 check "…of the same Drive node" eq "$(tail -n +"$((M1 + 1))" "$W/fake-drive/ops.log" | jq -r 'select(.kind=="uploadRevision") | .uid')" "$UID_BEFORE"
 check "…and no new file, no deletion" eq "$(( $(ops sdk uploadNew "$M1") + $(ops sdk trash "$M1") ))" 0
+# A file renamed locally is moved on Drive by the new image (its catalog row has the
+# node and SHA-1 the new image recorded): no upload, no trash.
+mv "$TARGET" "${TARGET%.jpg}-renamed.jpg"
+M1B=$(mark)
+check "new: run after renaming ONE file succeeds" eq "$(run_set Photos)" success
+# Same folder: a rename on Drive (another folder would be a move).
+check "…the rename is one server-side rename" eq "$(( $(ops sdk move "$M1B") + $(ops sdk rename "$M1B") ))" 1
+check "…of the same Drive node, under the new name" eq "$(jq -r --arg u "$UID_BEFORE" '.nodes[$u].name' "$W/fake-drive/state.json")" "IMG_202203_2-renamed.jpg"
+check "…with no upload and no trash" eq "$(( $(ops sdk uploadNew "$M1B") + $(ops sdk uploadRevision "$M1B") + $(ops sdk trash "$M1B") ))" 0
+# A CLI-era row has no SHA-1 to prove the content: such a rename is uploaded (and the
+# old one trashed by Mirror), never guessed.
+mv "$W/sources/photos/2021/01/IMG_202101_1.jpg" "$W/sources/photos/2021/01/IMG_202101_1-renamed.jpg"
+M1C=$(mark)
+check "new: run after renaming a CLI-era file succeeds" eq "$(run_set Photos)" success
+check "…it is uploaded, not moved" eq "$(ops sdk uploadNew "$M1C"):$(( $(ops sdk move "$M1C") + $(ops sdk rename "$M1C") ))" 1:0
 check "session token was refreshed by the new image" bash -c "jq -e '.session.accessToken != \"at-0\" and .cachePassword == \"cp\"' '$W/data/proton/auth-session.json' >/dev/null"
 check "session file stays private (0600)" eq "$(stat -c %a "$W/data/proton/auth-session.json")" 600
+
+# ----------------------------------------------------- V. a Versioned set ---
+log "V. A Versioned set on the new image"
+FILESETS_BEFORE_V=$(db "SELECT id||'|'||name||'|'||mode||'|'||schedule FROM backup_sets ORDER BY id")
+DRAFT=$(api -X POST "$API/versioned-sets/draft")
+VID=$(api -X POST -H 'content-type: application/json' \
+  -d "{\"draftId\":$(echo "$DRAFT" | jq .draftId),\"name\":\"Server\",\"sourcePaths\":[\"/docs\"],\"targetPath\":\"/Backups\",\"schedule\":\"hourly\",\"scheduleMinute\":0,\"protection\":\"standard\"}" \
+  "$API/versioned-sets" | jq -r .versionedSet.id)
+check "Versioned set created" bash -c "[ -n '$VID' ] && [ '$VID' != null ]"
+vstatus() { api "$API/versioned-sets/$VID" | jq -r .versionedSet.lastStatus; }
+run_versioned() {
+  api -X POST "$API/versioned-sets/$VID/run" >/dev/null
+  for _ in $(seq 1 120); do sleep 1; local st; st=$(vstatus); [ "$st" != running ] && { echo "$st"; return 0; }; done
+  echo timeout
+}
+check "Versioned: first run succeeds" eq "$(run_versioned)" success
+check "Versioned: one version" eq "$(api "$API/versioned-sets/$VID/versions" | jq '.versions | length')" 1
+check "Versioned: listed with the file sets, mode versioned" eq "$(api "$API/backup-sets" | jq -r --arg i "$VID" '.backupSets[] | select(.id==$i) | .mode')" versioned
+check "Versioned: no row in backup_sets (own table)" eq "$(db "SELECT COUNT(*) FROM backup_sets WHERE id='$VID'")" 0
+check "Versioned: the file sets are unchanged" eq "$(db "SELECT id||'|'||name||'|'||mode||'|'||schedule FROM backup_sets ORDER BY id")" "$FILESETS_BEFORE_V"
+VFOLDER=$(jq -r '.nodes as $n | [$n[] | select(.name=="Server (versioned)" and (.trashed|not))][0].uid' "$W/fake-drive/state.json")
+check "Versioned: set folder on Drive" bash -c "[ -n '$VFOLDER' ] && [ '$VFOLDER' != null ]"
+# Everything below the set folder (uids, revisions, trash state) as one fingerprint.
+vtree() { jq -r --arg r "$VFOLDER" '.nodes as $n | def below($p): [$n[] | select(.parentUid==$p)] | map(., below(.uid)) | flatten; [below($r)[] | "\(.uid):\(.revisions|length):\(.trashed)"] | sort | join(",")' "$W/fake-drive/state.json"; }
+VTREE=$(vtree)
 
 # --------------------------------------------------------- D. rollback ---
 log "D. Roll back to $OLD_IMAGE after a token refresh and an SDK upload"
@@ -172,13 +219,32 @@ dc stop >/dev/null 2>&1
 M2=$(mark)
 use_image "$OLD_IMAGE"
 check "old image accepts the refreshed session" eq "$(api "$API/auth/status?force=1" | jq -r .authenticated)" true
+check "old image does not list the Versioned set" eq "$(api "$API/backup-sets" | jq '[.backupSets[] | select(.name=="Server")] | length')" 0
 for s in Photos Docs Archive; do check "old: run of $s after rollback succeeds" eq "$(run_set $s)" success; done
 check "old image re-uploads nothing after rollback" eq "$(( $(ops cli uploadNew "$M2") + $(ops cli uploadRevision "$M2") + $(ops cli trash "$M2") ))" 0
+check "old image left the Versioned folder untouched" eq "$(vtree)" "$VTREE"
 dc stop >/dev/null 2>&1
+
+log "D2. Roll back to $V1_IMAGE (schema $SCHEMA → 3)"
+M2B=$(mark)
+use_image "$V1_IMAGE"
+check "1.x accepts the session" eq "$(api "$API/auth/status?force=1" | jq -r .authenticated)" true
+check "1.x lists the three file sets" eq "$(api "$API/backup-sets" | jq '.backupSets | length')" 3
+check "1.x does not list the Versioned set" eq "$(api "$API/backup-sets" | jq '[.backupSets[] | select(.name=="Server")] | length')" 0
+for s in Photos Docs Archive; do check "1.x: run of $s succeeds" eq "$(run_set $s)" success; done
+echo "  waiting 70 s: the Versioned set's hourly slot is due, 1.x must not run it…"; sleep 70
+check "1.x re-uploads nothing" eq "$(( $(ops sdk uploadNew "$M2B") + $(ops sdk uploadRevision "$M2B") + $(ops sdk trash "$M2B") ))" 0
+check "1.x left the Versioned folder untouched" eq "$(vtree)" "$VTREE"
+check "1.x kept schema $SCHEMA (no downgrade)" eq "$(db 'PRAGMA user_version')" $SCHEMA
+dc stop >/dev/null 2>&1
+
 M3=$(mark)
 use_image "$NEW_IMAGE"
 for s in Photos Docs Archive; do check "new: run of $s after rolling forward succeeds" eq "$(run_set $s)" success; done
 check "rolling forward again uploads nothing" eq "$(( $(ops sdk uploadNew "$M3") + $(ops sdk uploadRevision "$M3") + $(ops sdk trash "$M3") ))" 0
+check "Versioned set is back after rolling forward" eq "$(api "$API/backup-sets" | jq -r --arg i "$VID" '.backupSets[] | select(.id==$i) | .name')" Server
+check "Versioned: run after rolling forward succeeds" eq "$(run_versioned)" success
+check "Versioned: still one version (no changes)" eq "$(api "$API/versioned-sets/$VID/versions" | jq '.versions | length')" 1
 dc down >/dev/null 2>&1
 
 # ------------------------------------------- E. interrupted migration ---
@@ -194,7 +260,7 @@ for delay in 1.0 2.0; do
   echo "  killed after ${delay}s: user_version=$(db 'PRAGMA user_version') snapshot=$(ls "$W/data" | grep -c 'pre-sdk.bak$' || true) tmp=$(ls "$W/data" | grep -c 'pre-sdk.bak.tmp' || true)"
 done
 dc up -d >/dev/null 2>&1; wait_up
-check "after two kills and a restart the DB is migrated" eq "$(db 'PRAGMA user_version')" 3
+check "after two kills and a restart the DB is migrated" eq "$(db 'PRAGMA user_version')" $SCHEMA
 check "integrity_check ok" eq "$(db 'PRAGMA integrity_check')" ok
 check "no catalog row lost" eq "$(db 'SELECT COUNT(*) FROM backup_catalog')" "$ROWS"
 check "snapshot complete (no half-written temp file left)" bash -c "[ -s '$W/data/backup.db.pre-sdk.bak' ] && ! ls '$W/data' | grep -q 'pre-sdk.bak.tmp' && [ \"\$(sqlite3 -readonly '$W/data/backup.db.pre-sdk.bak' 'PRAGMA integrity_check')\" = ok ]"
@@ -203,4 +269,6 @@ dc down >/dev/null 2>&1
 log "Summary ($OLD_IMAGE → $NEW_IMAGE)"
 printf '%s\n' "${RESULTS[@]}"
 echo "passed=$PASS failed=$FAIL workdir=$W"
+# Keep the work dir only for a failed run (or KEEP=1): it holds images' data volumes.
+if [ "$FAIL" -eq 0 ] && [ "${KEEP:-0}" != 1 ]; then rm -rf "$W" 2>/dev/null || true; fi
 [ "$FAIL" -eq 0 ]

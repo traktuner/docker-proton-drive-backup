@@ -91,6 +91,11 @@ export interface UploadOptions {
   throttle?: (bytes: number) => Promise<void>;
   /** Replace an unfinished upload (draft) another client left under this name. */
   overrideDraft?: boolean;
+  /**
+   * SHA-1 the content must have (hex). The SDK checks what it uploaded and fails
+   * with INTEGRITY on a mismatch: the file changed between hashing and upload.
+   */
+  expectedSha1?: string;
 }
 
 export interface UploadResult {
@@ -123,6 +128,38 @@ export interface DriveService {
   revisions?(uid: string): Promise<{ uid: string; active: boolean; size: number | null; sha1: string | null; created: number }[]>;
   /** Download one revision to a local file, verified by the SDK. Returns bytes written. */
   download?(revisionUid: string, destPath: string): Promise<number>;
+  /** One revision, verified by the SDK, chunk by chunk (no temp file). Returns bytes. */
+  downloadRevision?(revisionUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+  /** Make an earlier revision the current one again (a new revision is not uploaded). */
+  restoreRevision?(revisionUid: string): Promise<void>;
+
+  /* ---- Used by Versioned sets (src/server/archive). Optional so older fakes still type-check. ---- */
+
+  /** Delete trashed nodes permanently (they must be in the trash already). */
+  deleteNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Bring trashed nodes back to where they were. */
+  restoreNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Move nodes into another folder. */
+  moveNodes?(uids: string[], parentUid: string): Promise<NodeOpResult[]>;
+  /** Copy nodes into a folder, optionally under a new name; done on the server (no upload). */
+  copyNodes?(items: { uid: string; name?: string }[], parentUid: string): Promise<(NodeOpResult & { newUid?: string })[]>;
+  /**
+   * The bytes [offset, offset + length) of the active revision of a file, through
+   * the SDK's seekable stream (not verified against the manifest signature; the
+   * caller verifies). Shorter only at the end of the file.
+   */
+  readRange?(nodeUid: string, offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Size of everything below a folder, computed by Proton (one request; includes trashed items). */
+  folderSize?(uid: string, signal?: AbortSignal): Promise<{ size: number; descendants: number }>;
+  /** The whole active revision, verified by the SDK (block hashes, manifest), chunk by chunk. Returns bytes. */
+  downloadNode?(nodeUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+}
+
+export interface NodeOpResult {
+  uid: string;
+  ok: boolean;
+  error?: string;
+  code?: DriveErrorCode;
 }
 
 export interface AccountInfo {
@@ -194,6 +231,10 @@ export interface ProtonRuntime {
   notices(): UpdateNotice[];
   /** Proton API requests since start, by method + endpoint (ids masked). */
   requestStats(): { total: number; byEndpoint: Record<string, number>; byStatus?: Record<string, number> };
+  /** The SDK's telemetry metrics, aggregated (uploads, downloads, crypto, errors). */
+  sdkMetrics?(): Record<string, unknown>;
+  /** "Check on Drive": the SDK diagnostic walk of a folder (see VerifyTreeResult). */
+  verifyTree?(folderUid: string, o: VerifyTreeOptions): AsyncIterable<VerifyTreeResult>;
   dispose(): Promise<void>;
 }
 
@@ -212,4 +253,31 @@ export interface RuntimeOptions {
   entityCacheSize?: number;
   cryptoCacheSize?: number;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+/** The tree a check expects (SDK diagnostic ExpectedTreeNode). */
+export interface ExpectedNode {
+  name: string;
+  expectedSha1?: string;
+  expectedSizeInBytes?: number;
+  children?: ExpectedNode[];
+}
+
+export interface VerifyTreeOptions {
+  /** 'peakOnly': the first block of each file; true: every byte. */
+  content: 'peakOnly' | true;
+  expected?: ExpectedNode;
+  signal?: AbortSignal;
+  onProgress?: (p: { allNodesLoaded: boolean; loadedNodes: number; checkedNodes: number }) => void;
+}
+
+/** One finding of the SDK diagnostic, reduced to safe fields. */
+export interface VerifyTreeResult {
+  type: string;
+  nodeUid?: string;
+  parentUid?: string;
+  name?: string;
+  expected?: { sha1?: string; size?: number };
+  claimed?: { sha1?: string; size?: number };
+  detail?: string;
 }

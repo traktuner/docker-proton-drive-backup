@@ -1552,6 +1552,105 @@ describe('Check on Drive: the background job', () => {
       expect(lastCheck(s.id)!.counts).toEqual({});
     });
 
+    it('several walks below a replaced folder restart it once: a slower one does not undo the restart', async () => {
+      const s = makeSet(1);
+      const t = Date.now();
+      catalog.upsertDir(s.id, 'Chk/par', t, 'par');
+      catalog.upsertFile(s.id, 'Chk/par/z.bin', 1, t, null, t, 'z');
+      const par: TNode = { uid: 'par', name: 'par', folder: true, children: [{ uid: 'z', name: 'z.bin', folder: false, size: 1 }] };
+      tree.children!.push(par);
+      for (const k of ['k1', 'k2', 'k3', 'k4']) addDir(s, par, 'Chk/par', k, SHA('k'));
+      byUid = new Map();
+      index(tree);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      let openZ2!: () => void;
+      const z2 = new Promise<void>((r) => (openZ2 = r));
+      waitFor = { 'k1-f': g, 'k2-f': g, 'k3-f': g, z2 };
+      // A retry's wait takes real time here, so it ends while the new folder is in work.
+      setCheckClockForTests({
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          await new Promise((r) => setTimeout(r, ms >= 2000 ? 25 : 0));
+        },
+      });
+      // Every node read is a round trip; one walker's read of the trashed folder fails once (it retries later).
+      const host = rt as unknown as { openCheck: typeof fakeSession };
+      const orig = host.openCheck;
+      let crossed = false;
+      let parReads = 0;
+      host.openCheck = (o) => {
+        const x = orig(o);
+        const nd = x.node;
+        x.node = async (uid: string) => {
+          if (crossed) {
+            await new Promise((r) => setImmediate(r));
+            if (uid === 'par' && ++parReads === 2) throw new DriveError('NETWORK', 'fetch failed');
+          }
+          return nd(uid);
+        };
+        return x;
+      };
+      try {
+        startCheck(s.id, 'quick');
+        await until(() => rowState('par') === 'done' && rowState('') === 'done' && active === 3);
+        claimRun(s.id);
+        par.trashed = true;
+        tree.children = tree.children!.filter((c) => c !== par);
+        const par2: TNode = {
+          uid: 'par2',
+          name: 'par',
+          folder: true,
+          children: [
+            ...['k1', 'k2', 'k3', 'k4'].map((k) => ({
+              uid: `${k}b`,
+              name: k,
+              folder: true,
+              children: [{ uid: `${k}b-f`, name: 'f.txt', folder: false, size: 1, sha1: k === 'k4' ? SHA('x') : SHA('k') }],
+            })),
+            { uid: 'z2', name: 'z.bin', folder: false, size: 1 },
+          ],
+        };
+        tree.children.push(par2);
+        index(tree);
+        crossed = true;
+        releaseBackupSet(s.id);
+        open();
+        await until(() => verifies.includes('z2')); // par2 is in work
+        await new Promise((r) => setTimeout(r, 80)); // the failed read's retry arrives meanwhile
+        openZ2();
+        await finished();
+      } finally {
+        host.openCheck = orig;
+      }
+      for (const k of ['k1', 'k2', 'k3', 'k4']) expect(verifies.filter((v) => v === `${k}b-f`)).toHaveLength(1);
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['par/k4/f.txt'] } });
+    });
+
+    it('an ancestor gone for good that the record still has is one finding, however many walks are below it', async () => {
+      const s = makeSet(1);
+      const t = Date.now();
+      catalog.upsertDir(s.id, 'Chk/par', t, 'par');
+      const par: TNode = { uid: 'par', name: 'par', folder: true, children: [] };
+      tree.children!.push(par);
+      for (const k of ['k1', 'k2', 'k3', 'k4']) addDir(s, par, 'Chk/par', k, SHA('k'));
+      byUid = new Map();
+      index(tree);
+      let open!: () => void;
+      const g = new Promise<void>((r) => (open = r));
+      waitFor = { 'k1-f': g, 'k2-f': g, 'k3-f': g };
+      startCheck(s.id, 'quick');
+      await until(() => rowState('par') === 'done' && rowState('') === 'done' && active === 3);
+      claimRun(s.id);
+      par.trashed = true; // trashed, not created again; the record still has it
+      tree.children = tree.children!.filter((c) => c !== par);
+      releaseBackupSet(s.id);
+      open();
+      await finished();
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { unreachable: 1 }, samples: { unreachable: ['par'] } });
+    });
+
     it('the set folder sent to the trash after its own row is done ends the check with an error', async () => {
       const s = makeSet(1);
       let open!: () => void;

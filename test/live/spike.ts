@@ -264,7 +264,33 @@ async function driveCheck([rel = 'check1k', count = '1000']: string[]) {
   }
 }
 
+/** E: a folder of 100 files moved locally: server-side move vs upload again (Mirror). */
+async function moveMeasure([count = '100']: string[]) {
+  const root = path.join(LOCAL_ROOT, 'moves');
+  fs.rmSync(root, { recursive: true, force: true });
+  for (let i = 0; i < Number(count); i++) {
+    const f = path.join(root, 'folderA', `f${i}.bin`);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, randomBytes(150_000 + i * 1000));
+  }
+  for (let i = 0; i < 400; i++) fs.writeFileSync(path.join(root, `stay${i}.txt`), `stay ${i}`); // keeps the move under the 30 % gate
+  await ensureTarget();
+  const set = backupSets.create({ name: `moves-${Date.now()}`, sourcePaths: [root], targetPath: TARGET, mode: 'mirror', skipThumbnails: true });
+  const d = await drive();
+  const first = await measured(() => runSet(d, specFor(set)));
+  out({ test: 'move-setup', ok: first.result.ok, seconds: Math.round(first.ms / 1000), requests: first.requests });
+  fs.renameSync(path.join(root, 'folderA'), path.join(root, 'folderB'));
+  const mv = await measured(() => runSet(d, specFor(backupSets.get(set.id)!)));
+  out({ test: 'move-folder', files: Number(count), ok: mv.result.ok, message: mv.result.message, seconds: Math.round(mv.ms / 1000), requests: mv.requests });
+  process.env.PDB_DETECT_MOVES = '0';
+  fs.renameSync(path.join(root, 'folderB'), path.join(root, 'folderC'));
+  const up = await measured(() => runSet(d, specFor(backupSets.get(set.id)!)));
+  out({ test: 'move-reupload', files: Number(count), ok: up.result.ok, message: up.result.message, seconds: Math.round(up.ms / 1000), requests: up.requests });
+  delete process.env.PDB_DETECT_MOVES;
+}
+
 const commands: Record<string, (args: string[]) => Promise<void>> = {
+  'move-measure': moveMeasure,
   'drive-check': driveCheck,
   login,
   account,

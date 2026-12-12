@@ -158,20 +158,20 @@ export const catalog = {
     ).all(setId, size, mtimeMs - 2000, mtimeMs + 2000, limit) as unknown as { rel: string; sha1: string; nodeUid: string; size: number; mtimeMs: number }[];
   },
 
-  /** Rels of all files below a folder (move detection of whole folders). */
+  /** Rels of all files below a folder (key range: case-sensitive, uses the primary key). */
   filesBelow(setId: string, rel: string): string[] {
-    const like = rel.replace(/[\\%_]/g, '\\$&') + '/%';
-    return (stmt(`SELECT rel FROM backup_catalog WHERE set_id = ? AND kind = 'file' AND rel LIKE ? ESCAPE '\\'`).all(setId, like) as { rel: string }[]).map((r) => r.rel);
+    return (
+      stmt(`SELECT rel FROM backup_catalog WHERE set_id = ? AND rel > ? || '/' AND rel < ? || '0' AND kind = 'file'`).all(setId, rel, rel) as { rel: string }[]
+    ).map((r) => r.rel);
   },
 
-  /** Rewrite the rel prefix `from` → `to` (a folder moved as a whole). */
+  /** Rewrite the rel prefix `from` → `to` (a folder moved as a whole); key ranges, case-sensitive. */
   movePrefix(setId: string, from: string, to: string): void {
-    const like = from.replace(/[\\%_]/g, '\\$&') + '/%';
     tx(() => {
       for (const table of ['backup_catalog', 'drive_parts', 'listed_dirs']) {
         getDb()
-          .prepare(`UPDATE ${table} SET rel = ? || substr(rel, length(?) + 1) WHERE set_id = ? AND (rel = ? OR rel LIKE ? ESCAPE '\\')`)
-          .run(to, from, setId, from, like);
+          .prepare(`UPDATE ${table} SET rel = ? || substr(rel, length(?) + 1) WHERE set_id = ? AND (rel = ? OR (rel > ? || '/' AND rel < ? || '0'))`)
+          .run(to, from, setId, from, from, from);
       }
     });
   },

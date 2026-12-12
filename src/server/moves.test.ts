@@ -163,4 +163,78 @@ describe('moved or renamed locally', () => {
     expect(drive.calls.uploadNew).toBe(1);
     expect(drive.calls.trash).toBe(1);
   });
+
+  it('Mirror: a move that fails and an upload that fails too: nothing is trashed', async () => {
+    write('a.bin', big(40));
+    for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    const a = drive.at(remote(spec, 'a.bin'))!;
+    move('a.bin', 'x/b.bin');
+    drive.faults.push({ op: 'moveNodes', code: 'INVALID_NAME', times: 5 });
+    drive.faults.push({ op: 'uploadNew', code: 'INVALID_NAME', times: 5, match: (n) => n === 'b.bin' });
+    const r = await runSet(drive, spec);
+    expect(r.deletionSkipped).toBeTruthy();
+    expect(drive.nodes.get(a.uid)!.trashed).toBe(false);
+  });
+
+  it('a recorded file that is in the Drive trash is never moved: the new file is uploaded', async () => {
+    write('a.bin', big(41));
+    for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    const a = drive.at(remote(spec, 'a.bin'))!;
+    await drive.trash([a.uid]);
+    move('a.bin', 'b.bin');
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok, r.message).toBe(true);
+    expect(drive.calls.moveNodes + drive.calls.rename).toBe(0);
+    expect(drive.calls.uploadNew).toBe(1);
+  });
+
+  it('a rename in the same folder is one rename request', async () => {
+    write('a.bin', big(42));
+    for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    const uid = drive.at(remote(spec, 'a.bin'))!.uid;
+    move('a.bin', 'b.bin');
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok, r.message).toBe(true);
+    expect(drive.calls.moveNodes).toBe(0);
+    expect(drive.calls.rename).toBe(1);
+    expect(drive.calls.uploadNew + drive.calls.trash).toBe(0);
+    expect(drive.at(remote(spec, 'b.bin'))?.uid).toBe(uid);
+  });
+
+  it('folders whose names differ only in case are told apart', async () => {
+    write('top/Docs/x.bin', big(43));
+    write('top/docs/y.bin', big(44));
+    for (let i = 0; i < 20; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    move('top/Docs/x.bin', 'all/x.bin');
+    move('top/docs/y.bin', 'all/y.bin');
+    fs.rmSync(path.join(src, 'top'), { recursive: true });
+    const r = await runSet(drive, spec);
+    expect(r.ok, r.message).toBe(true);
+    for (const f of ['x.bin', 'y.bin']) expect(drive.at(remote(spec, `all/${f}`))).toBeTruthy();
+    drive.reset();
+    await runSet(drive, spec);
+    expect(drive.calls.uploadNew + drive.calls.moveNodes + drive.calls.trash).toBe(0);
+  });
+
+  it('a taken target name on Drive is never overwritten by a move', async () => {
+    write('a.bin', big(45));
+    for (let i = 0; i < 10; i++) write(`k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    drive.putFile(remote(spec, 'sub/b.bin'), 'someone else'); // made on Drive, not by us
+    move('a.bin', 'sub/b.bin');
+    drive.reset();
+    await runSet(drive, spec);
+    expect(drive.calls.moveNodes).toBe(0);
+  });
 });

@@ -21,6 +21,7 @@ import { outcomeOf, MSG, scrub, type Outcome } from './errors';
 import { versions, type SnapshotJson } from './versions';
 import { parity } from './parity-hooks';
 import { checkDrift } from './events';
+import { refreshFolderSize } from '../folder-size';
 
 /**
  * Runs of Versioned sets (docs/design/versioned-backup.md §7): backup, maintenance
@@ -553,6 +554,8 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
       // "1 data block was in the Drive trash and has been restored automatically." (§12.6)
       archiveSets.mergeStats(id, { restoredFromTrash: s.repo.counters.restoredFromTrash + s.repo.counters.movedBack });
       await s.close();
+      const folderUid = s.repo.setFolderUid;
+      if (folderUid) void refreshFolderSize(s.repo.drive, id, folderUid, true).catch(() => {});
     }
     const reqAfter = await deps()
       .requests()

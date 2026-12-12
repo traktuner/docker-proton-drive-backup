@@ -6,6 +6,7 @@ import { removeLocalState } from '@/server/archive/create';
 import { deleteBackupOnDrive } from '@/server/archive/delete';
 import { backupSets } from '@/server/db';
 import { normalizeProtonPath } from '@/lib/proton-path';
+import { forgetFolderSize } from '@/server/folder-size';
 
 export const dynamic = 'force-dynamic';
 
@@ -63,5 +64,6 @@ export async function DELETE(req: Request, { params }: Ctx) {
   }
   archiveSets.delete(id);
   removeLocalState(id);
+  forgetFolderSize(id);
   return Response.json({ ok: true });
 }

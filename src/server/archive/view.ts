@@ -5,6 +5,7 @@ import { archiveSets, archiveRuns, type ArchiveSet } from './sets';
 import { archiveProgress, archiveRunning, detectNetworkShare } from './runner';
 import { readPasswordFile } from './keys';
 import { setDirs } from './paths';
+import { cachedFolderSize } from '../folder-size';
 
 /** The optional writable volume for "Restore to folder" (§7, decision 8). */
 export const RESTORE_DIR = () => process.env.RESTORE_DIR || '/restore';
@@ -89,6 +90,7 @@ export function archiveView(s: ArchiveSet) {
     recentRuns: archiveRuns.recent(s.id, 8),
     lastSuccessAt: archiveRuns.lastSuccessAt(s.id),
     createdAt: s.createdAt,
+    driveSize: cachedFolderSize(s.id),
   };
 }
 

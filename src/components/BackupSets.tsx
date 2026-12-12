@@ -21,6 +21,8 @@ interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   /** Local folders continued in "<name> · part N" on Drive (parts = highest part number). */
   splitFolders?: { rel: string; parts: number }[];
   progress?: Progress | null;
+  /** Proton's size of the set's folder (cached, trashed items included). */
+  driveSize?: { size: number; descendants: number; at: number } | null;
 }
 
 /** The list also holds Versioned sets (mode 'versioned', own table); they render in VersionedRow. */
@@ -736,6 +738,12 @@ export default function BackupSets({
                   </p>
                   <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
                     {MODE_LABEL[s.mode]} · {scheduleLabel(s)}
+                    {s.driveSize && (
+                      <span title={`Size of the set's folder as Proton Drive counts it, including items in the Drive trash. Updated ${new Date(s.driveSize.at).toLocaleString()}.`}>
+                        {' '}
+                        · on Drive: {formatBytes(s.driveSize.size)}
+                      </span>
+                    )}
                     {s.schedule !== 'off' &&
                       s.nextRunAt &&
                       s.lastStatus !== 'running' &&

@@ -23,7 +23,6 @@ import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
 import { computeKeyPassword, generateKeySalt, getRandomSrpVerifier, getSrp } from '@protontech/crypto/srp';
 import {
   NodeType,
-  NullFeatureFlagProvider,
   OpenPGPCryptoWithCryptoProxy,
   ProtonDriveClient,
   VERSION as SDK_VERSION,
@@ -450,6 +449,63 @@ function semaphore(n: number) {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Feature flags: the SDK's small-file upload                               */
+/* ------------------------------------------------------------------------ */
+
+/** The SDK sends a file as one request when (size + thumbnails) × 1.1 < 128 KiB. */
+export const SMALL_UPLOAD_LIMIT = 128 * 1024;
+export const smallUploadEligible = (size: number) => size * 1.1 < SMALL_UPLOAD_LIMIT;
+
+/**
+ * Feature flags the app gives the SDK. Only DriveSmallFileUpload is on: a new
+ * file or revision under 128 KiB is one request (POST …/files/small) instead of
+ * draft → block URLs → block upload → commit. `PDB_SMALL_FILE_UPLOAD=0` turns it
+ * off; if Proton answers the small endpoint with "not available", it is switched
+ * off for the rest of the process.
+ */
+export class AppFeatureFlags {
+  smallFileUpload = process.env.PDB_SMALL_FILE_UPLOAD !== '0';
+  disabledReason: string | null = null;
+  async isEnabled(flagName: string): Promise<boolean> {
+    return flagName === 'DriveSmallFileUpload' && this.smallFileUpload;
+  }
+  disableSmallFileUpload(reason: string): boolean {
+    if (!this.smallFileUpload) return false;
+    this.smallFileUpload = false;
+    this.disabledReason = reason;
+    return true;
+  }
+}
+
+/**
+ * Does this error mean "the small-file endpoint is not available" (as opposed to
+ * a normal upload error such as a name conflict, quota or a missing folder)?
+ */
+export function smallUploadUnavailable(e: unknown): boolean {
+  const err = e as { statusCode?: number; code?: number; name?: string; message?: string } | null;
+  if (!err) return false;
+  if (err.name === 'NodeWithSameNameExistsValidationError') return false;
+  if (err.code === 2501 || err.code === 200300 || err.code === 200301 || err.code === 200001 || err.code === 200002 || err.code === 200003) return false;
+  if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) return true;
+  return /feature|not (available|enabled|supported|allowed)|unknown (route|endpoint)/i.test(String(err.message ?? ''));
+}
+
+/**
+ * Run an upload; when the small-file path was used and Proton says it is not
+ * available, turn the flag off and try once more through the normal path.
+ */
+export async function withSmallUploadFallback<T>(flags: AppFeatureFlags, size: number, fn: () => Promise<T>, log: (m: string) => void): Promise<T> {
+  const usedSmall = flags.smallFileUpload && smallUploadEligible(size);
+  try {
+    return await fn();
+  } catch (e) {
+    if (!usedSmall || !smallUploadUnavailable(e)) throw e;
+    if (flags.disableSmallFileUpload(String((e as Error)?.message ?? e).slice(0, 200))) log('Proton does not accept small-file uploads for this account; using the normal upload from now on');
+    return await fn();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Runtime                                                                   */
 /* ------------------------------------------------------------------------ */
 
@@ -560,6 +616,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     metricHandlers: [{ onEvent: (m: { event: { eventName?: string } }) => log('debug', `metric ${m.event?.eventName ?? ''}`) }],
   } as never);
 
+  const flags = new AppFeatureFlags();
   const sdk = new ProtonDriveClient({
     telemetry: telemetry as never,
     httpClient: httpClient as never,
@@ -575,7 +632,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy as never),
     srpModule: { getSrp, computeKeyPassword, generateKeySalt, getRandomSrpVerifier } as never,
     config: { baseUrl, clientUid: opts.clientUid },
-    featureFlagProvider: new NullFeatureFlagProvider(),
+    featureFlagProvider: flags,
     latestEventIdProvider: { getLatestEventId: async () => latestEvent },
   } as never);
 
@@ -782,9 +839,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
       }),
     uploadNew: (parentUid, name, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     uploadRevision: (nodeUid, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     trash: (uids) =>
       guard(async () => {
         const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];

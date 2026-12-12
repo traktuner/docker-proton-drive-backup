@@ -167,6 +167,24 @@ export async function createRuntime(opts) {
     moveNodes: nodeOp('move', (st, n, parentUid) => {
       n.parentUid = parentUid;
     }),
+    async copyNodes(items, parentUid) {
+      need();
+      return mutate((st) =>
+        items.map(({ uid, name }) => {
+          const src = st.nodes[uid];
+          if (!src) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' };
+          const copy = (s0, parent, nm) => {
+            const n = add(st, parent, nm, s0.kind);
+            n.revisions = s0.revisions.slice(-1).map((r) => ({ ...r }));
+            for (const c of Object.values(st.nodes)) if (c.parentUid === s0.uid && !c.trashed) copy(c, n.uid, c.name);
+            return n;
+          };
+          const n = copy(src, parentUid, name ?? src.name);
+          op('sdk', 'copy', { uid, name: n.name });
+          return { uid, ok: true, newUid: n.uid };
+        }),
+      );
+    },
     async folderSize(uid) {
       need();
       const st = load();

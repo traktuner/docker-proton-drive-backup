@@ -170,6 +170,12 @@ check "new: run after changing ONE file succeeds" eq "$(run_set Photos)" success
 check "exactly one new revision" eq "$(ops sdk uploadRevision "$M1")" 1
 check "…of the same Drive node" eq "$(tail -n +"$((M1 + 1))" "$W/fake-drive/ops.log" | jq -r 'select(.kind=="uploadRevision") | .uid')" "$UID_BEFORE"
 check "…and no new file, no deletion" eq "$(( $(ops sdk uploadNew "$M1") + $(ops sdk trash "$M1") ))" 0
+# A file renamed locally is moved on Drive by the new image: no upload, no trash.
+mv "$W/sources/photos/2021/01/IMG_202101_1.jpg" "$W/sources/photos/2021/01/IMG_202101_1-renamed.jpg"
+M1B=$(mark)
+check "new: run after renaming ONE file succeeds" eq "$(run_set Photos)" success
+check "…the rename is one server-side move" eq "$(ops sdk move "$M1B")" 1
+check "…with no upload and no trash" eq "$(( $(ops sdk uploadNew "$M1B") + $(ops sdk uploadRevision "$M1B") + $(ops sdk trash "$M1B") ))" 0
 check "session token was refreshed by the new image" bash -c "jq -e '.session.accessToken != \"at-0\" and .cachePassword == \"cp\"' '$W/data/proton/auth-session.json' >/dev/null"
 check "session file stays private (0600)" eq "$(stat -c %a "$W/data/proton/auth-session.json")" 600
 

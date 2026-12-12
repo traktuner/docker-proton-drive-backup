@@ -148,6 +148,35 @@ export const catalog = {
    * pending touches before stale() runs, or unflushed files would look stale.
    */
   /**
+   * Files with this size and modification time (±2 s) that have a Drive node and
+   * a SHA-1: candidates for "moved or renamed locally" (index idx_catalog_size).
+   */
+  byShape(setId: string, size: number, mtimeMs: number, limit = 9): { rel: string; sha1: string; nodeUid: string; size: number; mtimeMs: number }[] {
+    return stmt(
+      `SELECT rel, sha1, node_uid AS nodeUid, size, mtime_ms AS mtimeMs FROM backup_catalog
+       WHERE set_id = ? AND kind = 'file' AND size = ? AND mtime_ms BETWEEN ? AND ? AND node_uid IS NOT NULL AND sha1 IS NOT NULL LIMIT ?`,
+    ).all(setId, size, mtimeMs - 2000, mtimeMs + 2000, limit) as unknown as { rel: string; sha1: string; nodeUid: string; size: number; mtimeMs: number }[];
+  },
+
+  /** Rels of all files below a folder (move detection of whole folders). */
+  filesBelow(setId: string, rel: string): string[] {
+    const like = rel.replace(/[\\%_]/g, '\\$&') + '/%';
+    return (stmt(`SELECT rel FROM backup_catalog WHERE set_id = ? AND kind = 'file' AND rel LIKE ? ESCAPE '\\'`).all(setId, like) as { rel: string }[]).map((r) => r.rel);
+  },
+
+  /** Rewrite the rel prefix `from` → `to` (a folder moved as a whole). */
+  movePrefix(setId: string, from: string, to: string): void {
+    const like = from.replace(/[\\%_]/g, '\\$&') + '/%';
+    tx(() => {
+      for (const table of ['backup_catalog', 'drive_parts', 'listed_dirs']) {
+        getDb()
+          .prepare(`UPDATE ${table} SET rel = ? || substr(rel, length(?) + 1) WHERE set_id = ? AND (rel = ? OR rel LIKE ? ESCAPE '\\')`)
+          .run(to, from, setId, from, like);
+      }
+    });
+  },
+
+  /**
    * The current content of this Drive file changed outside a run (an earlier
    * revision was restored): the next run must compare the local file with Drive
    * again. An impossible size makes it "changed"; the run then adopts or uploads.

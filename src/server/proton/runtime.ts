@@ -1060,6 +1060,18 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     deleteNodes: (uids) => guard(async () => nodeResults(sdk.deleteNodes(uids))),
     restoreNodes: (uids) => guard(async () => nodeResults(sdk.restoreNodes(uids))),
     moveNodes: (uids, parentUid) => guard(async () => nodeResults(sdk.moveNodes(uids, parentUid))),
+    copyNodes: (items, parentUid) =>
+      guard(async () => {
+        const out: { uid: string; ok: boolean; newUid?: string; error?: string; code?: DriveErrorCode }[] = [];
+        for await (const r of sdk.copyNodes(items.map((x) => (x.name ? { uid: x.uid, name: x.name } : x.uid)), parentUid) as AsyncIterable<{ uid: string; ok: boolean; newUid?: string; error?: unknown }>) {
+          if (r.ok) out.push({ uid: r.uid, ok: true, newUid: r.newUid });
+          else {
+            const m = mapError(r.error);
+            out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+          }
+        }
+        return out;
+      }),
     readRange: (nodeUid, offset, length, signal) =>
       guard(async () => {
         // getFileDownloader takes one of the SDK's 5 download slots; it is given back

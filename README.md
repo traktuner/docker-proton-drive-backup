@@ -314,6 +314,17 @@ Third-party tools such as rclone may work but are not supported.
 If the repository's `config` or `keys/` file is lost on Drive, the recovery file
 holds copies of both.
 
+### Moved and renamed files
+
+When a file was moved or renamed on disk, a run finds the recorded file with the
+same size, modification time and SHA-1 that is gone from its old place. If there is
+exactly one, Mirror moves (and renames) it on Drive, and Backup and Add new copy it
+there (the old one stays, as these modes keep deleted files): no upload. A folder
+whose files all moved together is moved as a whole in Mirror. In Mirror, moves
+count toward the deletion safety share like deletions; when the share blocks the
+deletion step, the moved files are uploaded instead. **Preview** shows such files as
+uploads. `PDB_DETECT_MOVES=0` turns this off.
+
 ## Mirror safety
 
 To Mirror, an offline NAS share or an unreadable folder looks like files that
@@ -481,6 +492,8 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |
 | `PDB_DEBUG` | unset | `1` logs SDK requests and debug messages |
 | `RESTORE_DIR` | `/restore` | Target of "Restore to folder" for Versioned sets (optional writable volume) |
+| `PDB_DETECT_MOVES` | on | `0` uploads moved or renamed files again instead of moving or copying them on Drive |
+| `PDB_SMALL_FILE_UPLOAD` | on | `0` turns off the one-request upload of files under 128 KiB |
 | `PDB_PACK_SIZE_MIB` | `32` | Size of the data blocks of Versioned sets, 4 to 128 MiB |
 
 `PROTON_DRIVE_CLI`, `PROTON_DRIVE_CREDENTIALS_STORE`, `PROTON_DRIVE_LOG_LEVEL` and

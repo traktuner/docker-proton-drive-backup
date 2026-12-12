@@ -110,7 +110,7 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
       } else if (r.code === 0 || r.code === 3) {
         status = 'success';
         const owners = ownerErrors || /lchown|chown/i.test(r.stderr) ? ' File owners could not be set (the app runs without that permission).' : '';
-        message = `Restored ${files.toLocaleString('en')} file${files === 1 ? '' : 's'} to ${target}.${owners}`;
+        message = `Restored ${files.toLocaleString('en')} file${files === 1 ? '' : 's'} and folders to ${target}.${owners}`;
       } else {
         message = 'The restore stopped with an error. Details are in the diagnostics export.';
       }

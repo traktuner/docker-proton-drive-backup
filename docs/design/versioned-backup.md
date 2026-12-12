@@ -672,11 +672,11 @@ upload the sources 1:1 into the Versioned folder. Therefore:
 | Question | Measurement | If it turns out badly | Result |
 |---|---|---|---|
 | Throughput at 16, 32 and 64 MiB | 50 GB against a test account, compared with the file mode | Adjust the pack size | 2 GB each, host uplink ≈ 5 MB/s: 16 MiB 2.9 MB/s (1,579 requests), 32 MiB 4.0 MB/s (1,162), 64 MiB 4.3 MB/s (939), file mode 4.9 MB/s (786), 32 MiB with two parallel uploads 5.0 MB/s (1,124). **32 MiB stays, with two pack uploads at a time.** 50 GB run: see the PR |
-| Engine RAM | 400,000 files, extrapolated to 1 TB | Document the minimum RAM | pending |
+| Engine RAM | 400,000 files, extrapolated to 1 TB | Document the minimum RAM | 400,000 files (1.1 GB): engine peak 330 MiB on the first run, 204 MiB on a run without changes (13 s, 12 requests). 2 GB in 67 packs: ≈ 300 MiB. The index grows with the number of blobs; 1 TB of ordinary data (≈ 1 M blobs) stays well under 1 GiB. App peak during uploads with two pack slots: ≈ 570 MiB |
 | Does the trash count toward the quota and the folder limit? | `usedSpace` before and after moving to the trash | Shorter period, dissolve groups faster | **Yes for the quota**: `usedSpace` stays after trashing and drops after the permanent delete. The adapter always deletes permanently; retired packs count until compaction (§9) |
 | Small-file path in the SDK | Count requests per upload of a small file | Adjust the budget in section 8 | Normal path 5–6 requests, ≈ 1.6 s. With the SDK's small-file upload (on since this release, §8): 1 request, ≈ 1.0 s for files under 128 KiB. A run without changes: **12 requests, 5 s** |
 | Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | Dropped by the owner (CAPTCHA 9001 on password login); replaced by "download `repo` with Proton's apps + restic", tested offline |
-| Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | pending |
+| Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | Full verify of 2 GB plus clean-up: 77 s, 824 requests, **0 × 429**; no backup run in the spike saw a 429 either |
 | Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | Done (owner, web app): folders first, warning file second; layout stays |
 
 ## 16. Phases

@@ -807,7 +807,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         held.n = n;
         held.refs++;
       } else nodes.set(n.uid, { n, refs: 1 });
-      return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder' };
+      return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder', trashed: !!n.trashTime, parentUid: n.parentUid ?? null };
     };
     const letGo = (list: CheckNode[]) => {
       for (const c of list) {

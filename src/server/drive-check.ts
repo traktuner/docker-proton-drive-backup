@@ -2,6 +2,7 @@ import { getDb, meta, backupSets, tx } from './db';
 import { runtime } from './drive';
 import { anyBackupSetBusy, claimCount } from './backup-lock';
 import { normalizeProtonPath } from '@/lib/proton-path';
+import { archiveSets } from './archive/sets';
 import { DriveError, type CheckNode, type CheckSession, type ExpectedNode, type VerifyTreeResult } from './proton/types';
 
 /**
@@ -664,11 +665,7 @@ async function work(l: Live) {
       rt,
       slots: { active: 0, waiting: [] },
       listed: () => wake(),
-      activity: (
-        (ids) => () =>
-          claimCount(ids)
-      )(relatedSets(job.setId)),
-      dropped: new Set(),
+      dropped: new Map(),
     };
     // A pool of folders: a new one starts as soon as one ends (a subfolder is
     // pending as soon as its parent's listing is committed). The first failure
@@ -729,6 +726,7 @@ async function work(l: Live) {
     if (why === 'user') return finish(job, { cancelled: true });
     if (why === 'shutdown') return; // the job stays for the next start
     if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') return; // continues after the next sign-in
+    if (e instanceof FolderTrashed) return finish(job, { error: "The set's folder on Drive is in the trash. Restore it or run the set, then check again." });
     if (e instanceof SetChanged) return finish(job, { error: 'The set was changed during the check (its folder on Drive or its target). Start the check again.' });
     if (e instanceof Stopped) return finish(job, { error: 'The check stopped unexpectedly. Start it again.' });
     finish(job, { error: e instanceof Error ? e.message : String(e) });
@@ -749,25 +747,56 @@ interface Ctx {
   slots: { active: number; waiting: (() => void)[] };
   /** A folder's listing is committed: its subfolders can start. */
   listed: () => void;
-  /** Claims of the sets that can change this set's folder (itself and sets nested with it). */
-  activity: () => number;
-  /** Children whose result was dropped once because a run of such a set crossed it. */
-  dropped: Set<string>;
+  /** How often an item's result was dropped because a run of a related set crossed it. */
+  dropped: Map<string, number>;
 }
 
-/** This set and every set whose Drive folder contains or lies inside its folder. */
+/** This set and every set (Versioned ones too) whose Drive folder contains or lies inside its folder. */
 function relatedSets(setId: string): string[] {
-  const folderOf = (s: { targetPath: string; targetSubfolder: string }) => `${normalizeProtonPath(s.targetPath).replace(/\/+$/, '')}/${s.targetSubfolder}/`;
+  const folderOf = (targetPath: string, name: string) => `${normalizeProtonPath(targetPath).replace(/\/+$/, '')}/${name}/`;
   const me = backupSets.get(setId);
   if (!me) return [setId];
-  const mine = folderOf(me);
-  return backupSets
-    .all()
-    .filter((s) => {
-      const f = folderOf(s);
-      return s.id === setId || f.startsWith(mine) || mine.startsWith(f);
-    })
-    .map((s) => s.id);
+  const mine = folderOf(me.targetPath, me.targetSubfolder);
+  const near = (f: string) => f.startsWith(mine) || mine.startsWith(f);
+  return [
+    ...backupSets
+      .all()
+      .filter((s) => s.id === setId || near(folderOf(s.targetPath, s.targetSubfolder)))
+      .map((s) => s.id),
+    ...archiveSets
+      .all()
+      .filter((a) => near(folderOf(a.targetPath, a.folderName)))
+      .map((a) => a.id),
+  ];
+}
+
+/** The folder row's node moved or went to the trash since it was listed (a run of the set). */
+class StaleFolder extends Error {}
+/** The set's own folder is in the Drive trash. */
+class FolderTrashed extends Error {}
+
+const parentRel = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+/** The node of the folder row's parent row (where the folder was listed). */
+const parentNode = (setId: string, rel: string) =>
+  (getDb().prepare('SELECT node_uid FROM drive_check_folders WHERE set_id = ? AND rel = ?').get(setId, parentRel(rel)) as { node_uid: string } | undefined)?.node_uid ?? null;
+
+/** Find the folder by its name in its parent's current listing; null if it is not there. */
+async function relocate(ctx: Ctx, f: Folder): Promise<string | null> {
+  const name = f.rel.slice(f.rel.lastIndexOf('/') + 1);
+  if (name.startsWith('#')) return null; // a name that could not be decrypted
+  const parent = parentNode(ctx.l.job.setId, f.rel);
+  if (!parent) return null;
+  const signal = ctx.l.ctrl.signal;
+  const p = await retry(ctx, () => ctx.s.node(parent, signal));
+  try {
+    if (p.trashed) return null;
+    const kids = await retry(ctx, () => ctx.s.children(p, signal));
+    ctx.s.release(kids);
+    const hit = kids.find((k) => k.folder && !k.trashed && k.name === name && k.uid !== f.node_uid);
+    return hit?.uid ?? null;
+  } finally {
+    ctx.s.release([p]);
+  }
 }
 
 const sortKey = (c: CheckNode) => (c.name != null ? `0${c.name}` : `1${c.uid}`);
@@ -895,26 +924,41 @@ function checkSet(ctx: Ctx) {
   if (cur.targetSubfolder !== ctx.set.sub || cur.folderUid !== ctx.set.folderUid) throw new SetChanged();
 }
 
-async function folder(ctx: Ctx, f: Folder): Promise<void> {
+async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
   const { l, s } = ctx;
   const job = l.job;
   const db = getDb();
   checkSet(ctx);
-  // A run (or edit) of this set, or of a set nested with it, that starts after the
-  // listing may change the folder: then it is listed again (from its checkpoint).
-  let epoch = ctx.activity();
-  const changed = () => ctx.activity() !== epoch;
+  // A run (or edit) of this set, or of a set nested with it (looked up now: sets
+  // change), that starts after the listing may change the folder: then it is
+  // listed again (from its checkpoint).
+  const related = relatedSets(job.setId);
+  let epoch = claimCount(related);
+  const changed = () => claimCount(related) !== epoch;
   let node: CheckNode | null = null;
   let kids: CheckNode[];
   try {
     const n = (node = await retry(ctx, () => {
-      epoch = ctx.activity(); // when the gate opened: claims during a pause cost no listing
+      epoch = claimCount(related); // when the gate opened: claims during a pause cost no listing
       return s.node(f.node_uid, l.ctrl.signal);
     }));
+    if (f.rel === '') {
+      if (n.trashed) throw new FolderTrashed();
+    } else if (n.trashed || (n.parentUid != null && n.parentUid !== (parentNode(job.setId, f.rel) ?? n.parentUid))) throw new StaleFolder();
     kids = await retry(ctx, () => s.children(n, l.ctrl.signal));
-  } catch (e) {
+  } catch (err) {
+    let e = err;
     if (node) s.release([node]);
-    if (e instanceof Stopped || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
+    if (e instanceof Stopped || e instanceof FolderTrashed || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
+    if (e instanceof StaleFolder) {
+      // Trashed or moved by a run since the parent listed it: look for the folder under its name again.
+      const uid = relocated ? null : await relocate(ctx, f);
+      if (uid && !ctx.gone()) {
+        db.prepare('UPDATE drive_check_folders SET node_uid = ? WHERE set_id = ? AND rel = ?').run(uid, job.setId, f.rel);
+        return folder(ctx, { ...f, node_uid: uid }, true);
+      }
+      e = new DriveError('NOT_FOUND', 'moved or trashed since it was listed');
+    }
     // Gone since it was listed and no longer in the record: a backup removed it, nothing to report.
     // Otherwise (gone although expected, or unreachable for hours) it counts as one item Proton could not give us.
     const removed = f.rel !== '' && e instanceof DriveError && e.code === 'NOT_FOUND' && !inRecord(ctx.set.id, ctx.set.sub, f.rel);
@@ -1033,8 +1077,10 @@ async function folder(ctx: Ctx, f: Folder): Promise<void> {
           if (changed()) {
             relist = true; // a run crossed this check: the result may be from before the change
             // Once per item: a check that takes longer than the gap between runs (a Full check of a huge file) still ends.
-            if (!ctx.dropped.has(c.uid)) {
-              ctx.dropped.add(c.uid);
+            // A result with findings is checked again a few times more: the run may have replaced the item.
+            const drops = ctx.dropped.get(c.uid) ?? 0;
+            if (drops < (r.length ? 3 : 1)) {
+              ctx.dropped.set(c.uid, drops + 1);
               return;
             }
           }

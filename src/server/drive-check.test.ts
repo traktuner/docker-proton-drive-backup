@@ -4,6 +4,7 @@ import { setRuntimeForTests } from './drive';
 import { DriveError, type CheckNode, type ExpectedNode, type ProtonRuntime, type VerifyTreeResult } from './proton/types';
 import { backupSets, getDb, meta } from './db';
 import { catalog } from './catalog';
+import { archiveSets } from './archive/sets';
 import { claimBackupSet, releaseBackupSet, holdForeground } from './backup-lock';
 import {
   expectedTree,
@@ -34,6 +35,7 @@ interface TNode {
   children?: TNode[];
   sha1?: string;
   size?: number;
+  trashed?: boolean;
 }
 
 let tree: TNode;
@@ -60,8 +62,11 @@ let lateMs = 0;
 /** Folder listings (children calls). */
 let listings = 0;
 
+/** Child uid -> parent uid, as Drive keeps it (index() sets it). */
+let parentOf = new Map<string, string>();
 const index = (n: TNode) => {
   byUid.set(n.uid, n);
+  for (const c of n.children ?? []) parentOf.set(c.uid, n.uid);
   n.children?.forEach(index);
 };
 
@@ -75,7 +80,7 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
   held = new Map();
   const view = (n: TNode): CheckNode => {
     held.set(n.uid, (held.get(n.uid) ?? 0) + 1);
-    return { uid: n.uid, name: n.name, folder: n.folder };
+    return { uid: n.uid, name: n.name, folder: n.folder, trashed: !!n.trashed, parentUid: parentOf.get(n.uid) ?? null };
   };
   const need = (c: CheckNode) => {
     if (!held.get(c.uid)) throw new Error('check node no longer held');
@@ -211,6 +216,8 @@ beforeEach(async () => {
   pausesSeen = new Set();
   lateMs = 0;
   listings = 0;
+  parentOf = new Map();
+  for (const a of archiveSets.all()) archiveSets.delete(a.id);
   now = 1_000_000;
   setCheckClockForTests({
     now: () => now,
@@ -1264,6 +1271,121 @@ describe('Check on Drive: the background job', () => {
     expect(verifies).toContain('zkept2-f');
     expect(lastCheck(s.id)).toMatchObject({ ok: true });
     expect(lastCheck(s.id)!.counts).toEqual({});
+  });
+
+  it('a waiting subfolder that a run trashed and created again is checked under its new node, not the trashed one', async () => {
+    const s = makeSet(20);
+    const t = Date.now();
+    catalog.upsertDir(s.id, 'Chk/zkept', t, 'zkept');
+    catalog.upsertFile(s.id, 'Chk/zkept/f.txt', 1, t, null, t, 'zkept-f');
+    const old: TNode = { uid: 'zkept', name: 'zkept', folder: true, children: [{ uid: 'zkept-f', name: 'f.txt', folder: false, size: 1 }] };
+    tree.children!.push(old);
+    byUid = new Map();
+    index(tree);
+    let openDocs!: () => void;
+    waitFor = { docs: new Promise<void>((r) => (openDocs = r)) }; // the set's folder is busy with a long item
+    onVerify = (uid) => {
+      if (uid === 'p1') {
+        onVerify = null;
+        claimRun(s.id);
+      }
+    };
+    startCheck(s.id, 'full');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 1);
+    expect(getDb().prepare("SELECT state FROM drive_check_folders WHERE rel = 'zkept'").get()).toEqual({ state: 'pending' });
+    // The run trashed zkept (still readable by its uid) and created it again with other content.
+    old.trashed = true;
+    tree.children = tree.children!.filter((c) => c !== old);
+    const again: TNode = { uid: 'zkept2', name: 'zkept', folder: true, children: [{ uid: 'zkept2-g', name: 'g.txt', folder: false, size: 2 }] };
+    tree.children.push(again);
+    index(tree);
+    getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel = 'Chk/zkept/f.txt'").run(s.id);
+    catalog.upsertFile(s.id, 'Chk/zkept/g.txt', 2, t, null, t, 'zkept2-g');
+    releaseBackupSet(s.id);
+    await until(() => verifies.includes('zkept2-g'));
+    openDocs();
+    await finished();
+    expect(verifies).not.toContain('zkept-f');
+    expect(lastCheck(s.id)!.counts).toEqual({});
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+  });
+
+  it('a waiting subfolder moved away by a run (server-side move) is not walked under its old path', async () => {
+    const s = makeSet(20);
+    const t = Date.now();
+    catalog.upsertDir(s.id, 'Chk/zmove', t, 'zmove');
+    catalog.upsertFile(s.id, 'Chk/zmove/f.txt', 1, t, null, t, 'zmove-f');
+    const mv: TNode = { uid: 'zmove', name: 'zmove', folder: true, children: [{ uid: 'zmove-f', name: 'f.txt', folder: false, size: 1 }] };
+    tree.children!.push(mv);
+    byUid = new Map();
+    index(tree);
+    let openDocs!: () => void;
+    waitFor = { docs: new Promise<void>((r) => (openDocs = r)) };
+    onVerify = (uid) => {
+      if (uid === 'p1') {
+        onVerify = null;
+        claimRun(s.id);
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 1);
+    // Moved into docs/ and renamed there; the record follows.
+    tree.children = tree.children!.filter((c) => c !== mv);
+    byUid.get('docs')!.children!.push(mv);
+    mv.name = 'moved';
+    index(tree);
+    getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel LIKE 'Chk/zmove%'").run(s.id);
+    catalog.upsertDir(s.id, 'Chk/docs/moved', t, 'zmove');
+    catalog.upsertFile(s.id, 'Chk/docs/moved/f.txt', 1, t, null, t, 'zmove-f');
+    releaseBackupSet(s.id);
+    await until(() => !!getDb().prepare("SELECT 1 FROM drive_check_folders WHERE rel = 'zmove' AND state = 'done'").get());
+    openDocs();
+    await finished();
+    expect(lastCheck(s.id)!.counts).toEqual({});
+  });
+
+  it('the set’s own folder in the Drive trash ends the check with an error', async () => {
+    const s = makeSet(3);
+    tree.trashed = true;
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringMatching(/in the trash/) });
+  });
+
+  it('runs of a Versioned set or of a set created during the check inside this folder make the check list again', async () => {
+    const s = makeSet(30);
+    let late: string | null = null;
+    const repo = archiveSets.create({ name: 'Repo', sourcePaths: ['/r'], targetPath: '/Chk' });
+    let n = 0;
+    onVerify = () => {
+      n++;
+      if (n === 6) (claimRun(repo.id), releaseBackupSet(repo.id));
+      if (n === 10) late = backupSets.create({ name: 'Late', sourcePaths: ['/l'], targetPath: '/Chk/docs', mode: 'add' }).id;
+      if (n === 20 && late) (claimRun(late), releaseBackupSet(late));
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(listings).toBeGreaterThanOrEqual(5);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+  });
+
+  it('a crossed result with findings is checked again a few times (the run may have replaced the item), then kept', async () => {
+    const s = makeSet(10);
+    script = { p3: [{ type: 'degraded_node', name: 'p3.jpg' }] };
+    let p3 = 0;
+    onVerify = (uid) => {
+      if (uid === 'p3') {
+        p3++;
+        claimRun(s.id);
+        releaseBackupSet(s.id);
+      }
+    };
+    startCheck(s.id, 'full');
+    await finished();
+    expect(p3).toBe(4);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { decrypt: 1 }, checkedNodes: nodesIn(tree) });
   });
 
   it('describes every category', () => {

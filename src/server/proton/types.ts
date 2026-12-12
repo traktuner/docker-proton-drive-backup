@@ -272,6 +272,9 @@ export interface CheckNode {
   /** null when the name cannot be decrypted. */
   name: string | null;
   folder: boolean;
+  /** In the Drive trash (getNode also returns trashed nodes). */
+  trashed?: boolean;
+  parentUid?: string | null;
 }
 
 /** One fresh SDK client without an entity cache: every node comes from the server. */

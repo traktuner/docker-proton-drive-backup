@@ -323,6 +323,28 @@ async function checkPar([rel = 'check1kb', ks = '1,2,4,8', level = 'quick']: str
   }
 }
 
+/** The background check against real Drive: stop part-way like a container stop, continue, compare. */
+async function checkResume([rel = 'check1kb', at = '300']: string[]) {
+  const set = backupSets.all().find((x) => x.name === `check-${rel}`);
+  if (!set?.folderUid) throw new Error(`no uploaded set check-${rel}`);
+  const dc = await import('@/server/drive-check');
+  const t0 = Date.now();
+  const r = dc.startCheck(set.id, 'quick');
+  if (!r.ok) throw new Error(r.error);
+  while ((dc.checkProgress(set.id)?.checked ?? 0) < Number(at)) await new Promise((x) => setTimeout(x, 500));
+  await dc.suspendChecks(10_000);
+  const mid = dc.checkProgress(set.id);
+  out({ test: 'check-resume-stopped', at: mid?.checked, total: mid?.total, waiting: mid?.waiting, result: dc.lastCheck(set.id)?.at ?? null, seconds: Math.round((Date.now() - t0) / 1000) });
+  if (!(await dc.resumeChecks())) throw new Error('did not resume');
+  let tick = 0;
+  while (dc.checkProgress(set.id)) {
+    await new Promise((x) => setTimeout(x, 1000));
+    if (++tick % 30 === 0) console.error(`[spike] resume after ${tick} s: ${JSON.stringify(dc.checkProgress(set.id))}`);
+  }
+  const res = dc.lastCheck(set.id)!;
+  out({ test: 'check-resume-done', ok: res.ok, checkedNodes: res.checkedNodes, total: res.total, resumed: res.resumed, counts: res.counts, seconds: Math.round((Date.now() - t0) / 1000), activeSeconds: Math.round(res.ms / 1000), requests: res.requests });
+}
+
 /** E: a folder of 100 files moved locally: server-side move vs upload again (Mirror). */
 async function moveMeasure([count = '100']: string[]) {
   const root = path.join(LOCAL_ROOT, 'moves');
@@ -352,6 +374,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   'move-measure': moveMeasure,
   'drive-check': driveCheck,
   'check-par': checkPar,
+  'check-resume': checkResume,
   login,
   account,
   'trash-quota': trashQuota,

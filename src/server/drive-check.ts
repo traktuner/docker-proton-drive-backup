@@ -79,7 +79,7 @@ interface Live {
 }
 
 export const NODE_PARALLEL = Math.max(1, Math.min(8, Number(process.env.PDB_CHECK_PARALLEL) || 4));
-const FOLDER_PARALLEL = 2;
+const FOLDER_PARALLEL = 3;
 const COMMIT_EVERY = 25; // nodes
 const COMMIT_MS = 5_000;
 const BACKOFF_MIN = 30_000;
@@ -620,15 +620,34 @@ async function work(l: Live) {
       gone,
       rt,
       slots: { active: 0, waiting: [] },
+      listed: () => wake(),
     };
+    // A pool of folders: a new one starts as soon as one ends (a subfolder is
+    // pending as soon as its parent's listing is committed). The first failure
+    // stops new folders; the ones in work end before the error goes on.
+    const inWork = new Map<string, Promise<void>>();
+    let failure: { e: unknown } | null = null;
+    let wake = () => {};
+    const next = getDb().prepare("SELECT rel, node_uid, state, after, expected, split FROM drive_check_folders WHERE set_id = ? AND state != 'done' ORDER BY rel LIMIT ?");
     for (;;) {
-      if (signal.aborted) throw new Stopped();
-      const rows = getDb()
-        .prepare("SELECT rel, node_uid, state, after, expected, split FROM drive_check_folders WHERE set_id = ? AND state != 'done' ORDER BY rel LIMIT ?")
-        .all(job.setId, FOLDER_PARALLEL) as unknown as Folder[];
-      if (!rows.length) break;
-      await Promise.all(rows.map((f) => folder(ctx, f)));
+      if (!failure && signal.aborted) failure = { e: new Stopped() };
+      if (!failure) {
+        const rows = next.all(job.setId, FOLDER_PARALLEL + inWork.size) as unknown as Folder[];
+        for (const f of rows) {
+          if (inWork.size >= FOLDER_PARALLEL) break;
+          if (inWork.has(f.rel)) continue;
+          inWork.set(
+            f.rel,
+            folder(ctx, f)
+              .catch((e) => void (failure ??= { e }))
+              .finally(() => inWork.delete(f.rel)),
+          );
+        }
+      }
+      if (!inWork.size) break;
+      await Promise.race([...inWork.values(), new Promise<void>((r) => (wake = r))]);
     }
+    if (failure) throw failure.e;
     save();
     finish(job, {});
   } catch (e) {
@@ -657,6 +676,8 @@ interface Ctx {
     hasSession(): boolean;
   };
   slots: { active: number; waiting: (() => void)[] };
+  /** A folder's listing is committed: its subfolders can start. */
+  listed: () => void;
 }
 
 const sortKey = (c: CheckNode) => (c.name != null ? `0${c.name}` : `1${c.uid}`);
@@ -801,6 +822,7 @@ async function folder(ctx: Ctx, f: Folder) {
       db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ?").run(job.setId, f.rel);
       ctx.save();
     });
+    ctx.listed();
   }
 
   // The children after the checkpoint, NODE_PARALLEL at a time (shared over folders).

@@ -66,6 +66,8 @@ export interface AdapterStats {
   unavailable: boolean;
   /** A repository file is missing and could not be repaired. */
   gone: string[];
+  /** Data blocks Proton reported as damaged (marked for repair). */
+  damaged?: number;
 }
 
 export class RestAdapter {
@@ -127,6 +129,7 @@ export class RestAdapter {
 
   /** Delete retired packs that no parity group needs (no protection, or never a member). */
   async flushRetired(): Promise<number> {
+    await this.o.repo.flushMetaCopies();
     const retired = repoCatalog.byState(this.setId, 'retired').filter((f) => f.type === 'data' && !this.o.isStripeMember?.(f.name));
     if (!retired.length) return 0;
     const uids = retired.map((f) => f.nodeUid).filter((u): u is string => !!u);
@@ -299,7 +302,34 @@ export class RestAdapter {
     send: (s: number, b?: string | Buffer, h?: Record<string, string | number>) => void,
     f: RepoFile,
   ) {
-    const signal = this.closing.signal;
+    try {
+      return await this.getInner(req, res, send, f);
+    } catch (e) {
+      // Proton says the block is damaged (integrity, decryption): retrying for 15
+      // minutes cannot help. Mark it for repair (read again, then rebuild) and let
+      // restic see it as unreadable now.
+      // From Proton (DriveError) or from the adapter's own check (size, SHA-256 of the name).
+      const code = driveErrorCode(e) ?? (e instanceof HttpError ? e.code : null);
+      if (f.type === 'data' && (code === 'INTEGRITY' || code === 'DECRYPTION')) {
+        repoCatalog.setState(this.setId, 'data', f.name, 'check');
+        this.stats.damaged = (this.stats.damaged ?? 0) + 1;
+        throw new HttpError(404, `data/${f.name}: damaged on Drive`, code);
+      }
+      throw e;
+    }
+  }
+
+  private async getInner(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    send: (s: number, b?: string | Buffer, h?: Record<string, string | number>) => void,
+    f: RepoFile,
+  ) {
+    // Aborted when restic closes the connection (Stop, timeout) or the adapter closes:
+    // a whole-block download must then give its SDK download slot back.
+    const gone = new AbortController();
+    res.once('close', () => gone.abort());
+    const signal = AbortSignal.any([this.closing.signal, gone.signal]);
     const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
     if (f.type !== 'data') {
       let buf = await this.o.repo.readSmall(f, signal);
@@ -331,7 +361,21 @@ export class RestAdapter {
           headers = true;
           this.stats.status[range ? 206 : 200] = (this.stats.status[range ? 206 : 200] ?? 0) + 1;
         }
-        if (!res.write(chunk)) await new Promise<void>((r) => res.once('drain', () => r()));
+        if (signal.aborted) throw new Error('client closed the connection');
+        if (!res.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const done = () => {
+              res.off('close', closed);
+              resolve();
+            };
+            const closed = () => {
+              res.off('drain', done);
+              reject(new Error('client closed the connection'));
+            };
+            res.once('drain', done);
+            res.once('close', closed);
+          });
+        }
       },
       signal,
     );
@@ -390,6 +434,10 @@ export class RestAdapter {
       if (type === 'data') {
         if (this.o.onPackStored) await this.o.onPackStored(name, spool, size);
       } else {
+        // A copy under parity/meta/ protects config, key files and versions (§9).
+        if (type === 'config' || type === 'keys' || type === 'snapshots') {
+          await this.o.repo.copyToMeta(type, name, spool).catch((e) => this.log(`meta copy deferred: ${(e as Error).message}`));
+        }
         this.o.repo.keepMeta(type, name, spool);
         keep = true;
       }
@@ -408,8 +456,10 @@ export class RestAdapter {
       repoCatalog.setState(this.setId, type, name, 'retired');
       return send(200);
     }
+    if (type === 'snapshots') this.o.repo.retireMetaCopy(type, name); // first: a forgotten version never comes back
     if (f.nodeUid) await this.o.repo.trashAndDelete([f.nodeUid]);
     repoCatalog.remove(this.setId, type, name);
+    if (type === 'snapshots') await this.o.repo.dropMetaCopy(type, name).catch((e) => this.log(`meta copy stays for now: ${(e as Error).message}`));
     if (type === 'locks') lockCatalog.remove(this.setId, name);
     this.o.repo.dropMeta(type, name);
     send(200);

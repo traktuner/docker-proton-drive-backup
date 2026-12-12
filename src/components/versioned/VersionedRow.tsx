@@ -30,6 +30,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
   const delBtn = useRef<HTMLButtonElement>(null);
   const verBtn = useRef<HTMLButtonElement>(null);
   const running = s.lastStatus === 'running';
+  const queued = !running && s.queued;
   const repairOpen = s.state === 'needs-repair';
   const chip = stateChip(s);
   const fig = figures(s);
@@ -38,8 +39,8 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
   const [phase, setPhase] = useState<string | null>(null);
   useEffect(() => {
     setPhase(running && p ? PHASE_LABEL[p.phase] ?? p.phase : null);
-    if (!running) setStopping(false);
-  }, [running, p?.phase]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!running && !queued) setStopping(false);
+  }, [running, queued, p?.phase]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const post = async (path: string, ok: string) => {
     const res = await fetch(`/api/versioned-sets/${s.id}/${path}`, { method: 'POST' });
@@ -60,7 +61,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
           <span
             className="mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-xs"
             style={
-              running
+              running || queued
                 ? { color: 'var(--signal-warning)', background: 'color-mix(in srgb, var(--signal-warning) 15%, transparent)' }
                 : s.lastStatus === 'success'
                   ? { color: 'var(--signal-success)', background: 'color-mix(in srgb, var(--signal-success) 15%, transparent)' }
@@ -69,7 +70,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
                     : { color: 'var(--text-weak)', background: 'rgb(255 255 255 / 0.05)' }
             }
           >
-            {s.lastStatus === 'cancelled' ? 'stopped' : s.lastStatus}
+            {queued ? 'queued' : s.lastStatus === 'cancelled' ? 'stopped' : s.lastStatus}
           </span>
           {chip.chip && (
             <span className="mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-xs" style={{ color: `var(${chip.signal})`, background: `color-mix(in srgb, var(${chip.signal}) 15%, transparent)` }}>
@@ -78,7 +79,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
           )}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-1.5">
-          {running ? (
+          {running || queued ? (
             <button
               onClick={() => {
                 setStopping(true);
@@ -87,7 +88,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
               disabled={stopping}
               className={`${btn} inline-flex items-center gap-1.5`}
               style={{ color: 'var(--signal-danger)' }}
-              title="Uploaded data is kept. The next run uploads only what is missing."
+              title={queued ? 'Waiting for another backup to finish. Stop: this run does not start.' : 'Uploaded data is kept. The next run uploads only what is missing.'}
             >
               {stopping ? 'Stopping…' : 'Stop'}
             </button>

@@ -1038,8 +1038,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
-    downloadRevision: (revisionUid, write, signal) =>
+    downloadRevision: (revisionUid, write, parentSignal) =>
       guard(async () => {
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
         const dl = await sdk.getFileRevisionDownloader(revisionUid, signal);
         let n = 0;
         const sink = new WritableStream<Uint8Array>({
@@ -1050,6 +1053,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         });
         await dl.downloadToStream(sink).completion();
         return n;
+        } finally {
+          scoped.dispose();
+        }
       }),
     restoreRevision: (revisionUid) => guard(async () => sdk.restoreRevision(revisionUid)),
     folderSize: (uid, signal) =>
@@ -1072,8 +1078,13 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return out;
       }),
-    readRange: (nodeUid, offset, length, signal) =>
+    readRange: (nodeUid, offset, length, parentSignal) =>
       guard(async () => {
+        // A child signal per read (PROJECT-TRAPS: the SDK adds an 'abort' listener it
+        // never removes), detached in finally.
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
         // getFileDownloader takes one of the SDK's 5 download slots; it is given back
         // only when the stream ends or is cancelled. Always cancel in finally.
         const dl = await sdk.getFileDownloader(nodeUid, signal);
@@ -1125,19 +1136,27 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
           // The stream holds its own reader (locked), so cancel through it.
           await (reader ? reader.cancel('done') : stream.cancel('done')).catch(() => {});
         }
+        } finally {
+          scoped.dispose();
+        }
       }),
-    downloadNode: (nodeUid, write, signal) =>
+    downloadNode: (nodeUid, write, parentSignal) =>
       guard(async () => {
-        const dl = await sdk.getFileDownloader(nodeUid, signal);
-        let n = 0;
-        const sink = new WritableStream<Uint8Array>({
-          async write(chunk) {
-            await write(chunk);
-            n += chunk.byteLength;
-          },
-        });
-        await dl.downloadToStream(sink).completion();
-        return n;
+        const scoped = scopedSignal(parentSignal);
+        try {
+          const dl = await sdk.getFileDownloader(nodeUid, scoped.signal);
+          let n = 0;
+          const sink = new WritableStream<Uint8Array>({
+            async write(chunk) {
+              await write(chunk);
+              n += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          return n;
+        } finally {
+          scoped.dispose();
+        }
       }),
   };
 

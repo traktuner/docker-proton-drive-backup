@@ -105,11 +105,12 @@ describeRestic('Extra protection (parity) on the fake Drive', () => {
     await runArchive(set.id, 'backup');
     // Phase 1: the second parity file of generation 2 fails to upload.
     writeTree(src, { 'g.bin': noise(5 << 20, 777) });
-    drive.faults.push({ op: 'uploadNew', code: 'INTEGRITY', times: 1, match: (name) => /-g2-p1-/.test(name) });
+    // A run tries twice (after the backup and at its end); both attempts fail.
+    drive.faults.push({ op: 'uploadNew', code: 'INTEGRITY', times: 2, match: (name) => /-g2-p1-/.test(name) });
     await runArchive(set.id, 'backup');
     let { g } = groupWithMembers(set.id);
     expect(g.generation).toBe(1); // still the old, complete generation
-    expect(g.gen.pending.length).toBe(1); // p0 of generation 2 is a leftover
+    expect(g.gen.pending.length).toBe(1); // p0 of the second attempt is a leftover (the first one's was deleted)
     // Phase 2: switched, but deleting the old generation fails.
     writeTree(src, { 'h.bin': noise(5 << 20, 778) });
     drive.faults.push({ op: 'trash', code: 'SERVER', times: 50 });
@@ -136,6 +137,27 @@ describeRestic('Extra protection (parity) on the fake Drive', () => {
     await runArchive(set.id, 'verify');
     expect(archiveSets.get(set.id)!.lastStatus, archiveSets.get(set.id)!.lastMessage!).toBe('success');
   }, 180_000);
+
+  it('a leftover that cannot be deleted stays recorded when the next attempt uploads again', async () => {
+    const set = await newSet();
+    await runArchive(set.id, 'backup');
+    writeTree(src, { 'g.bin': noise(5 << 20, 787) });
+    drive.faults.push({ op: 'uploadNew', code: 'INTEGRITY', times: 2, match: (name) => /-g2-p1-/.test(name) });
+    drive.faults.push({ op: 'trash', code: 'SERVER', times: 50 });
+    process.env.PDB_ARCHIVE_HOLD_MS = '50';
+    await runArchive(set.id, 'backup');
+    delete process.env.PDB_ARCHIVE_HOLD_MS;
+    drive.faults.length = 0;
+    const { g } = groupWithMembers(set.id);
+    expect(g.generation).toBe(1);
+    expect(g.gen.pending.length).toBe(2); // p0 of both attempts: nothing on Drive is forgotten
+    for (const uid of g.gen.pending) expect(drive.nodes.has(uid)).toBe(true);
+    writeTree(src, { 'h.bin': noise(5 << 20, 788) });
+    await runArchive(set.id, 'backup');
+    const after = groupWithMembers(set.id).g;
+    expect(after.gen.pending).toEqual([]);
+    for (const uid of g.gen.pending) expect(drive.nodes.has(uid)).toBe(false);
+  }, 120_000);
 
   it('after losing /data the parity bookkeeping comes back from the manifests', async () => {
     const set = await newSet();

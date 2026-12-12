@@ -11,7 +11,7 @@ import { getMirrorSafetyConfig } from '../mirror-safety';
 import { drive as appDrive, runtime, writeGate as appWriteGate, setBackupRunning } from '../drive';
 import type { DriveService } from '../proton/types';
 import { archiveSets, archiveRuns, RECOMMENDED, type ArchiveSet, type ArchiveRun } from './sets';
-import { repoCatalog, lockCatalog } from './catalog';
+import { repoCatalog, lockCatalog, type FileType } from './catalog';
 import { setDirs, ensureDirs, type SetDirs } from './paths';
 import { DriveRepo } from './drive-repo';
 import { RestAdapter } from './rest';
@@ -20,7 +20,7 @@ import { readInitFiles, readPasswordFile, recoveryFile, type InitFiles } from '.
 import { outcomeOf, MSG, scrub, type Outcome } from './errors';
 import { versions, type SnapshotJson } from './versions';
 import { parity } from './parity-hooks';
-import { checkDrift } from './events';
+import { checkDrift, checkAllFolders } from './events';
 import { refreshFolderSize } from '../folder-size';
 
 /**
@@ -51,7 +51,7 @@ export interface ArchiveProgress {
 interface Running {
   kind: RunKind;
   ctrl: AbortController;
-  stopReason?: 'user' | 'backup-due';
+  stopReason?: 'user' | 'backup-due' | 'shutdown';
 }
 
 interface Deps {
@@ -78,6 +78,12 @@ const defaultDeps: Deps = {
   requests: async () => (await runtime()).requestStats().total,
 };
 const deps = () => st.deps ?? defaultDeps;
+/**
+ * Queued runs changed before they began: null = stopped (it does not start); a
+ * value = stopped, then Run again (it starts as that run).
+ */
+const gq = globalThis as unknown as { __pdArchiveQueued?: Map<string, { kind: RunKind; opts: RunOptions } | null> };
+const queuedChange: Map<string, { kind: RunKind; opts: RunOptions } | null> = gq.__pdArchiveQueued ?? (gq.__pdArchiveQueued = new Map());
 
 /** Tests: run against a fake Drive without a runtime. */
 export function setArchiveDepsForTests(d: Partial<Deps> | undefined) {
@@ -153,7 +159,13 @@ async function openSession(set: ArchiveSet, signal: AbortSignal, onFatal: (code:
     log,
     onFatal,
     isStripeMember: (pack) => parity.isMember(set.id, pack),
-    onPackStored: set.protection === 'off' ? undefined : (name, spool, size) => parity.addPack(set.id, set.protection, name, spool, size, log),
+    onPackStored:
+      set.protection === 'off'
+        ? undefined
+        : async (name, spool, size) => {
+            // A full group is sealed at once: its running sums leave /data (§5).
+            if (await parity.addPack(set.id, set.protection, name, spool, size, log)) await parity.seal(set.id, repo, log).catch((e) => log(`parity upload deferred: ${(e as Error).message}`));
+          },
   });
   await adapter.start();
   void signal;
@@ -198,12 +210,14 @@ async function uploadInitFiles(s: Session, files: InitFiles) {
   if (!repoCatalog.get(s.set.id, 'config', 'config')) {
     const p = stage('config', files.config);
     await s.repo.upload('config', 'config', p, files.config.length);
+    await s.repo.copyToMeta('config', 'config', p).catch(() => {});
     s.repo.keepMeta('config', 'config', p);
   }
   for (const k of files.keys) {
     if (repoCatalog.get(s.set.id, 'keys', k.name)) continue;
     const p = stage(k.name, k.data);
     await s.repo.upload('keys', k.name, p, k.data.length);
+    await s.repo.copyToMeta('keys', k.name, p).catch(() => {});
     s.repo.keepMeta('keys', k.name, p);
   }
   // Uploaded: from now on a missing set folder is an error, never a new repository.
@@ -252,6 +266,23 @@ async function prepare(s: Session, opts: { takeOver?: boolean }, progress: (p: P
       archiveSets.setState(set.id, 'preparing', `Rebuilding local data from Drive… ${pct} %`);
     }, signal);
     await parity.recover(set.id, s.repo, log);
+    await restoreFromMeta(s, log);
+  }
+  // A new set whose folder already holds another backup (same name and target as a
+  // removed set, or /data lost and the set created again instead of imported): never
+  // add our key to it or overwrite its key copy.
+  if (staged) {
+    const cfg = repoCatalog.get(set.id, 'config', 'config');
+    if (cfg) {
+      const onDrive = await s.repo.readSmall(cfg, signal).catch(() => null);
+      if (!onDrive || !onDrive.equals(staged.config)) {
+        // Forget that folder: "Delete the backup" of this set must never trash it.
+        repoCatalog.clear(set.id);
+        archiveSets.setLayout(set.id, {}, null);
+        s.repo.forgetAll();
+        return { ok: false, retry: false, state: null, message: MSG.existing };
+      }
+    }
   }
   const owner = await s.repo.checkOwner();
   if (owner === 'foreign' && !opts.takeOver) return { ok: false, retry: false, state: 'in-use', message: MSG.inUse };
@@ -267,6 +298,27 @@ async function prepare(s: Session, opts: { takeOver?: boolean }, progress: (p: P
   }
   await removeDeadLocks(s, log);
   return null;
+}
+
+/**
+ * Cold start: config, key files and versions that are missing in repo/ but have a
+ * copy under parity/meta/ are put back (§9: a lost snapshot file is a lost version).
+ */
+async function restoreFromMeta(s: Session, log: (m: string) => void) {
+  const metas = repoCatalog.byState(s.set.id, 'ok').filter((f) => (f.type as string) === 'meta');
+  let n = 0;
+  for (const m of metas) {
+    const [type, name] = m.name.split('/') as [FileType, string];
+    if (repoCatalog.get(s.set.id, type, name)) continue;
+    const buf = await s.repo.readMetaCopy(type, name);
+    if (!buf) continue;
+    const p = path.join(/*turbopackIgnore: true*/ s.dirs.spool, `meta-${name}`);
+    fs.writeFileSync(/*turbopackIgnore: true*/ p, buf);
+    await s.repo.upload(type, name, p, buf.length);
+    s.repo.keepMeta(type, name, p);
+    n++;
+  }
+  if (n) log(`${n} file(s) of the backup data were put back from their copies under parity/meta`);
 }
 
 /** Keep the optional key copy on Drive in line with the setting (§10). */
@@ -408,6 +460,11 @@ export interface RunOptions {
 
 /** Queue a run. Returns false when the set is already queued or running. */
 export function startArchiveRun(id: string, kind: RunKind, opts: RunOptions = {}): boolean {
+  // Stopped while queued, then Run again: the queued run starts after all.
+  if (!st.running.has(id) && queuedChange.has(id) && queuedChange.get(id) === null) {
+    queuedChange.set(id, { kind, opts });
+    return true;
+  }
   if (!claimBackupSet(id)) return false;
   void enqueueRun(() => doRun(id, kind, opts))
     .catch((e) => console.error('[archive] run failed', e))
@@ -427,10 +484,28 @@ export async function runArchive(id: string, kind: RunKind, opts: RunOptions = {
 
 export function stopArchiveRun(id: string, reason: Running['stopReason'] = 'user'): boolean {
   const r = st.running.get(id);
-  if (!r) return false;
+  if (!r) {
+    // Queued behind another run: it does not start.
+    if (reason !== 'user' || !isBackupSetBusy(id)) return false;
+    queuedChange.set(id, null);
+    return true;
+  }
   r.stopReason = reason;
   r.ctrl.abort();
   return true;
+}
+
+/**
+ * Container stop (SIGTERM): stop every Versioned run so the engine removes its
+ * lock and the adapter ends its uploads, then wait at most `ms` for them. A run
+ * cut short this way is "Interrupted by a restart" and runs again after the start.
+ */
+export async function stopAllArchiveRuns(ms: number): Promise<number> {
+  const ids = [...st.running.keys()];
+  for (const id of ids) stopArchiveRun(id, 'shutdown');
+  const end = Date.now() + ms;
+  while (st.running.size && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  return st.running.size;
 }
 
 /** A scheduled backup ends a running verify/clean-up cleanly (§7: maintenance yields). */
@@ -439,6 +514,8 @@ export function yieldMaintenance(): void {
 }
 
 export const isArchiveBusy = (id: string) => isBackupSetBusy(id);
+/** Waiting behind another run, and not stopped. */
+export const archiveQueued = (id: string) => !st.running.has(id) && isBackupSetBusy(id) && queuedChange.get(id) !== null;
 
 /**
  * A run outside the backup queue that still shows in the set row (restore to
@@ -460,7 +537,15 @@ export function trackRun(id: string, kind: RunKind) {
   };
 }
 
-async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void> {
+async function doRun(id: string, kind0: RunKind, opts0: RunOptions): Promise<void> {
+  let kind = kind0;
+  let opts = opts0;
+  if (queuedChange.has(id)) {
+    const change = queuedChange.get(id);
+    queuedChange.delete(id);
+    if (!change) return; // stopped while queued
+    ({ kind, opts } = change);
+  }
   const set0 = archiveSets.get(id);
   if (!set0) return;
   const blocked = await deps().writeGate();
@@ -472,6 +557,7 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
   const ctrl = new AbortController();
   const running: Running = { kind, ctrl };
   st.running.set(id, running);
+  if (kind === 'maintenance') archiveSets.noteMaintenanceAttempt(id); // the weekly slot is taken, whatever happens
   let sessionLost = false;
   const prog: ArchiveProgress = {
     kind,
@@ -544,12 +630,19 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
     log(`run failed: ${(e as Error)?.message ?? e}`);
     finish(id, record, out, stopped);
   } finally {
+    const shutdown = running.stopReason === 'shutdown';
+    if (shutdown && kind === 'backup') archiveSets.markInterrupted(id); // runs again after the start
     if (s) {
-      try {
-        await s.adapter.flushRetired();
-      } catch (e) {
-        log(`clean-up of retired data blocks deferred: ${(e as Error).message}`);
-      }
+      // Every run, also a stopped or failed one, puts its parity on Drive. On a
+      // container stop there is no time: the running sums are on /data, and the
+      // next run seals them (parity.recover).
+      if (archiveSets.get(id)?.protection !== 'off' && !sessionLost && !shutdown) await parity.seal(id, s.repo, log).catch((e) => log(`parity upload deferred: ${(e as Error).message}`));
+      if (!shutdown)
+        try {
+          await s.adapter.flushRetired();
+        } catch (e) {
+          log(`clean-up of retired data blocks deferred: ${(e as Error).message}`);
+        }
       st.diag.set(id, { ...(st.diag.get(id) ?? { exitCodes: [], stderr: '' }), adapter: { ...s.adapter.stats, repo: s.repo.counters } });
       // "1 data block was in the Drive trash and has been restored automatically." (§12.6)
       archiveSets.mergeStats(id, { restoredFromTrash: s.repo.counters.restoredFromTrash + s.repo.counters.movedBack });
@@ -563,11 +656,20 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
     record.requests = reqAfter - reqBefore;
     record.finishedAt = Date.now();
     const cur = archiveSets.get(id);
+    if (kind === 'maintenance' && cur) {
+      // Not finished (stopped for a backup, or failed): continue the next night, at most 3 times.
+      if (cur.lastStatus === 'success') archiveSets.mergeStats(id, { maintRetryAt: undefined, maintRetries: 0 });
+      else {
+        const n = (cur.stats.maintRetries ?? 0) + 1;
+        archiveSets.mergeStats(id, n <= 3 ? { maintRetryAt: Date.now() + 20 * 3600_000, maintRetries: n } : { maintRetryAt: undefined, maintRetries: 0 });
+      }
+    }
     if (cur && cur.lastStatus !== 'running') {
       record.status = cur.lastStatus === 'success' ? 'success' : cur.lastStatus === 'cancelled' ? 'cancelled' : cur.lastStatus === 'skipped' ? 'skipped' : 'error';
       record.message = cur.lastMessage;
       archiveRuns.record(id, record);
     }
+    if (kind !== 'repair' && !shutdown) noteUnreadable(id);
     refreshStats(id);
     st.running.delete(id);
     st.progress.delete(id);
@@ -576,28 +678,32 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
 }
 
 /** Write the final status and state of a run. */
-export function finish(id: string, _r: Omit<ArchiveRun, 'id'>, out: Outcome, stopped: boolean, message?: string) {
+export function finish(id: string, r: Omit<ArchiveRun, 'id'>, out: Outcome, stopped: boolean, message?: string) {
   const set = archiveSets.get(id);
   if (!set) return;
+  // Only a backup run takes the backup schedule's slot (last_run_at).
+  const ran = r.kind === 'backup';
   if (out.ok) {
-    archiveSets.updateStatus(id, 'success', message ?? out.message, true);
-    archiveSets.setRetry(id, 0, null);
-    if (set.state !== 'needs-repair' || (set.stats.missingPacks ?? 0) === 0) archiveSets.setState(id, 'healthy');
+    archiveSets.updateStatus(id, 'success', message ?? out.message, ran);
+    if (ran) archiveSets.setRetry(id, 0, null);
+    // "Needs repair" is cleared only by a repair run (repair.ts), never by a backup.
+    if (set.state !== 'needs-repair') archiveSets.setState(id, 'healthy');
     return;
   }
   if (stopped) {
-    archiveSets.updateStatus(id, 'cancelled', out.message, true);
+    archiveSets.updateStatus(id, 'cancelled', out.message, ran);
+    archiveSets.setRetry(id, 0, null); // a stopped set is not "due again" in a minute
     if (set.state === 'preparing' || set.state === 'waiting') archiveSets.setState(id, 'healthy');
     return;
   }
-  if (out.retry && set.retryCount < 4) {
+  if (out.retry && ran && set.retryCount < 4) {
     archiveSets.setRetry(id, set.retryCount + 1, Date.now() + 15 * 60_000);
     archiveSets.updateStatus(id, 'error', `${out.message} Next try in 15 minutes.`, true);
     archiveSets.setState(id, out.state ?? 'waiting', out.message);
     return;
   }
-  archiveSets.setRetry(id, 0, null);
-  archiveSets.updateStatus(id, 'error', out.retry ? 'Proton kept refusing requests. The run stopped; the next scheduled run tries again.' : out.message, true);
+  if (ran) archiveSets.setRetry(id, 0, null);
+  archiveSets.updateStatus(id, 'error', out.retry ? 'Proton kept refusing requests. The run stopped; the next scheduled run tries again.' : out.message, ran);
   if (out.state) archiveSets.setState(id, out.state, out.message);
 }
 
@@ -729,18 +835,45 @@ async function maintenance(
   const doClean = (kind === 'maintenance' || kind === 'cleanup') && set.state !== 'needs-repair';
   const messages: string[] = [];
   if (doVerify) {
+    // Every repository folder against the catalog (moved back, restored, rebuilt, or marked).
+    const drift = await checkAllFolders(set.id, s.repo, log);
+    if (drift.missing.length) {
+      const n = repoCatalog.byState(set.id, 'missing').length;
+      archiveSets.mergeStats(set.id, { missingPacks: n });
+      const msg = `${n} data block${n === 1 ? ' is' : 's are'} missing on Drive. Repair tries to rebuild ${n === 1 ? 'it' : 'them'}.`;
+      archiveSets.setState(set.id, 'needs-repair', msg);
+    }
     // Every pack once a year: part n of 52, n counting up weekly (§7).
     const round = (set.verifyRound % VERIFY_PARTS()) + 1;
     progress({ phase: 'verifying', detail: null });
     archiveSets.updateStatus(set.id, 'running', 'Verifying…', false);
-    const r = await engine(s, ['check', '--json', '--read-data-subset', `${round}/${VERIFY_PARTS()}`], signal);
+    // The engine names damaged data blocks ("pack <id>: …"): collect them.
+    const damaged = new Set<string>();
+    const scan = (t: string) => {
+      for (const m of t.matchAll(/pack ([0-9a-f]{64})/gi)) damaged.add(m[1].toLowerCase());
+    };
+    const r = await engine(s, ['check', '--json', '--read-data-subset', `${round}/${VERIFY_PARTS()}`], signal, { onJson: (m) => scan(JSON.stringify(m)), onLine: scan });
+    scan(r.stderr);
     noteExit(set.id, 'check', r, []);
     record.exitCode = r.code;
     const out = outcomeOf(r.code, s.adapter.stats, r.stderr, { stopped: signal.aborted && !lost(), sessionLost: lost() });
     if (!out.ok) {
       if (r.code === 1 && !s.adapter.stats.unavailable && !signal.aborted) {
-        archiveSets.setState(set.id, 'needs-repair', 'Verify found damaged data. Open the set to repair it.');
-        finish(set.id, record, { ok: false, retry: false, state: 'needs-repair', message: 'Verify found damaged data. Open the set to repair it.' }, false);
+        // Repair reads these again (fully verified) before anything is rebuilt or removed.
+        let marked = 0;
+        for (const id of damaged) {
+          const f = repoCatalog.get(set.id, 'data', id);
+          if (f && (f.state === 'ok' || f.state === 'retired')) {
+            repoCatalog.setState(set.id, 'data', id, 'check');
+            marked++;
+          }
+        }
+        const msg = marked
+          ? `Verify found ${marked} damaged data block${marked === 1 ? '' : 's'}. Open the set to repair ${marked === 1 ? 'it' : 'them'}.`
+          : 'Verify found damaged data. Open the set to repair it.';
+        archiveSets.mergeStats(set.id, { missingPacks: repoCatalog.byState(set.id, 'missing').length + repoCatalog.byState(set.id, 'check').length });
+        archiveSets.setState(set.id, 'needs-repair', msg);
+        finish(set.id, record, { ok: false, retry: false, state: 'needs-repair', message: msg }, false);
       } else finish(set.id, record, out, signal.aborted && !lost());
       return record;
     }
@@ -806,8 +939,23 @@ export async function withReadSession<T>(id: string, fn: (run: (args: string[], 
   try {
     if (!(await s.repo.open(false))) throw Object.assign(new Error(MSG.noRepo), { status: 404 });
     if (s.repo.getMark('catalogComplete') !== '1') await s.repo.rebuildCatalog(undefined, ctrl.signal);
-    return await fn((args, extra = {}) => engine(s, [...args, '--no-lock'], ctrl.signal, extra), ctrl.signal);
+    // --no-lock right after the subcommand: never behind a "--".
+    return await fn((args, extra = {}) => engine(s, [args[0], '--no-lock', ...args.slice(1)], ctrl.signal, extra), ctrl.signal);
   } finally {
     await s.close();
+    noteUnreadable(id);
   }
+}
+
+/**
+ * A run, a restore or a download found data that is missing or damaged on Drive
+ * (the adapter marked it): the set needs a repair. Repair itself decides its own state.
+ */
+export function noteUnreadable(id: string): void {
+  const set = archiveSets.get(id);
+  if (!set || set.state === 'needs-repair') return;
+  const n = repoCatalog.byState(id, 'missing').length + repoCatalog.byState(id, 'check').length;
+  if (!n) return;
+  archiveSets.mergeStats(id, { missingPacks: n });
+  archiveSets.setState(id, 'needs-repair', `${n} data block${n === 1 ? '' : 's'} could not be read on Drive. Open the set to repair ${n === 1 ? 'it' : 'them'}.`);
 }

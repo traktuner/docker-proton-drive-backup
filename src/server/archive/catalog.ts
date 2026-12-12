@@ -58,7 +58,7 @@ export const repoCatalog = {
     stmt('UPDATE archive_files SET state = ? WHERE set_id = ? AND type = ? AND name = ?').run(state, setId, type, name);
   },
 
-  setNode(setId: string, type: FileType, name: string, nodeUid: string, parentUid: string | null): void {
+  setNode(setId: string, type: FileType, name: string, nodeUid: string | null, parentUid: string | null): void {
     stmt('UPDATE archive_files SET node_uid = ?, parent_uid = ? WHERE set_id = ? AND type = ? AND name = ?').run(nodeUid, parentUid, setId, type, name);
   },
 

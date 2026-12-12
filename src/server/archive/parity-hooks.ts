@@ -7,7 +7,8 @@ import type { Protection } from './sets';
  * in parity.ts.
  */
 export interface ParityHooks {
-  addPack(setId: string, protection: Protection, name: string, spoolPath: string, size: number, log: (m: string) => void): Promise<void>;
+  /** True when the group became full (seal it now). */
+  addPack(setId: string, protection: Protection, name: string, spoolPath: string, size: number, log: (m: string) => void): Promise<boolean>;
   seal(setId: string, repo: DriveRepo, log: (m: string) => void): Promise<void>;
   compact(setId: string, repo: DriveRepo, log: (m: string) => void, signal: AbortSignal): Promise<void>;
   recover(setId: string, repo: DriveRepo, log: (m: string) => void): Promise<void>;

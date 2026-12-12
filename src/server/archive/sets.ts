@@ -36,6 +36,10 @@ export interface ArchiveStats {
   unrecoverablePacks?: number;
   restoredFromTrash?: number;
   lastAddedBytes?: number;
+  /** Maintenance that did not finish runs again after this time (next night). */
+  maintRetryAt?: number;
+  maintRetries?: number;
+  unrecoverableChecked?: number;
 }
 
 export type ArchiveStatus = 'never' | 'running' | 'success' | 'error' | 'cancelled' | 'skipped';
@@ -333,6 +337,11 @@ export const archiveSets = {
     if (what.cleaned) stmt('UPDATE archive_sets SET last_cleanup_at = ? WHERE id = ?').run(now, id);
     if (what.round !== undefined) stmt('UPDATE archive_sets SET verify_round = ? WHERE id = ?').run(what.round, id);
     stmt('UPDATE archive_sets SET last_maint_at = ? WHERE id = ?').run(now, id);
+  },
+
+  /** A scheduled maintenance started: its weekly slot counts as taken (§7). */
+  noteMaintenanceAttempt(id: string): void {
+    stmt('UPDATE archive_sets SET last_maint_at = ? WHERE id = ?').run(Date.now(), id);
   },
 
   setRetry(id: string, count: number, at: number | null): void {

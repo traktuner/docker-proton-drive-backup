@@ -1,5 +1,5 @@
 import { archiveSets } from './sets';
-import { runArchive, yieldMaintenance, archiveRunning } from './runner';
+import { runArchive, startArchiveRun, yieldMaintenance, archiveRunning } from './runner';
 import { backupDue, maintenanceDue } from './view';
 import { cleanupDrafts } from './create';
 
@@ -23,11 +23,13 @@ export async function archiveTick(now = new Date()): Promise<void> {
     console.log('[scheduler] running versioned set %s (%s)', s.name, s.id);
     await runArchive(s.id, 'backup', { retry: !!s.retryAt });
   }
+  // Maintenance is started, not awaited: the tick goes on, and a backup that comes
+  // due meanwhile ends it cleanly (yieldMaintenance); it continues the next night.
   for (const s0 of sets) {
     const s = archiveSets.get(s0.id);
     if (!s || archiveRunning(s.id) || !maintenanceDue(s, new Date())) continue;
     console.log('[scheduler] maintenance of versioned set %s (%s)', s.name, s.id);
-    await runArchive(s.id, 'maintenance');
+    startArchiveRun(s.id, 'maintenance');
   }
 }
 

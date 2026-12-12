@@ -25,6 +25,7 @@ export const MSG = {
   stopped: 'Stopped. Uploaded data is kept; the next run uploads only what is missing.',
   session: 'Proton session expired — reconnect to Proton Drive to resume backups. Your backup set is unchanged.',
   gone: 'Data blocks are missing on Drive. Open the set to repair it.',
+  existing: 'This Drive folder already holds a versioned backup with another recovery key. Nothing was changed. To use it, delete this set and choose Import → Import existing versioned backup.',
 } as const;
 
 /** Map an engine exit code plus what the adapter saw. */

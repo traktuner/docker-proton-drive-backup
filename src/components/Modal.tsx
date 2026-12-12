@@ -105,6 +105,22 @@ export default function Modal({
     };
   }, [shown]);
 
+  // Keys anywhere on the page while the dialog is open (a click on dialog text moves
+  // the focus to <body>): Escape closes, Tab goes back into the dialog.
+  useEffect(() => {
+    if (!shown || closing) return;
+    const onDoc = (e: KeyboardEvent) => {
+      if (dialog.current?.contains(document.activeElement)) return; // handled below
+      if (e.key === 'Escape') onClose();
+      else if (e.key === 'Tab') {
+        e.preventDefault();
+        dialog.current?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+      }
+    };
+    document.addEventListener('keydown', onDoc);
+    return () => document.removeEventListener('keydown', onDoc);
+  }, [shown, closing, onClose]);
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.stopPropagation();

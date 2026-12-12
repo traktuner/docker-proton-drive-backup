@@ -243,7 +243,10 @@ a moved or trashed data block back by itself when it needs it.
 **Runs.** A run reads the sources, uploads only data that is not stored yet, and
 saves a new version at the end. A run without changes saves no version and costs
 only a few Proton requests. Versioned sets have **Stop** instead of Pause: data
-already uploaded is kept, and the next run uploads only what is missing. If a
+already uploaded is kept, and the next run uploads only what is missing. A run
+that waits behind another one can be stopped before it starts. On `docker stop`
+the app stops a running Versioned backup cleanly; give the container at least
+30 seconds for that (`stop_grace_period: 60s` in the example compose file). If a
 source is missing, is an empty mount point, or has far fewer files than the last
 version (the Mirror safety share in Settings), the run saves no version. Use
 **Run with “confirm sources”** if you removed the files on purpose.

@@ -905,10 +905,10 @@ export default function FilesPage() {
                 key={lastDraft.draftId}
                 open={!!keyDraft}
                 recoveryKey={lastDraft.key}
-                fileUrl={`/api/versioned-sets/draft/${lastDraft.draftId}/recovery-file?name=${encodeURIComponent(name.trim())}&target=${encodeURIComponent(targetPath)}`}
+                fileUrl={`/api/versioned-sets/draft/${lastDraft.draftId}/recovery-file?name=${encodeURIComponent(name.trim())}&target=${encodeURIComponent(targetPath)}&folder=${encodeURIComponent(subfolder.trim())}`}
                 keyOnDrive={keyOnDrive}
                 onKeyOnDrive={setKeyOnDrive}
-                onCancel={() => setKeyDraft(null)}
+                onCancel={() => !creating && setKeyDraft(null)}
                 onCreate={createVersioned}
                 busy={creating}
                 returnFocus={createBtn}

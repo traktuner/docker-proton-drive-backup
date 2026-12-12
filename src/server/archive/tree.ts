@@ -150,7 +150,7 @@ export async function fileVersions(setId: string, p: string): Promise<{ snapshot
   const out: { snapshotId: string; time: number; size: number | null; mtime: number | null }[] = [];
   const times = new Map(versions.list(setId).map((v) => [v.snapshotId, v.time]));
   const r = await withReadSession(setId, (run) =>
-    run(['find', '--json', pattern], {
+    run(['find', '--json', '--', pattern], {
       onJson: (m) => {
         const rows = Array.isArray(m.array) ? (m.array as Record<string, unknown>[]) : [m];
         for (const row of rows) {

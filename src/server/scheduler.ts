@@ -4,6 +4,7 @@ import { writeGate, drive, uploadsBusy } from './drive';
 import { cachedFolderSize, refreshFolderSize, FOLDER_SIZE_TTL } from './folder-size';
 import { archiveSets } from './archive/sets';
 import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
+import { yieldMaintenance } from './archive/runner';
 
 /**
  * Minimal in-process scheduler. Ticks once a minute and runs any backup set
@@ -78,6 +79,8 @@ async function tick() {
       }
       return;
     }
+    // File-set backups come first too: a running Versioned maintenance yields.
+    yieldMaintenance();
     for (const s0 of due) {
       // Re-read: an earlier run of this tick can take hours; the user may have
       // switched the schedule off, paused, or already run this set meanwhile.

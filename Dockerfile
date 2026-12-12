@@ -87,7 +87,10 @@ LABEL org.opencontainers.image.title="Proton Drive Backup" \
 # `user:` both work. The Proton session lives in PROTON_DRIVE_CACHE_DIR
 # (/data/proton/auth-session.json, the same file the CLI-era releases used).
 # UV_THREADPOOL_SIZE: parallel stat() on NFS/SMB sources (libuv default is 4).
+# NEXT_MANUAL_SIG_HANDLE: the app handles SIGTERM itself (src/instrumentation.ts)
+# so a running Versioned backup stops cleanly before the container exits.
 ENV NODE_ENV=production \
+    NEXT_MANUAL_SIG_HANDLE=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
     DB_PATH=/data/backup.db \

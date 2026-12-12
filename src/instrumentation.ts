@@ -8,6 +8,23 @@ export async function register() {
       console.error('[unhandledRejection]', reason);
     });
 
+    // Container stop: with NEXT_MANUAL_SIG_HANDLE (set in the image) Next leaves
+    // SIGTERM/SIGINT to us. Versioned runs get a clean stop (the engine removes its
+    // lock) for at most 25 s; then the process exits as Next would.
+    if (process.env.NEXT_MANUAL_SIG_HANDLE) {
+      let stopping = false;
+      const onSignal = (sig: 'SIGTERM' | 'SIGINT') => {
+        if (stopping) return;
+        stopping = true;
+        void import('./server/archive/runner')
+          .then(({ stopAllArchiveRuns }) => stopAllArchiveRuns(25_000))
+          .catch((e) => console.error('[shutdown]', e))
+          .finally(() => process.exit(sig === 'SIGINT' ? 130 : 143));
+      };
+      process.on('SIGTERM', () => onSignal('SIGTERM'));
+      process.on('SIGINT', () => onSignal('SIGINT'));
+    }
+
     // Recovery: repair any source paths an older edit accidentally doubled under
     // LOCAL_ROOT (e.g. "/sources/sources/…") before anything runs against them.
     try {

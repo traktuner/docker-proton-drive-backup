@@ -24,6 +24,11 @@ export function safeVersionPath(p: string): string | null {
 
 export const SNAP = /^[0-9a-f]{8,64}$/;
 
+/** A literal path as a restic pattern (filepath.Match syntax). */
+export function globEscape(p: string): string {
+  return p.replace(/[\\[\]*?]/g, (c) => `\\${c}`);
+}
+
 export async function dumpPath(
   setId: string,
   snapshotId: string,
@@ -69,7 +74,9 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
   const clean = paths.map(safeVersionPath).filter((p): p is string => !!p);
   if (!clean.length) return { ok: false, status: 400, error: 'Select files or folders to restore.' };
   if (!claimBackupSet(setId)) return { ok: false, status: 409, error: 'The set is busy. Try again when the current run finishes.' };
-  const target = path.join(/*turbopackIgnore: true*/ RESTORE_DIR(), set.name.replace(/[/\\\0]/g, '_').slice(0, 100) || set.id, stamp());
+  const safeName = set.name.replace(/[/\\\0]/g, '_').slice(0, 100);
+  const target = path.join(/*turbopackIgnore: true*/ RESTORE_DIR(), safeName && safeName !== '.' && safeName !== '..' ? safeName : set.id, stamp());
+
   const t = trackRun(setId, 'restore');
   const startedAt = Date.now();
   archiveSets.updateStatus(setId, 'running', 'Restoring…', false);
@@ -80,7 +87,8 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
     let bytes = 0;
     try {
       fs.mkdirSync(/*turbopackIgnore: true*/ target, { recursive: true });
-      const includes = clean.includes('/') ? [] : clean.flatMap((p) => ['--include', p]);
+      // --include takes a glob: escape \ [ ] * ? so "Movie [1080p]" means itself.
+      const includes = clean.includes('/') ? [] : clean.flatMap((p) => ['--include', globEscape(p)]);
       let ownerErrors = 0;
       const r = await withReadSession(
         setId,
@@ -107,6 +115,8 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
       if (t.signal.aborted) {
         status = 'cancelled';
         message = `Restore stopped. What was restored so far is in ${target}.`;
+      } else if ((r.code === 0 || r.code === 3) && files === 0) {
+        message = 'Nothing was restored: the selection was not found in this version.';
       } else if (r.code === 0 || r.code === 3) {
         status = 'success';
         const owners = ownerErrors || /lchown|chown/i.test(r.stderr) ? ' File owners could not be set (the app runs without that permission).' : '';

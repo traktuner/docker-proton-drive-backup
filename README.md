@@ -418,7 +418,7 @@ The check runs **in the background on the server**:
   on again (the backup may have changed them) and continues. When Proton asks the
   app to slow down (429 or server errors), the check pauses and then checks one
   item at a time for a while. While Proton cannot be reached at all, the check
-  waits and tries again (for up to about 2.5 hours per item) instead of reporting
+  waits and tries again (for about 2 hours) instead of reporting
   the items as unreachable.
 - **Sign-in:** a check starts only while the app is signed in to Proton. After a
   sign-out it waits and continues after the next sign-in.

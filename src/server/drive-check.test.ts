@@ -55,6 +55,8 @@ let waitFor: Record<string, Promise<void>> = {};
 let throwsOn = new Set<string>();
 /** Pause reasons the check slept in (recorded by the fake clock). */
 let pausesSeen = new Set<string>();
+/** Fake timers fire this much late (real timers do). */
+let lateMs = 0;
 
 const index = (n: TNode) => {
   byUid.set(n.uid, n);
@@ -196,13 +198,14 @@ beforeEach(async () => {
   waitFor = {};
   throwsOn = new Set();
   pausesSeen = new Set();
+  lateMs = 0;
   now = 1_000_000;
   setCheckClockForTests({
     now: () => now,
     sleep: async (ms) => {
       const p = checkProgress()?.paused;
       if (p) pausesSeen.add(p);
-      now += ms;
+      now += ms + lateMs;
       await new Promise((r) => setImmediate(r));
     },
   });
@@ -350,6 +353,20 @@ describe('Check on Drive: what the catalog expects', () => {
         .children!.map((c) => c.name)
         .sort(),
     ).toEqual(['y.txt', 'z.txt']);
+  });
+
+  it('folder names with emoji (characters beyond UTF-16 single units) keep their children whole', () => {
+    const s = makeSet(1);
+    const t = Date.now();
+    catalog.upsertDir(s.id, 'Chk/Urlaub 🌴', t, 'u');
+    catalog.upsertFile(s.id, 'Chk/Urlaub 🌴/strand.jpg', 5, t, 'a'.repeat(40), t, 'f1');
+    catalog.upsertFile(s.id, 'Chk/Urlaub 🌴/tag1/x 😀.jpg', 5, t, null, t, 'f2');
+    expect(
+      expectedFolder(s.id, 'Chk', 'Urlaub 🌴')
+        .children!.map((c) => c.name)
+        .sort(),
+    ).toEqual(['strand.jpg', 'tag1']);
+    expect(expectedFolder(s.id, 'Chk', 'Urlaub 🌴/tag1').children!.map((c) => c.name)).toEqual(['x 😀.jpg']);
   });
 
   it('compares a folder with the record: missing, not in the record, undecryptable names', () => {
@@ -970,6 +987,155 @@ describe('Check on Drive: the background job', () => {
     expect(ok.status).toBe(200);
     await finished();
   });
+
+  it('a set changed while its check waits (signed out) ends with an error after the resume, not ok', async () => {
+    const s = makeSet(30);
+    onVerify = (uid) => {
+      if (uid === 'p10') {
+        session = false;
+        script = Object.fromEntries([...byUid.keys()].map((u) => [u, [{ type: 'sdk_error' }]]));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await checkWorkerForTests();
+    expect(checkProgress(s.id)).toMatchObject({ waiting: true });
+    // What a target change does (PATCH): the record is cleared, the folder forgotten.
+    catalog.clear(s.id);
+    backupSets.setFolderUid(s.id, null as never);
+    session = true;
+    script = {};
+    onVerify = null;
+    expect(await resumeChecks()).toBe(true);
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringMatching(/changed during the check/) });
+  });
+
+  it('a backup that starts and ends while every item in work is in flight still makes the folder list again', async () => {
+    const s = makeSet(40);
+    let open!: () => void;
+    onVerify = (uid) => {
+      if (uid === 'p12') {
+        onVerify = null;
+        hold = new Promise((r) => (open = r));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold && active === NODE_PARALLEL);
+    expect(verifies).not.toContain('p7');
+    claimBackupSet('another-set'); // a short run …
+    const photos = byUid.get('photos')!;
+    photos.children = photos.children!.filter((c) => c.uid !== 'p7');
+    byUid.delete('p7');
+    getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel = 'Chk/photos/p7.jpg'").run(s.id);
+    releaseBackupSet('another-set'); // … over before any item in work ends
+    hold = null;
+    open();
+    await finished();
+    expect(pausesSeen.has('backup')).toBe(false);
+    expect(verifies).not.toContain('p7');
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+    expect(lastCheck(s.id)!.counts).toEqual({});
+  });
+
+  it('a subfolder a backup adds to a folder already listed is walked too', async () => {
+    const s = makeSet(30);
+    onVerify = (uid) => {
+      if (uid === 'p5') {
+        onVerify = null;
+        claimBackupSet('another-set');
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 0);
+    const t = Date.now();
+    const photos = byUid.get('photos')!;
+    const sub: TNode = { uid: 'pnew', name: 'pnew', folder: true, children: [{ uid: 'pnew-f', name: 'f.jpg', folder: false, size: 1 }] };
+    photos.children!.push(sub);
+    index(sub);
+    catalog.upsertDir(s.id, 'Chk/photos/pnew', t, 'pnew');
+    catalog.upsertFile(s.id, 'Chk/photos/pnew/f.jpg', 1, t, null, t, 'pnew-f');
+    releaseBackupSet('another-set');
+    await finished();
+    expect(verifies).toContain('pnew-f');
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+  });
+
+  it('Proton unreachable for good: an item is written off only after about 2 hours of waiting, also with late timers', async () => {
+    const s = makeSet(3);
+    lateMs = 1;
+    outage = 1e9;
+    const t0 = now;
+    startCheck(s.id, 'quick');
+    await finished();
+    expect((now - t0) / 3600_000).toBeGreaterThan(1.9);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { unreachable: 1 } });
+  });
+
+  it('a folder that only fails itself (Proton answers) is written off without the long wait, and lets go of its node', async () => {
+    const s = makeSet(3);
+    const host = rt as unknown as { openCheck: typeof fakeSession };
+    const orig = host.openCheck;
+    host.openCheck = (o) => {
+      const x = orig(o);
+      const ch = x.children;
+      x.children = async (f: CheckNode) => {
+        if (f.uid === 'docs') throw new Error('unexpected SDK state');
+        return ch(f);
+      };
+      return x;
+    };
+    const t0 = now;
+    try {
+      startCheck(s.id, 'quick');
+      await finished();
+    } finally {
+      host.openCheck = orig;
+    }
+    expect((now - t0) / 60_000).toBeLessThan(5);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { unreachable: 1 }, samples: { unreachable: ['docs'] } });
+    expect([...held.entries()]).toEqual([]);
+  });
+
+  it('Stop, then delete the set before the worker ends: nothing of the check stays', async () => {
+    const s = makeSet(30);
+    let open!: () => void;
+    onVerify = (uid) => {
+      if (uid === 'p10') {
+        onVerify = null;
+        hold = new Promise((r) => (open = r));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold);
+    cancelCheck(s.id);
+    backupSets.delete(s.id);
+    forgetCheck(s.id);
+    hold = null;
+    open();
+    await checkWorkerForTests();
+    await new Promise((x) => setTimeout(x, 20));
+    expect(getDb().prepare("SELECT key FROM app_meta WHERE key LIKE 'driveCheck%'").all()).toEqual([]);
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM drive_check_folders').get()).toEqual({ n: 0 });
+  });
+
+  it('Stop does not wait for an SDK call that hangs: the result is there within seconds', async () => {
+    const s = makeSet(30);
+    onVerify = (uid) => {
+      if (uid === 'p10') {
+        onVerify = null;
+        hold = new Promise(() => {}); // never answers
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold);
+    const t0 = Date.now();
+    cancelCheck(s.id);
+    await until(() => !checkProgress(), 8000);
+    expect(Date.now() - t0).toBeLessThan(7000);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, cancelled: true });
+    hold = null;
+  }, 12_000);
 
   it('describes every category', () => {
     expect(

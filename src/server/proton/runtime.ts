@@ -809,6 +809,12 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       } else nodes.set(n.uid, { n, refs: 1 });
       return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder' };
     };
+    const letGo = (list: CheckNode[]) => {
+      for (const c of list) {
+        const held = nodes.get(c.uid);
+        if (held && --held.refs <= 0) nodes.delete(c.uid);
+      }
+    };
     const raw = (c: CheckNode) => {
       const held = nodes.get(c.uid);
       if (!held) throw new Error('check node no longer held');
@@ -836,6 +842,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         try {
           for await (const c of client.iterateFolderChildren(raw(folder), undefined, signal)) out.push(wrap(c));
         } catch (e) {
+          letGo(out); // a listing that fails half-way holds nothing
           throw mapError(e);
         }
         return out;
@@ -844,12 +851,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         signal?.throwIfAborted();
         return collect(diag.verifyNode(raw(node), expected));
       },
-      release(list) {
-        for (const c of list) {
-          const held = nodes.get(c.uid);
-          if (held && --held.refs <= 0) nodes.delete(c.uid);
-        }
-      },
+      release: letGo,
       dispose() {
         nodes.clear();
         void keys.clear();

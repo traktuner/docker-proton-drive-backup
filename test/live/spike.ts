@@ -237,7 +237,35 @@ async function fileMode([rel = 'data']: string[]) {
   out({ test: 'file-mode', rel, ok: r.ok, message: r.message, seconds: Math.round(m.ms / 1000), requests: m.requests, r429: m.r429, selfPeakMiB: m.selfPeakMiB });
 }
 
+/** "Check on Drive" (SDK diagnostic): a file-mode set of `count` files, then Quick and Full. */
+async function driveCheck([rel = 'check1k', count = '1000']: string[]) {
+  const dir = path.join(LOCAL_ROOT, rel);
+  for (let i = 0; i < Number(count); i++) {
+    const sub = path.join(dir, `d${Math.floor(i / 100)}`);
+    fs.mkdirSync(sub, { recursive: true });
+    const f = path.join(sub, `f${i}.bin`);
+    if (!fs.existsSync(f)) fs.writeFileSync(f, randomBytes(2000 + ((i * 7919) % 60_000)));
+  }
+  await ensureTarget();
+  const name = `check-${rel}`;
+  let set = backupSets.all().find((x) => x.name === name);
+  set ??= backupSets.create({ name, sourcePaths: [dir], targetPath: TARGET, mode: 'backup', skipThumbnails: true });
+  const d = await drive();
+  const up = await measured(() => runSet(d, specFor(set!)));
+  out({ test: 'drive-check-upload', files: Number(count), ok: up.result.ok, seconds: Math.round(up.ms / 1000), requests: up.requests });
+  const { startCheck, runningCheck, lastCheck } = await import('@/server/drive-check');
+  for (const level of ['quick', 'full'] as const) {
+    const t0 = Date.now();
+    const r = startCheck(set.id, level);
+    if (!r.ok) throw new Error(r.error);
+    while (runningCheck()) await new Promise((x) => setTimeout(x, 1000));
+    const res = lastCheck(set.id)!;
+    out({ test: `drive-check-${level}`, files: Number(count), seconds: Math.round((Date.now() - t0) / 1000), requests: res.requests, checkedNodes: res.checkedNodes, ok: res.ok, messages: res.messages, per1000: { requests: Math.round((res.requests / Number(count)) * 1000), seconds: Math.round(((Date.now() - t0) / 1000 / Number(count)) * 1000) } });
+  }
+}
+
 const commands: Record<string, (args: string[]) => Promise<void>> = {
+  'drive-check': driveCheck,
   login,
   account,
   'trash-quota': trashQuota,

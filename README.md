@@ -409,6 +409,10 @@ record", "3 items cannot be decrypted"). Items on Drive that the set did not
 upload (for example files excluded later) are listed but are not an error. One
 check runs at a time; it changes nothing and can run during a backup.
 
+Both levels take about one second per file, because Proton's checks look at one
+item after the other: about 17 minutes for 1,000 files, and days for a set with
+hundreds of thousands of files. You can stop a check at any time.
+
 ## Test restore
 
 **Test restore** (under **Check on Drive**) downloads 20 random backed-up files from Drive,

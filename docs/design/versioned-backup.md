@@ -733,6 +733,9 @@ upload the sources 1:1 into the Versioned folder. Therefore:
 | Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | Dropped by the owner (CAPTCHA 9001 on password login); replaced by "download `repo` with Proton's apps + restic", tested offline |
 | Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | Full verify of 2 GB plus clean-up: 77 s, 824 requests, **0 × 429**; no backup run in the spike saw a 429 either |
 | Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | Done (owner, web app): folders first, warning file second; layout stays |
+| 50 GB first run and a run without changes | 50 GB of mixed data against the test account | Throttle, smaller packs, more RAM | First run: 54 GB new in 11,823 s (**4.5 MB/s**), 28,656 requests, **0 × 429**, 1,568 files in the repository, engine peak 346 MiB, **app peak 748 MiB** (two pack slots plus the SDK buffers: give the container at least 1 GiB). Run without changes: 5 s, 12 requests, engine 80 MiB, app 110 MiB |
+| Check on Drive (feature C), cost per 1,000 files | Upload 1,000 files, run Quick and Full | Document the duration | Quick: 1,057 s, 3,104 requests. Full: 1,054 s, 4,104 requests. Both ≈ **1 s per file**: the SDK checks one node after the other, so the time hardly depends on the level. A set with 394,000 files needs ≈ 4.5 days. First measured a hang of Quick after 5 files (SDK stream never closed); fixed by bundle patch 10 (62b7e40) |
+| Moved folder (feature E), 100 files in Mirror | Rename a folder of 100 files, then the same with move detection off | Keep upload-again as the only path | Server-side: 8 s, 20 requests, nothing uploaded. Upload again (`PDB_DETECT_MOVES=0`): 130 s, 517 requests |
 
 ## 16. Phases
 

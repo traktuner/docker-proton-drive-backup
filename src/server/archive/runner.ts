@@ -63,6 +63,8 @@ interface State {
   progress: Map<string, ArchiveProgress>;
   bootId: string;
   deps?: Deps;
+  /** Measurements (spike): called with the engine's pid and arguments. */
+  spawnHook?: (pid: number, args: string[]) => void;
   diag: Map<string, { exitCodes: { at: number; kind: string; code: number }[]; stderr: string; adapter?: unknown }>;
 }
 const g = globalThis as unknown as { __pdArchive?: State };
@@ -78,6 +80,10 @@ const deps = () => st.deps ?? defaultDeps;
 /** Tests: run against a fake Drive without a runtime. */
 export function setArchiveDepsForTests(d: Partial<Deps> | undefined) {
   st.deps = d ? { ...defaultDeps, ...d } : undefined;
+}
+
+export function setSpawnHook(fn: State['spawnHook']) {
+  st.spawnHook = fn;
 }
 
 export const archiveProgress = (id: string) => st.progress.get(id) ?? null;
@@ -160,7 +166,7 @@ async function openSession(set: ArchiveSet, signal: AbortSignal, onFatal: (code:
 }
 
 function engine(s: Session, args: string[], signal: AbortSignal, extra: Parameters<typeof runRestic>[1] extends infer O ? Partial<O> : never = {}) {
-  return runRestic(args, { dirs: s.dirs, adapterEnv: s.adapter.env(), signal, ...extra });
+  return runRestic(args, { dirs: s.dirs, adapterEnv: s.adapter.env(), signal, onSpawn: (pid) => st.spawnHook?.(pid, args), ...extra });
 }
 
 /**

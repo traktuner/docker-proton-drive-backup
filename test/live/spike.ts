@@ -4,7 +4,15 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { runtime } from '@/server/drive';
+import { createHash, randomBytes } from 'node:crypto';
+import { runtime, drive, resolvePath } from '@/server/drive';
+import { archiveSets, archiveRuns } from '@/server/archive/sets';
+import { prepareDraft, createFromDraft } from '@/server/archive/create';
+import { runArchive, setSpawnHook } from '@/server/archive/runner';
+import { repoCatalog } from '@/server/archive/catalog';
+import { backupSets } from '@/server/db';
+import { runSet, specFor } from '@/server/engine';
+import { LOCAL_ROOT } from '@/server/local';
 
 const DIR = process.env.SPIKE_DIR!;
 const out = (o: Record<string, unknown>) => console.log(JSON.stringify(o));
@@ -42,7 +50,192 @@ async function account() {
   out({ usedSpace: a.usedSpace, maxSpace: a.maxSpace, driveUsed: a.driveUsed });
 }
 
-const commands: Record<string, (args: string[]) => Promise<void>> = { login, account };
+const TARGET = '/pdb-spike';
+
+async function ensureTarget() {
+  const d = await drive();
+  const root = await d.root();
+  if (!(await resolvePath(TARGET, true))) await d.createFolder(root.uid, TARGET.slice(1));
+  return (await resolvePath(TARGET, true))!;
+}
+
+const stats429 = async () => (await runtime()).requestStats().byStatus?.['429'] ?? 0;
+
+/** Peak RSS (VmHWM) of the engine processes and of this process during fn. */
+async function measured<T>(fn: () => Promise<T>) {
+  let enginePeak = 0;
+  let selfPeak = 0;
+  const pids = new Set<number>();
+  setSpawnHook((pid) => pids.add(pid));
+  const t = setInterval(() => {
+    selfPeak = Math.max(selfPeak, process.memoryUsage().rss);
+    for (const pid of pids) {
+      try {
+        const m = /VmHWM:\s+(\d+) kB/.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+        if (m) enginePeak = Math.max(enginePeak, Number(m[1]) * 1024);
+      } catch {
+        pids.delete(pid);
+      }
+    }
+  }, 200);
+  const rt = await runtime();
+  const req0 = rt.requestStats().total;
+  const r429 = await stats429();
+  const t0 = Date.now();
+  try {
+    const result = await fn();
+    return { result, ms: Date.now() - t0, requests: rt.requestStats().total - req0, r429: (await stats429()) - r429, enginePeakMiB: Math.round(enginePeak / 1048576), selfPeakMiB: Math.round(selfPeak / 1048576), byEndpoint: rt.requestStats().byEndpoint };
+  } finally {
+    clearInterval(t);
+    setSpawnHook(undefined);
+  }
+}
+
+/** Does the trash count toward the quota? usedSpace before/after trash and delete. */
+async function trashQuota([mib = '64']: string[]) {
+  const rt = await runtime();
+  const d = await drive();
+  const target = await ensureTarget();
+  const f = path.join(DIR, 'quota.bin');
+  fs.writeFileSync(f, randomBytes(Number(mib) << 20));
+  const used = async () => {
+    let last = 0;
+    for (let i = 0; i < 6; i++) {
+      last = (await rt.account(true))!.usedSpace;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+    return last;
+  };
+  const before = await used();
+  const up = await d.uploadNew(target.uid, `quota-${Date.now()}.bin`, { abs: f, size: fs.statSync(f).size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
+  const afterUpload = await used();
+  await d.trash([up.nodeUid]);
+  const afterTrash = await used();
+  await d.deleteNodes!([up.nodeUid]);
+  const afterDelete = await used();
+  out({ test: 'trash-quota', fileBytes: Number(mib) << 20, before, afterUpload, afterTrash, afterDelete, trashCounts: afterTrash - before > (Number(mib) << 20) / 2 });
+}
+
+/** Requests per upload: small files (lock/index/snapshot size) and one pack-size file. */
+async function smallUpload([count = '5', packMiB = '32']: string[]) {
+  const rt = await runtime();
+  const d = await drive();
+  const target = await ensureTarget();
+  const folder = await d.createFolder(target.uid, `small-${Date.now()}`);
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < Number(count) + 1; i++) {
+    const size = i < Number(count) ? 200 + i * 300 : Number(packMiB) << 20;
+    const f = path.join(DIR, `small-${i}.bin`);
+    fs.writeFileSync(f, randomBytes(size));
+    const req0 = rt.requestStats();
+    const t0 = Date.now();
+    await d.uploadNew(folder.uid, createHash('sha256').update(String(i) + Date.now()).digest('hex'), { abs: f, size, mtimeMs: Date.now() }, { mediaType: 'application/octet-stream', thumbnails: false });
+    const req1 = rt.requestStats();
+    const by: Record<string, number> = {};
+    for (const [k, v] of Object.entries(req1.byEndpoint)) if (v - (req0.byEndpoint[k] ?? 0) > 0) by[k] = v - (req0.byEndpoint[k] ?? 0);
+    rows.push({ size, ms: Date.now() - t0, requests: req1.total - req0.total, by });
+  }
+  // delete permanently: trash + delete counts
+  const req0 = rt.requestStats().total;
+  await d.trash([folder.uid]);
+  await d.deleteNodes!([folder.uid]);
+  out({ test: 'small-upload', rows, trashAndDeleteRequests: rt.requestStats().total - req0 });
+}
+
+/** Generate incompressible test data: <GB> in files of <fileMiB>. */
+async function gen([rel, gb = '1', fileMiB = '64']: string[]) {
+  const dir = path.join(LOCAL_ROOT, rel);
+  fs.mkdirSync(dir, { recursive: true });
+  const n = Math.ceil((Number(gb) * 1024) / Number(fileMiB));
+  for (let i = 0; i < n; i++) {
+    const f = path.join(dir, `f${String(i).padStart(5, '0')}.bin`);
+    if (fs.existsSync(f)) continue;
+    const fd = fs.openSync(f, 'w');
+    for (let m = 0; m < Number(fileMiB); m += 16) fs.writeSync(fd, randomBytes(16 << 20));
+    fs.closeSync(fd);
+  }
+  out({ test: 'gen', dir: rel, files: n, bytes: n * (Number(fileMiB) << 20) });
+}
+
+/** Many small files (RAM of the engine with a large file count). */
+async function genMany([rel, count = '400000']: string[]) {
+  const dir = path.join(LOCAL_ROOT, rel);
+  for (let i = 0; i < Number(count); i++) {
+    const sub = path.join(dir, `d${Math.floor(i / 1000)}`);
+    if (i % 1000 === 0) fs.mkdirSync(sub, { recursive: true });
+    const f = path.join(sub, `f${i}.txt`);
+    if (!fs.existsSync(f)) fs.writeFileSync(f, randomBytes(64 + (i % 4000)).toString('base64'));
+  }
+  out({ test: 'gen-many', dir: rel, files: Number(count) });
+}
+
+function setByName(name: string) {
+  return archiveSets.all().find((s) => s.name === name) ?? null;
+}
+
+async function versionedBackup([name, packMiB = '32', rel = 'data', protection = 'off']: string[]) {
+  process.env.PDB_PACK_SIZE_MIB = packMiB;
+  await ensureTarget();
+  let set = setByName(name);
+  if (!set) {
+    const d = await prepareDraft();
+    set = createFromDraft(d.draftId, { name, sourcePaths: [path.join(LOCAL_ROOT, rel)], targetPath: TARGET, protection: protection as 'off', retention: { preset: 'all' } })!;
+  }
+  const m = await measured(() => runArchive(set!.id, 'backup'));
+  const s = archiveSets.get(set.id)!;
+  const run = archiveRuns.recent(set.id, 1)[0];
+  const c = repoCatalog.count(set.id);
+  out({
+    test: 'versioned-backup',
+    name,
+    packMiB: Number(packMiB),
+    status: s.lastStatus,
+    message: s.lastMessage,
+    seconds: Math.round(m.ms / 1000),
+    sourceBytes: run?.bytes,
+    addedBytes: run?.addedBytes,
+    MBps: run?.addedBytes ? Math.round((run.addedBytes / 1e6 / (m.ms / 1000)) * 10) / 10 : null,
+    requests: m.requests,
+    r429: m.r429,
+    enginePeakMiB: m.enginePeakMiB,
+    selfPeakMiB: m.selfPeakMiB,
+    repoFiles: c.files,
+    byEndpoint: m.byEndpoint,
+  });
+}
+
+async function maint([name, kind = 'maintenance']: string[]) {
+  const set = setByName(name);
+  if (!set) throw new Error('no such set');
+  process.env.PDB_VERIFY_PARTS = '1';
+  const m = await measured(() => runArchive(set.id, kind as 'maintenance'));
+  const s = archiveSets.get(set.id)!;
+  out({ test: kind, name, status: s.lastStatus, message: s.lastMessage, seconds: Math.round(m.ms / 1000), requests: m.requests, r429: m.r429, enginePeakMiB: m.enginePeakMiB });
+}
+
+/** The same data with the file mode (Backup), for the throughput comparison. */
+async function fileMode([rel = 'data']: string[]) {
+  await ensureTarget();
+  const name = `files-${rel}`;
+  let set = backupSets.all().find((x) => x.name === name);
+  set ??= backupSets.create({ name, sourcePaths: [path.join(LOCAL_ROOT, rel)], targetPath: TARGET, mode: 'backup', skipThumbnails: true });
+  const d = await drive();
+  const m = await measured(() => runSet(d, specFor(set!)));
+  const r = m.result;
+  out({ test: 'file-mode', rel, ok: r.ok, message: r.message, seconds: Math.round(m.ms / 1000), requests: m.requests, r429: m.r429, selfPeakMiB: m.selfPeakMiB });
+}
+
+const commands: Record<string, (args: string[]) => Promise<void>> = {
+  login,
+  account,
+  'trash-quota': trashQuota,
+  'small-upload': smallUpload,
+  gen,
+  'gen-many': genMany,
+  backup: versionedBackup,
+  maint,
+  'file-mode': fileMode,
+};
 
 const [cmd, ...args] = process.argv.slice(2);
 const fn = commands[cmd ?? ''];

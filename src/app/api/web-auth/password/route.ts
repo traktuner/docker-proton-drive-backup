@@ -1,37 +1,38 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { COOKIE, WebAuthError, cookieOptions, isHttps, issueSession, removePassword, setPassword, webAuthState } from '@/server/web-auth';
+import { authConfig } from '@/server/auth-config';
+import { failJson, readJson, setSessionCookie } from '@/server/auth-http';
+import { clientAddress } from '@/server/web-auth';
+import { currentSession } from '@/server/web-access';
+import { accessStatus, removePassword, setPassword } from '@/server/web-access-admin';
 
 export const dynamic = 'force-dynamic';
 
-const fail = (e: unknown) =>
-  e instanceof WebAuthError
-    ? NextResponse.json({ error: e.message }, { status: e.status })
-    : NextResponse.json({ error: 'Could not save the password.' }, { status: 500 });
-
-/** Turn the web password on, or change it ({ password, current }). */
+/** Turn the UI password on, or change it ({ password, current }). 403 when env manages web access. */
 export async function POST(req: NextRequest) {
-  const body = (await req.json().catch(() => ({}))) as { password?: unknown; current?: unknown };
+  const body = await readJson(req);
+  const caller = currentSession(req, authConfig());
+  let token: string | null;
   try {
-    setPassword(body.password, body.current);
+    token = setPassword(body, caller, clientAddress(req));
   } catch (e) {
-    return fail(e);
+    return failJson(e, 'Could not save the password.');
   }
-  // Every old session ended with the old password; keep THIS browser signed in.
-  const session = issueSession();
-  const res = NextResponse.json(webAuthState());
-  if (session) res.cookies.set(COOKIE, session.token, cookieOptions(isHttps(req), session.expires));
+  const config = authConfig();
+  const res = NextResponse.json(accessStatus(config, currentSessionAfter(token, caller)));
+  if (token && config.status === 'ok') setSessionCookie(res, req, config, token, Math.max(config.sessions.password.maxMs, config.sessions.oidc.maxMs));
   return res;
 }
 
-/** Turn the web password off ({ current }). */
+/** Turn the UI password off ({ current }). With SSO on, this is staged until a test sign-in. */
 export async function DELETE(req: NextRequest) {
-  const body = (await req.json().catch(() => ({}))) as { current?: unknown };
+  const body = await readJson(req);
+  const caller = currentSession(req, authConfig());
   try {
-    removePassword(body.current);
+    const r = removePassword(body, caller, clientAddress(req));
+    return NextResponse.json({ ...accessStatus(authConfig(), r.committed ? null : caller), ...(r.committed ? {} : { staged: r.staged }) });
   } catch (e) {
-    return fail(e);
+    return failJson(e, 'Could not turn the password off.');
   }
-  const res = NextResponse.json(webAuthState());
-  res.cookies.set(COOKIE, '', cookieOptions(isHttps(req)));
-  return res;
 }
+
+const currentSessionAfter = (token: string | null, caller: ReturnType<typeof currentSession>) => (token ? null : caller);

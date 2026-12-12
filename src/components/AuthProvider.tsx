@@ -13,6 +13,7 @@ import { usePathname } from 'next/navigation';
 import { useToast } from './Toast';
 import SessionBanner from './SessionBanner';
 import AccountBanner from './AccountBanner';
+import OpenAccessBanner from './OpenAccessBanner';
 
 /**
  * Single source of truth for "is the Proton session alive?" on the client.
@@ -79,9 +80,12 @@ export function looksLikeAuthError(text: string | null | undefined): boolean {
 // Routes that manage their own auth UI — never show the global banner there.
 const SELF_MANAGED = new Set(['/onboarding', '/', '/login']);
 
-/** The proxy answers 401 + `x-web-auth: required` once the web password session is gone. */
+/**
+ * The proxy answers 401/503 with `x-web-auth: <reason>` once the web session is gone
+ * (required, expired, revoked) or sign-in cannot work (config, idp_unreachable).
+ */
 export function needsWebSignIn(res: Response): boolean {
-  return res.status === 401 && res.headers.get('x-web-auth') === 'required';
+  return (res.status === 401 || res.status === 503) && !!res.headers.get('x-web-auth');
 }
 
 // Every API call of the app goes through fetch: when the web password session ends
@@ -95,7 +99,10 @@ function guardFetchForWebSignIn() {
   window.fetch = async (...args: Parameters<typeof fetch>) => {
     const res = await original(...args);
     if (needsWebSignIn(res) && window.location.pathname !== '/login') {
-      window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      const reason = res.headers.get('x-web-auth');
+      const q = new URLSearchParams({ next: window.location.pathname + window.location.search });
+      if (reason && reason !== 'required') q.set('error', reason);
+      window.location.assign(`/login?${q}`);
     }
     return res;
   };
@@ -248,6 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           <button onClick={() => window.location.reload()} className="pbtn pbtn--solid px-3 py-1 text-xs">Reload</button>
         </div>
       )}
+      {pathname !== '/login' && <OpenAccessBanner />}
       {!selfManaged && <SessionBanner />}
       {!selfManaged && <AccountBanner />}
       {children}

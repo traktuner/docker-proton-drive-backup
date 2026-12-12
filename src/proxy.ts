@@ -1,58 +1,68 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { COOKIE, SESSION_DAYS, checkBasicHeader, cookieOptions, isHttps, issueSession, sessionRemainingMs, webAuthState } from '@/server/web-auth';
+import { authConfig } from '@/server/auth-config';
+import { PUBLIC_PATHS, authenticate, csrfAllowed, type DenyReason } from '@/server/web-access';
+import { cookieOptions, isSecure, sessionCookieName } from '@/server/web-auth';
 
 /**
  * Runs in front of every page and API route (Node.js runtime).
+ * docs/design/oidc-login.md, "Request gate".
  *
- * 1. CSRF guard: reject state-changing API requests that a browser marks as
- *    cross-site (`Sec-Fetch-Site`), so a malicious page cannot POST to the app
- *    through the victim's browser. Works behind any reverse proxy; clients that do
- *    not send the header (curl, scripts) are allowed.
- * 2. Optional web password (src/server/web-auth.ts): when it is on, every request
- *    needs a valid session cookie or `Authorization: Basic`. Pages redirect to
- *    /login, API calls get 401 with `x-web-auth: required`. Open: the sign-in page
- *    and its API, and /api/health (the container healthcheck).
+ * 1. CSRF: every request that is not GET/HEAD/OPTIONS, on any path, must come from
+ *    this app's own pages (`Sec-Fetch-Site: same-origin`, or a matching `Origin`).
+ * 2. Exact public paths: the sign-in page, the sign-in/out endpoints and the
+ *    container healthcheck.
+ * 3. Everything else needs a valid server-side session (password or SSO, SSO
+ *    re-checked at the IdP every few minutes) or, with the password method,
+ *    `Authorization: Basic`. Pages redirect to /login, API calls get 401/503 with
+ *    `x-web-auth: <reason>`. A configuration error locks everything.
  */
-const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const PUBLIC = new Set(['/login', '/api/health', '/api/web-auth', '/api/web-auth/login']);
-const RENEW_BELOW_MS = (SESSION_DAYS / 2) * 86_400_000;
+const API_MESSAGES: Record<DenyReason, string> = {
+  required: 'Sign in to the web interface first.',
+  expired: 'The session has ended. Sign in again.',
+  revoked: 'The single sign-on session has ended. Sign in again.',
+  config: 'Sign-in is not configured correctly. The container log names the setting.',
+  idp_unreachable: 'The identity provider is not reachable.',
+};
 
-export function proxy(req: NextRequest) {
+export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  const isApi = pathname.startsWith('/api/');
+  const config = authConfig();
 
-  if (isApi && MUTATING.has(req.method) && req.headers.get('sec-fetch-site') === 'cross-site') {
-    return NextResponse.json({ error: 'cross-site request blocked' }, { status: 403 });
+  if (!csrfAllowed(req, config)) {
+    return NextResponse.json(
+      { error: 'Cross-site request blocked. If the app runs behind a reverse proxy, set PUBLIC_URL to the address used in the browser.' },
+      { status: 403 },
+    );
   }
+  if (PUBLIC_PATHS.has(pathname)) return NextResponse.next();
 
-  if (PUBLIC.has(pathname)) return NextResponse.next();
-  const state = webAuthState();
-  if (!state.enabled) return NextResponse.next();
+  const gate = await authenticate(req, config);
+  if (gate.kind !== 'deny') return NextResponse.next();
 
-  const remaining = sessionRemainingMs(req.cookies.get(COOKIE)?.value);
-  if (remaining > 0) {
-    const res = NextResponse.next();
-    // Sliding session: an app in regular use never signs its owner out.
-    if (remaining < RENEW_BELOW_MS) {
-      const s = issueSession();
-      if (s) res.cookies.set(COOKIE, s.token, cookieOptions(isHttps(req), s.expires));
-    }
-    return res;
+  const reason = gate.reason;
+  let res: NextResponse;
+  if (pathname.startsWith('/api/')) {
+    const status = reason === 'config' || reason === 'idp_unreachable' ? 503 : 401;
+    res = NextResponse.json({ error: API_MESSAGES[reason] }, { status, headers: { 'x-web-auth': reason } });
+  } else {
+    const q = new URLSearchParams();
+    if (reason !== 'required') q.set('error', reason);
+    const back = pathname + req.nextUrl.search;
+    if (back !== '/') q.set('next', back);
+    const qs = q.toString();
+    // Next needs an absolute Location here. With PUBLIC_URL (always set for SSO) it is
+    // built from PUBLIC_URL, never from Host / X-Forwarded-* headers; without it
+    // (password-only installs) from the request, as before.
+    const base = config.publicUrl ?? req.nextUrl.origin;
+    res = new NextResponse(null, { status: 307, headers: { location: new URL(`/login${qs ? `?${qs}` : ''}`, base).href, 'cache-control': 'no-store' } });
   }
-  if (checkBasicHeader(req.headers.get('authorization'))) return NextResponse.next();
-
-  if (isApi) {
-    return NextResponse.json({ error: 'Sign in to the web interface first.' }, { status: 401, headers: { 'x-web-auth': 'required' } });
-  }
-  const login = req.nextUrl.clone();
-  login.pathname = '/login';
-  login.search = '';
-  if (pathname !== '/') login.searchParams.set('next', pathname + req.nextUrl.search);
-  return NextResponse.redirect(login);
+  if (gate.clearCookie) res.cookies.set(sessionCookieName(isSecure(req, config)), '', cookieOptions(isSecure(req, config), 0));
+  return res;
 }
 
 export const config = {
   // Everything except build assets and the app icon (the sign-in page needs them).
-  matcher: ['/((?!_next/static|_next/image|icon.svg|favicon.ico|apple-icon).*)'],
+  // Anchored: only exactly these assets skip the gate.
+  matcher: ['/((?!_next/static/|icon\\.svg$|favicon\\.ico$).*)'],
 };

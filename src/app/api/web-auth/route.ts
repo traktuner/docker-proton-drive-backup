@@ -1,15 +1,12 @@
 import type { NextRequest } from 'next/server';
-import { COOKIE, MIN_PASSWORD_LENGTH, SESSION_DAYS, sessionRemainingMs, webAuthState } from '@/server/web-auth';
+import { authConfig } from '@/server/auth-config';
+import { currentSession } from '@/server/web-access';
+import { publicStatus } from '@/server/web-access-admin';
 
 export const dynamic = 'force-dynamic';
 
-/** Public: whether the web password is on and whether this browser is signed in. */
+/** Public: which sign-in methods are on and whether this browser is signed in. No settings details. */
 export async function GET(req: NextRequest) {
-  const state = webAuthState();
-  return Response.json({
-    ...state,
-    signedIn: state.enabled && sessionRemainingMs(req.cookies.get(COOKIE)?.value) > 0,
-    minLength: MIN_PASSWORD_LENGTH,
-    sessionDays: SESSION_DAYS,
-  });
+  const config = authConfig();
+  return Response.json(publicStatus(config, currentSession(req, config)), { headers: { 'cache-control': 'no-store' } });
 }

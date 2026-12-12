@@ -112,6 +112,16 @@ services:
       # If set here, it wins and cannot be changed in the UI.
       # - WEB_PASSWORD=change-me
 
+      # Single sign-on (OpenID Connect, e.g. Keycloak), optional. Any of these set
+      # here makes Settings → Security read-only. Steps: README → Web access.
+      # - PUBLIC_URL=https://backup.example.com
+      # - AUTH_METHODS=oidc                  # or password,oidc (needs WEB_PASSWORD)
+      # - OIDC_ISSUER=https://sso.example.com/realms/home
+      # - OIDC_CLIENT_ID=proton-drive-backup
+      # - OIDC_CLIENT_SECRET_FILE=/run/secrets/pdb_oidc_secret
+      # - OIDC_AUTHZ=idp                     # idp: Keycloak decides; claims: + groups/roles below
+      # - OIDC_ALLOWED_GROUPS=/backup-admins
+
       # Repo used for the in-app "container update available?" check. Override if
       # you run a fork.
       # - GITHUB_REPO=traktuner/docker-proton-drive-backup

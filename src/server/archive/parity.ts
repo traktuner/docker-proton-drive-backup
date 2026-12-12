@@ -568,6 +568,9 @@ async function rebuildNow(setId: string, repo: DriveRepo, f: RepoFile, keepAt?: 
           rebuiltTarget = true;
           continue;
         }
+        // Another member that is damaged but still on Drive: its own repair item
+        // replaces it (an upload here would adopt the damaged copy by name).
+        if (mem.pack !== f.name && before.nodeUid && before.state === 'check') continue;
         await repo.upload('data', mem.pack, out, mem.length);
         if (before.state === 'retired') repoCatalog.setState(setId, 'data', mem.pack, 'retired');
         if (mem.pack === f.name) rebuiltTarget = true;

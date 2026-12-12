@@ -11,7 +11,7 @@ import { versions } from '@/server/archive/versions';
 import { setDirs } from '@/server/archive/paths';
 import { prepareDraft, createFromDraft, importExisting, removeLocalState } from '@/server/archive/create';
 import { runArchive, setArchiveDepsForTests, recoveryFileFor, startArchiveRun, stopArchiveRun, archiveQueueState, rearmQueued, archiveRunning, stopAllArchiveRuns } from '@/server/archive/runner';
-import { maintenanceDue } from '@/server/archive/view';
+import { maintenanceDue, backupDue } from '@/server/archive/view';
 import { startRestore, dumpPath } from '@/server/archive/restore';
 import { DriveRepo } from '@/server/archive/drive-repo';
 import { RestAdapter } from '@/server/archive/rest';
@@ -336,16 +336,68 @@ describeRestic('Review fixes', () => {
     expect(versions.count(set.id)).toBe(1);
   }, 180_000);
 
-  it('repair never deletes a damaged block it cannot rebuild', async () => {
-    const set = await newSet({ protection: 'off' });
+  for (const step of ['reupload', 'forget'] as const) {
+    it(`a damaged block that cannot be rebuilt stays until the user picks a step; "${step}" then finishes the repair`, async () => {
+      const set = await newSet({ protection: 'off' });
+      await runArchive(set.id, 'backup');
+      const victim = repoCatalog.list(set.id, 'data').sort((a, b) => b.size - a.size)[0];
+      drive.corrupt.add(drive.nodes.get(victim.nodeUid!)!.name);
+      await runArchive(set.id, 'verify');
+      expect(repoCatalog.get(set.id, 'data', victim.name)!.state).toBe('check');
+      await runArchive(set.id, 'repair');
+      expect(archiveSets.get(set.id)!.state).toBe('needs-repair');
+      expect(drive.nodes.has(victim.nodeUid!) && !drive.nodes.get(victim.nodeUid!)!.trashed).toBe(true); // never deleted without a good copy
+      await runArchive(set.id, 'repair', { step });
+      let s = archiveSets.get(set.id)!;
+      expect(s.lastStatus, s.lastMessage!).toBe('success');
+      expect(s.state).toBe('healthy');
+      expect(repoCatalog.get(set.id, 'data', victim.name)).toBeNull();
+      expect(!drive.nodes.has(victim.nodeUid!) || drive.nodes.get(victim.nodeUid!)!.trashed).toBe(true);
+      // The repair holds: a new backup and a full verify find nothing.
+      writeTree(src, { 'after.txt': step });
+      await runArchive(set.id, 'backup');
+      expect(archiveSets.get(set.id)!.state).toBe('healthy');
+      await runArchive(set.id, 'verify');
+      s = archiveSets.get(set.id)!;
+      expect(s.lastStatus, s.lastMessage!).toBe('success');
+      expect(s.state).toBe('healthy');
+    }, 180_000);
+  }
+
+  it('a rebuilt block whose upload failed is used again by the next repair', async () => {
+    const set = await newSet({ protection: 'standard' });
     await runArchive(set.id, 'backup');
     const victim = repoCatalog.list(set.id, 'data').sort((a, b) => b.size - a.size)[0];
     drive.corrupt.add(drive.nodes.get(victim.nodeUid!)!.name);
     await runArchive(set.id, 'verify');
-    expect(repoCatalog.get(set.id, 'data', victim.name)!.state).toBe('check');
+    drive.faults.push({ op: 'uploadNew', code: 'QUOTA', times: 1, match: (name) => name === victim.name });
     await runArchive(set.id, 'repair');
-    expect(archiveSets.get(set.id)!.state).toBe('needs-repair');
-    expect(drive.nodes.has(victim.nodeUid!) && !drive.nodes.get(victim.nodeUid!)!.trashed).toBe(true); // still on Drive
+    expect(archiveSets.get(set.id)!.lastStatus).toBe('error');
+    expect(fs.existsSync(path.join(setDirs(set.id).spool, `rebuilt-${victim.name}`))).toBe(true); // kept, verified
+    drive.corrupt.clear(); // the fake corrupts by name; the rebuilt copy is good
+    await runArchive(set.id, 'repair');
+    const s = archiveSets.get(set.id)!;
+    expect(s.lastStatus, s.lastMessage!).toBe('success');
+    expect(s.state).toBe('healthy');
+    expect(fs.existsSync(path.join(setDirs(set.id).spool, `rebuilt-${victim.name}`))).toBe(false);
+  }, 180_000);
+
+  it('a queued backup stopped before it started ends its pending retry', async () => {
+    const a = await newSet();
+    const b = await newSet({ name: `Fx${n}-r`, schedule: 'daily', scheduleHour: 3 });
+    archiveSets.setRetry(b.id, 1, Date.now() - 1000);
+    archiveSets.setState(b.id, 'waiting');
+    drive.uploadDelayMs = 100;
+    expect(startArchiveRun(a.id, 'backup')).toBe(true);
+    for (let i = 0; i < 200 && !archiveRunning(a.id); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(startArchiveRun(b.id, 'backup', { retry: true })).toBe(true);
+    expect(stopArchiveRun(b.id)).toBe(true);
+    for (let i = 0; i < 600 && (isBackupSetBusy(a.id) || isBackupSetBusy(b.id)); i++) await new Promise((r) => setTimeout(r, 50));
+    drive.uploadDelayMs = 0;
+    const sb = archiveSets.get(b.id)!;
+    expect(sb.retryAt).toBeNull();
+    expect(sb.state).not.toBe('waiting');
+    expect(backupDue(sb, new Date())).toBe(false);
   }, 120_000);
 
   it('maintenance never deletes a data block the catalog does not know (older /data, another installation)', async () => {

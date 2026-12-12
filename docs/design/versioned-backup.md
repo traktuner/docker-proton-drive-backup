@@ -426,7 +426,8 @@ the version stays whole (file and copy) until restic deletes it again. So Drive
 never holds a copy of a version restic deleted, and a cold start (catalog rebuilt
 from Drive, then copies without an original put back) cannot bring a forgotten
 version back. A crash between the two deletes leaves a version without its copy,
-which only loses that extra copy.
+which only loses that extra copy; the same holds when the copy's delete works and
+the version's own delete then fails.
 
 **Addition (unknown blocks):** an upload can reach Drive while the app stops
 before it records the block, so restic never learns of it. The weekly maintenance
@@ -473,7 +474,10 @@ While a repair is open, retention and clean-up are blocked.
 A block that verify called damaged and that reads back damaged again is rebuilt
 from parity into a local file first, checked against its name, and only then
 replaces the damaged copy on Drive. Without a good rebuilt copy the damaged block
-stays: restic may still read the undamaged parts, and the reupload step decides.
+stays: restic may still read the undamaged parts. The user's next step decides:
+"upload again" and "forget" both take such blocks like lost ones (hidden from
+restic, index rebuilt) and delete them from Drive once the step worked. A rebuilt
+copy whose upload failed is kept in the spool and used by the next repair.
 
 A run, a restore or a download that finds a block missing on Drive (after the
 chain above), or that Proton reports as damaged on a whole-block read, marks it

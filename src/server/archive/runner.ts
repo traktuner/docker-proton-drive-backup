@@ -550,6 +550,8 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
         log(`clean-up of retired data blocks deferred: ${(e as Error).message}`);
       }
       st.diag.set(id, { ...(st.diag.get(id) ?? { exitCodes: [], stderr: '' }), adapter: { ...s.adapter.stats, repo: s.repo.counters } });
+      // "1 data block was in the Drive trash and has been restored automatically." (§12.6)
+      archiveSets.mergeStats(id, { restoredFromTrash: s.repo.counters.restoredFromTrash + s.repo.counters.movedBack });
       await s.close();
     }
     const reqAfter = await deps()

@@ -2,7 +2,7 @@
 
 import type { UploadConfig } from '@/server/upload-config';
 import { useCallback, useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
+import Modal from './Modal';
 import { formatBytes } from '@/lib/format';
 import WebPassword from './WebPassword';
 import { TEXT_SIZES, TEXT_SIZE_KEY, DEFAULT_TEXT_SIZE, applyTextSize, type TextSize } from '@/lib/text-size';
@@ -128,8 +128,6 @@ export default function Settings() {
   };
   const [tab, setTab] = useState<TabId>('backup');
   const [open, setOpen] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const [mounted, setMounted] = useState(false);
   const [info, setInfo] = useState<Info | null>(null);
   const [updates, setUpdates] = useState<Updates | null>(null);
   const [checking, setChecking] = useState(false);
@@ -175,7 +173,6 @@ export default function Settings() {
       });
   };
 
-  useEffect(() => setMounted(true), []);
 
   const loadSettings = useCallback(() => {
     fetch('/api/settings')
@@ -191,30 +188,6 @@ export default function Settings() {
   // Prefetch on mount (the first open renders at full size), refresh on every open.
   useEffect(loadSettings, [loadSettings]);
 
-  // Animate the exit (Proton dialog scale-out) before unmounting. We unmount on
-  // the dialog's animationend (see onAnimationEnd below) rather than a fixed
-  // timer: on slower mobile devices a 200ms timer can fire before the animation
-  // is even applied, so the close looked instant. A longer timer is a fallback in
-  // case animationend never fires.
-  const finishClose = useCallback(() => {
-    setOpen(false);
-    setClosing(false);
-  }, []);
-  const requestClose = useCallback(() => {
-    setClosing(true);
-    setTimeout(finishClose, 400);
-  }, [finishClose]);
-
-  // Lock background scroll while the modal is open.
-  useEffect(() => {
-    if (!open) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prev;
-    };
-  }, [open]);
-
   const checkUpdates = useCallback(() => {
     setChecking(true);
     setUpdates(null);
@@ -225,14 +198,12 @@ export default function Settings() {
       .finally(() => setChecking(false));
   }, []);
 
+  // Refresh on every open; Escape, focus and scroll lock are the shared Modal's.
   useEffect(() => {
     if (!open) return;
     loadSettings();
     checkUpdates();
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && requestClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, loadSettings, checkUpdates, requestClose]);
+  }, [open, loadSettings, checkUpdates]);
 
   const logout = async () => {
     if (
@@ -261,36 +232,7 @@ export default function Settings() {
         <Gear />
       </button>
 
-      {mounted &&
-        open &&
-        createPortal(
-          <div
-            className={`proton-modal ${closing ? 'proton-modal--out' : ''} fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto p-4 sm:items-center`}
-            style={{ background: 'var(--backdrop-norm)', backdropFilter: 'blur(0.5rem)', WebkitBackdropFilter: 'blur(0.5rem)' }}
-            onClick={requestClose}
-          >
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="settings-title"
-              className={`proton-dialog ${closing ? 'proton-dialog--out' : ''} my-auto flex h-[min(42rem,calc(100dvh-2rem))] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[color:var(--border)] bg-[color:var(--panel)] text-[color:var(--text)]`}
-              style={{ boxShadow: 'var(--shadow-lifted)' }}
-              onAnimationEnd={(e) => {
-                // Matches both the normal scale-out and the reduce-motion fade-out.
-                if (closing && e.animationName.endsWith('-out')) finishClose();
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
-                <h2 id="settings-title" className="text-base font-semibold">Settings</h2>
-                <button
-                  onClick={requestClose}
-                  aria-label="Close settings"
-                  className="pbtn pbtn--ghost p-1.5 text-[color:var(--muted)] hover:text-[color:var(--text)]"
-                >
-                  ✕
-                </button>
-              </div>
+      <Modal open={open} onClose={() => setOpen(false)} id="settings" title="Settings" width="max-w-3xl" tall bodyClass="flex min-h-0 flex-1 flex-col overflow-hidden">
               {/* Tabs: a row on phones, a side list from tablet width up. The dialog keeps
                   one height so switching tabs never makes it jump. */}
               <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -610,10 +552,7 @@ export default function Settings() {
                   )}
                 </div>
               </div>
-            </div>
-          </div>,
-          document.body,
-        )}
+      </Modal>
     </>
   );
 }

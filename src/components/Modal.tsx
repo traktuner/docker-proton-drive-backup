@@ -27,11 +27,26 @@ export interface ModalProps {
   tall?: boolean;
   /** Clicking the backdrop closes (default true). */
   backdropCloses?: boolean;
+  /** Classes of the body (default: padded, scrolling). */
+  bodyClass?: string;
 }
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export default function Modal({ open, onClose, title, id, children, footer, initialFocus, returnFocus, width = 'max-w-lg', tall = false, backdropCloses = true }: ModalProps) {
+export default function Modal({
+  open,
+  onClose,
+  title,
+  id,
+  children,
+  footer,
+  initialFocus,
+  returnFocus,
+  width = 'max-w-lg',
+  tall = false,
+  backdropCloses = true,
+  bodyClass = 'min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5',
+}: ModalProps) {
   const [mounted, setMounted] = useState(false);
   const [shown, setShown] = useState(open);
   const [closing, setClosing] = useState(false);
@@ -139,7 +154,7 @@ export default function Modal({ open, onClose, title, id, children, footer, init
             ✕
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">{children}</div>
+        <div className={bodyClass}>{children}</div>
         {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/[0.07] px-4 py-3 sm:px-5">{footer}</div>}
       </div>
     </div>,

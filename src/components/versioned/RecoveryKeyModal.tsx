@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import Modal from '../Modal';
 
 /**
@@ -29,9 +29,15 @@ export default function RecoveryKeyModal({
   busy: boolean;
   returnFocus?: RefObject<HTMLElement | null>;
 }) {
-  const field = useRef<HTMLInputElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
   const [saved, setSaved] = useState(false);
   const [copied, setCopied] = useState<'yes' | 'manual' | null>(null);
+  // The key is selected when the dialog opens (focus starts in the field).
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => field.current === document.activeElement && field.current?.select(), 60);
+    return () => clearTimeout(t);
+  }, [open]);
 
   const copy = async () => {
     try {
@@ -71,13 +77,14 @@ export default function RecoveryKeyModal({
           <label htmlFor="recovery-key-field" className="block text-xs font-medium uppercase tracking-wide text-[color:var(--muted)]">
             Recovery key
           </label>
-          <input
+          <textarea
             id="recovery-key-field"
             ref={field}
             readOnly
+            rows={2}
             value={recoveryKey}
             onFocus={(e) => e.currentTarget.select()}
-            className="w-full pfield px-3 py-2 font-mono text-[0.8125rem] tracking-wide"
+            className="w-full resize-none pfield px-3 py-2 font-mono text-[0.875rem] leading-relaxed tracking-wide"
             spellCheck={false}
           />
           <div className="flex flex-wrap gap-2">

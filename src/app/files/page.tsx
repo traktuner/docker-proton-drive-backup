@@ -113,6 +113,11 @@ export default function FilesPage() {
   const [retention, setRetention] = useState<Retention>({ preset: 'recommended' });
   const [protection, setProtection] = useState<Protection>('standard');
   const [keyDraft, setKeyDraft] = useState<{ draftId: string; key: string } | null>(null);
+  // Kept after closing so the dialog can animate out and return the focus.
+  const [lastDraft, setLastDraft] = useState<{ draftId: string; key: string } | null>(null);
+  useEffect(() => {
+    if (keyDraft) setLastDraft(keyDraft);
+  }, [keyDraft]);
   const [keyOnDrive, setKeyOnDrive] = useState(true);
   const [importOpen, setImportOpen] = useState(false);
   const createBtn = useRef<HTMLButtonElement>(null);
@@ -851,11 +856,12 @@ export default function FilesPage() {
             <button ref={createBtn} onClick={createSet} disabled={creating} className="pbtn pbtn--solid w-full px-4 py-2.5 text-sm">
               {creating ? 'Creating…' : 'Create backup set'}
             </button>
-            {keyDraft && (
+            {lastDraft && (
               <RecoveryKeyModal
+                key={lastDraft.draftId}
                 open={!!keyDraft}
-                recoveryKey={keyDraft.key}
-                fileUrl={`/api/versioned-sets/draft/${keyDraft.draftId}/recovery-file?name=${encodeURIComponent(name.trim())}&target=${encodeURIComponent(targetPath)}`}
+                recoveryKey={lastDraft.key}
+                fileUrl={`/api/versioned-sets/draft/${lastDraft.draftId}/recovery-file?name=${encodeURIComponent(name.trim())}&target=${encodeURIComponent(targetPath)}`}
                 keyOnDrive={keyOnDrive}
                 onKeyOnDrive={setKeyOnDrive}
                 onCancel={() => setKeyDraft(null)}

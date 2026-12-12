@@ -666,10 +666,12 @@ async function work(l: Live) {
       slots: { active: 0, waiting: [] },
       listed: () => wake(),
       dropped: new Map(),
-      startClaims: claimCount(relatedSets(job.setId)),
+      relatedEver: new Set(relatedSets(job.setId)),
+      startClaims: 0,
       valid: new Map(),
       parents: new Map(),
     };
+    ctx.startClaims = claimCount([...ctx.relatedEver]);
     // A pool of folders: a new one starts as soon as one ends (a subfolder is
     // pending as soon as its parent's listing is committed). The first failure
     // stops everything (siblings via the abort); all folders in work end before
@@ -713,11 +715,17 @@ async function work(l: Live) {
     if (ctx.set.folderUid) {
       // The set's folder may have gone to the trash after its own row was done.
       const root = await retry(ctx, () => session!.node(ctx.set.folderUid!, signal)).catch((e) => {
-        if (e instanceof DriveError && e.code === 'NOT_FOUND') throw new FolderTrashed();
+        if (e instanceof DriveError && e.code === 'NOT_FOUND') {
+          checkSet(ctx);
+          throw new FolderTrashed();
+        }
         throw e;
       });
       session.release([root]);
-      if (root.trashed) throw new FolderTrashed();
+      if (root.trashed) {
+        checkSet(ctx);
+        throw new FolderTrashed();
+      }
       checkSet(ctx); // the set may have been edited while that read waited
     }
     // Complete only if the walk really covered the set: the folder table must hold
@@ -740,6 +748,7 @@ async function work(l: Live) {
     if (why === 'shutdown') return; // the job stays for the next start
     if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') return; // continues after the next sign-in
     if (e instanceof FolderTrashed) return finish(job, { error: "The set's folder on Drive is in the trash or gone. Restore it or run the set, then check again." });
+    if (e instanceof RootUnreachable) return finish(job, { error: `Proton could not read the set's folder on Drive (${e.message}). Check again later.` });
     if (e instanceof SetChanged) return finish(job, { error: 'The set was changed during the check (its folder on Drive or its target). Start the check again.' });
     if (e instanceof Stopped) return finish(job, { error: 'The check stopped unexpectedly. Start it again.' });
     finish(job, { error: e instanceof Error ? e.message : String(e) });
@@ -762,6 +771,8 @@ interface Ctx {
   listed: () => void;
   /** How often an item's result was dropped because a run of a related set crossed it. */
   dropped: Map<string, number>;
+  /** Every set that was related at some point of this worker (never shrinks, so claim sums only grow). */
+  relatedEver: Set<string>;
   /** Claims of the related sets when this worker started: a difference means a run crossed the check. */
   startClaims: number;
   /** Folder nodes found not trashed, with the claim count at the time (valid until the next run). */
@@ -793,6 +804,8 @@ function relatedSets(setId: string): string[] {
 class StaleFolder extends Error {}
 /** The set's own folder is in the Drive trash. */
 class FolderTrashed extends Error {}
+/** The set's own folder cannot be read (after the outage retries): the check ends instead of writing off folder by folder. */
+class RootUnreachable extends Error {}
 
 const parentRel = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
 /** The node of the folder row's parent row (where the folder was listed). */
@@ -832,6 +845,9 @@ async function relocate(ctx: Ctx, rel: string, oldUid: string, claims: number): 
 
 const baseName = (rel: string) => rel.slice(rel.lastIndexOf('/') + 1);
 
+/** The row is still being walked under this node (not started over, not closed). */
+const owns = (setId: string, rel: string, uid: string) =>
+  !!getDb().prepare("SELECT 1 FROM drive_check_folders WHERE set_id = ? AND rel = ? AND node_uid = ? AND state != 'done'").get(setId, rel, uid);
 const holds = (setId: string, rel: string, uid: string) =>
   !!getDb().prepare('SELECT 1 FROM drive_check_folders WHERE set_id = ? AND rel = ? AND node_uid = ?').get(setId, rel, uid);
 
@@ -845,7 +861,7 @@ function restartRow(ctx: Ctx, rel: string, oldUid: string, uid: string | null, f
   const db = getDb();
   const job = ctx.l.job;
   return tx(() => {
-    if (!holds(job.setId, by.rel, by.node_uid) || !holds(job.setId, rel, oldUid)) return false;
+    if (!owns(job.setId, by.rel, by.node_uid) || !holds(job.setId, rel, oldUid)) return false;
     db.prepare('DELETE FROM drive_check_folders WHERE set_id = ? AND rel >= ? AND rel < ?').run(job.setId, `${rel}/`, `${rel}0`);
     if (uid) db.prepare("UPDATE drive_check_folders SET node_uid = ?, state = 'pending', after = NULL WHERE set_id = ? AND rel = ?").run(uid, job.setId, rel);
     else {
@@ -879,8 +895,10 @@ async function ancestorsLive(ctx: Ctx, f: Folder, claims: number): Promise<boole
       if (!ctx.gone()) db.prepare('DELETE FROM drive_check_folders WHERE set_id = ? AND rel = ? AND node_uid = ?').run(job.setId, f.rel, f.node_uid);
       return false;
     }
-    if (ctx.valid.get(row.node_uid) !== claims) {
+    const key = `${row.node_uid}@${rel}`; // a node is checked at its place: a moved one is valid only where it is now
+    if (ctx.valid.get(key) !== claims) {
       let stale = false;
+      let unreadable = false;
       try {
         const n = await retry(ctx, () => ctx.s.node(row.node_uid, signal));
         ctx.s.release([n]);
@@ -890,16 +908,23 @@ async function ancestorsLive(ctx: Ctx, f: Folder, claims: number): Promise<boole
           (rel !== '' && n.parentUid != null && n.parentUid !== (parentNode(job.setId, rel) ?? n.parentUid));
       } catch (e) {
         if (e instanceof Stopped || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
-        if (rel === '' && !(e instanceof DriveError && e.code === 'NOT_FOUND')) throw e; // unreachable, not gone
-        stale = true; // gone
+        const gone = e instanceof DriveError && e.code === 'NOT_FOUND';
+        if (rel === '' && !gone) throw new RootUnreachable(e instanceof Error ? e.message : String(e)); // unreachable, not gone
+        stale = true;
+        unreadable = !gone; // it exists but cannot be read: whatever is below is unchecked
       }
       if (stale) {
-        if (rel === '') throw new FolderTrashed();
+        if (rel === '') {
+          checkSet(ctx); // a retargeted set is "changed", not "in the trash"
+          throw new FolderTrashed();
+        }
         const uid = await relocate(ctx, rel, row.node_uid, claims);
-        restartRow(ctx, rel, row.node_uid, uid, !uid && inRecord(ctx.set.id, ctx.set.sub, rel), f);
+        // Not found, but a run started meanwhile (it may have created it again): decide after that run; this walk is picked up again.
+        if (!uid && claimCount([...ctx.relatedEver]) !== claims) return false;
+        restartRow(ctx, rel, row.node_uid, uid, unreadable || (!uid && inRecord(ctx.set.id, ctx.set.sub, rel)), f);
         return false;
       }
-      ctx.valid.set(row.node_uid, claims);
+      ctx.valid.set(key, claims);
     }
     if (rel === '') return true;
   }
@@ -1038,7 +1063,9 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
   // A run (or edit) of this set, or of a set nested with it (looked up now: sets
   // change), that starts after the listing may change the folder: then it is
   // listed again (from its checkpoint).
-  const related = relatedSets(job.setId);
+  // Sets that stop being related (deleted, retargeted) stay counted, so the sum only grows.
+  for (const id of relatedSets(job.setId)) ctx.relatedEver.add(id);
+  const related = [...ctx.relatedEver];
   let epoch = claimCount(related);
   const changed = () => claimCount(related) !== epoch;
   let node: CheckNode | null = null;
@@ -1049,7 +1076,10 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       return s.node(f.node_uid, l.ctrl.signal);
     }));
     if (f.rel === '') {
-      if (n.trashed) throw new FolderTrashed();
+      if (n.trashed) {
+        checkSet(ctx);
+        throw new FolderTrashed();
+      }
     } else if (n.trashed || (n.name != null && n.name !== baseName(f.rel)) || (n.parentUid != null && n.parentUid !== (parentNode(job.setId, f.rel) ?? n.parentUid)))
       throw new StaleFolder();
     else if ((job.resumed || claimCount(related) !== ctx.startClaims) && !(await ancestorsLive(ctx, f, claimCount(related)))) {
@@ -1060,17 +1090,25 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
     kids = await retry(ctx, () => s.children(n, l.ctrl.signal));
   } catch (err) {
     let e = err;
+    let stale = false;
     if (node) s.release([node]);
-    if (e instanceof Stopped || e instanceof FolderTrashed || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
+    if (e instanceof Stopped || e instanceof FolderTrashed || e instanceof RootUnreachable || e instanceof SetChanged || (e instanceof DriveError && e.code === 'UNAUTHENTICATED'))
+      throw e;
     if (e instanceof StaleFolder) {
-      // Trashed or moved by a run since the parent listed it: look for the folder under its name again.
-      const uid = relocated ? null : await relocate(ctx, f.rel, f.node_uid, claimCount(related));
+      // Trashed or moved by a run since the parent listed it. An ancestor may have been replaced
+      // too: then that one starts over (and this row with it). Else look for the folder under its name again.
+      const at = claimCount(related);
+      if (!relocated && (job.resumed || at !== ctx.startClaims) && !(await ancestorsLive(ctx, f, at))) return;
+      const uid = relocated ? null : await relocate(ctx, f.rel, f.node_uid, at);
       if (uid && !ctx.gone()) {
         // Another folder now: everything below it and its checkpoint start over (unless another walk did it already).
         if (!restartRow(ctx, f.rel, f.node_uid, uid, false, f)) return;
         return folder(ctx, { ...f, node_uid: uid, state: 'pending', after: null }, true);
       }
+      // A run that started during these reads may have changed the folder or its parents: decide after it (the row is picked up again).
+      if (claimCount(related) !== at) return;
       e = new DriveError('NOT_FOUND', 'moved or trashed since it was listed');
+      stale = true;
     }
     // Gone since it was listed and no longer in the record: a backup removed it, nothing to report.
     // Otherwise (gone although expected, or unreachable for hours) it counts as one item Proton could not give us.
@@ -1079,7 +1117,10 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
     if (!removed) tally(t, [{ type: 'sdk_error', name: f.rel || ctx.set.sub }], { ...f, rel: '' });
     if (ctx.gone()) return;
     tx(() => {
-      if (!db.prepare("UPDATE drive_check_folders SET state = 'done' WHERE set_id = ? AND rel = ? AND node_uid = ?").run(job.setId, f.rel, f.node_uid).changes) return;
+      if (!db.prepare("UPDATE drive_check_folders SET state = 'done' WHERE set_id = ? AND rel = ? AND node_uid = ? AND state != 'done'").run(job.setId, f.rel, f.node_uid).changes)
+        return;
+      // Moved away or trashed: what was listed below it is not walked (it is no longer under this path).
+      if (stale) db.prepare('DELETE FROM drive_check_folders WHERE set_id = ? AND rel >= ? AND rel < ?').run(job.setId, `${f.rel}/`, `${f.rel}0`);
       merge(job, t);
       ctx.save();
     });
@@ -1097,11 +1138,26 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       const ins = db.prepare(
         "INSERT INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?) ON CONFLICT (set_id, rel) DO UPDATE SET node_uid = excluded.node_uid, expected = excluded.expected, split = excluded.split WHERE state = 'pending'",
       );
+      const cur = db.prepare('SELECT node_uid, state FROM drive_check_folders WHERE set_id = ? AND rel = ?');
       for (const c of kids) {
         if (!c.folder) continue;
         const part = c.name != null && / · part \d+$/.test(c.name);
         const known = !!(expected && c.name != null && byName.get(c.name)?.children && !part);
-        ins.run(job.setId, childRel(f, c), c.uid, known ? 1 : 0, part || ctx.split.has(c.uid) ? 1 : 0);
+        const rel = childRel(f, c);
+        const row = cur.get(job.setId, rel) as { node_uid: string; state: string } | undefined;
+        if (row && row.node_uid !== c.uid && row.state !== 'pending') {
+          // Replaced by a run after it was walked (or while): the new folder is walked from the start.
+          db.prepare('DELETE FROM drive_check_folders WHERE set_id = ? AND rel >= ? AND rel < ?').run(job.setId, `${rel}/`, `${rel}0`);
+          db.prepare("UPDATE drive_check_folders SET node_uid = ?, state = 'pending', after = NULL, expected = ?, split = ? WHERE set_id = ? AND rel = ?").run(
+            c.uid,
+            known ? 1 : 0,
+            part || ctx.split.has(c.uid) ? 1 : 0,
+            job.setId,
+            rel,
+          );
+          continue;
+        }
+        ins.run(job.setId, rel, c.uid, known ? 1 : 0, part || ctx.split.has(c.uid) ? 1 : 0);
       }
     };
 
@@ -1127,7 +1183,10 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       }
       const owned = tx(() => {
         // The row may have started over under another node meanwhile: then this listing does not count.
-        if (!db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ? AND node_uid = ?").run(job.setId, f.rel, f.node_uid).changes) return false;
+        if (
+          !db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ? AND node_uid = ? AND state != 'done'").run(job.setId, f.rel, f.node_uid).changes
+        )
+          return false;
         addSubfolders();
         merge(job, t);
         job.checked += checked;
@@ -1143,7 +1202,7 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       }
       // Listed before (restart, or again after a backup): a subfolder that is new since then is walked too.
       // Its structure was compared with the first listing; that is not repeated.
-      if (!tx(() => holds(job.setId, f.rel, f.node_uid) && (addSubfolders(), true))) return; // another walk owns it now
+      if (!tx(() => owns(job.setId, f.rel, f.node_uid) && (addSubfolders(), true))) return; // another walk owns it now (or closed it)
       ctx.listed();
     }
 
@@ -1167,7 +1226,7 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       tx(() => {
         if (
           !db
-            .prepare('UPDATE drive_check_folders SET after = ?, state = ? WHERE set_id = ? AND rel = ? AND node_uid = ?')
+            .prepare("UPDATE drive_check_folders SET after = ?, state = ? WHERE set_id = ? AND rel = ? AND node_uid = ? AND state != 'done'")
             .run(after, finished ? 'done' : 'listed', job.setId, f.rel, f.node_uid).changes
         ) {
           lost = true; // the row started over under another node: this walk stops

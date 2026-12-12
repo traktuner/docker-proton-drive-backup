@@ -59,15 +59,26 @@ export default function Modal({ open, onClose, title, id, children, footer, init
     if (target && document.contains(target)) target.focus();
   }, [returnFocus]);
 
-  // Initial focus once the dialog is in the DOM.
+  // Initial focus once the dialog is in the DOM (the portal renders after mount).
   useEffect(() => {
-    if (!shown || closing) return;
+    if (!mounted || !shown || closing) return;
     const t = setTimeout(() => {
       const el = initialFocus?.current ?? dialog.current?.querySelector<HTMLElement>(FOCUSABLE);
       el?.focus();
     }, 0);
     return () => clearTimeout(t);
-  }, [shown, closing, initialFocus]);
+  }, [mounted, shown, closing, initialFocus]);
+
+  // Unmounted while open (the parent dropped it): still give the focus back.
+  const returnRef = useRef(returnFocus);
+  returnRef.current = returnFocus;
+  useEffect(
+    () => () => {
+      const target = returnRef.current?.current ?? before.current;
+      if (target && document.contains(target) && !document.activeElement?.closest?.('[role=dialog]')) setTimeout(() => target.focus(), 0);
+    },
+    [],
+  );
 
   // Scroll lock.
   useEffect(() => {

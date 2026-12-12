@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { load as rawLoad, save, op, child, add, withLock } from './state.mjs';
+import { load as rawLoad, save, op, child, add, withLock, DIR } from './state.mjs';
 const load = () => withLock(rawLoad);
 
 class DriveError extends Error {
@@ -55,12 +55,38 @@ export async function createRuntime(opts) {
   // Every mutation is one synchronous read-modify-write under the state lock, so
   // concurrent uploads of this process (and nothing else) can never lose updates.
   const mutate = (fn) => withLock(() => { const st = rawLoad(); const out = fn(st); save(st); return out; });
+  // Content is kept next to the state (Versioned sets read it back); file-mode
+  // tests only look at the metadata.
+  const BLOBS = path.join(DIR, 'blobs');
+  const blobOf = (uid, rev) => path.join(BLOBS, `${uid}.${rev}`);
   const putRevision = (n, f, o) => {
     const buf = fs.readFileSync(f.abs);
     o.onProgress?.(buf.length);
     const sha1 = createHash('sha1').update(buf).digest('hex');
     n.revisions.push({ size: buf.length, mtimeMs: Math.round(f.mtimeMs), sha1 });
+    fs.mkdirSync(BLOBS, { recursive: true });
+    fs.writeFileSync(blobOf(n.uid, n.revisions.length), buf);
     return { nodeUid: n.uid, revisionUid: `${n.uid}:${n.revisions.length}`, sha1 };
+  };
+  const content = (uid) => {
+    const n = load().nodes[uid];
+    if (!n || n.kind !== 'file' || !n.revisions.length) throw new DriveError('NOT_FOUND', 'not found');
+    try {
+      return fs.readFileSync(blobOf(uid, n.revisions.length));
+    } catch {
+      throw new DriveError('NOT_FOUND', 'no content');
+    }
+  };
+  const nodeOp = (kind, fn) => async (uids, ...rest) => {
+    need();
+    return mutate((st) =>
+      uids.map((uid) => {
+        const n = st.nodes[uid];
+        if (!n) return { uid, ok: false, error: 'not found', code: 'NOT_FOUND' };
+        op('sdk', kind, { uid, name: n.name });
+        return fn(st, n, ...rest) ?? { uid, ok: true };
+      }),
+    );
   };
 
   const drive = {
@@ -123,6 +149,34 @@ export async function createRuntime(opts) {
           return { uid, ok: true };
         }),
       );
+    },
+    deleteNodes: nodeOp('delete', (st, n) => {
+      if (!n.trashed) return { uid: n.uid, ok: false, error: 'not in trash', code: 'UNKNOWN' };
+      const drop = (uid) => {
+        for (const c of Object.values(st.nodes)) if (c.parentUid === uid) drop(c.uid);
+        const x = st.nodes[uid];
+        for (let i = 1; i <= (x?.revisions.length ?? 0); i++) fs.rmSync(blobOf(uid, i), { force: true });
+        delete st.nodes[uid];
+      };
+      drop(n.uid);
+    }),
+    restoreNodes: nodeOp('restore', (st, n) => {
+      n.trashed = false;
+    }),
+    moveNodes: nodeOp('move', (st, n, parentUid) => {
+      n.parentUid = parentUid;
+    }),
+    async readRange(uid, offset, length) {
+      need();
+      op('sdk', 'readRange', { uid });
+      return new Uint8Array(content(uid).subarray(offset, offset + length));
+    },
+    async downloadNode(uid, write) {
+      need();
+      op('sdk', 'downloadNode', { uid });
+      const buf = content(uid);
+      for (let i = 0; i < buf.length; i += 4 << 20) await write(new Uint8Array(buf.subarray(i, i + (4 << 20))));
+      return buf.length;
     },
     async rename(uid, name) {
       need();

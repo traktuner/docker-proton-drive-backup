@@ -11,6 +11,7 @@ import { useAuth } from './AuthProvider';
 import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER, pad } from '@/lib/schedule';
 import VersionedRow from './versioned/VersionedRow';
+import DriveCheck from './DriveCheck';
 import type { VersionedSet } from './versioned/types';
 
 /** A set as GET /api/backup-sets returns it: the stored set plus live status. */
@@ -255,6 +256,7 @@ export default function BackupSets({
   };
   // Restore test: download a sample of backed-up files and compare them with the originals.
   const [restoring, setRestoring] = useState<Set<string>>(new Set());
+  const [checking, setChecking] = useState<{ id: string; name: string } | null>(null);
   const testRestore = async (id: string) => {
     const name = sets.find((s) => s.id === id)?.name;
     setRestoring((prev) => new Set(prev).add(id));
@@ -396,6 +398,8 @@ export default function BackupSets({
     );
 
   return (
+    <>
+    {checking && <DriveCheck setId={checking.id} name={checking.name} onClose={() => setChecking(null)} onTestRestore={() => testRestore(checking.id)} />}
     <ul className="grid grid-cols-1 items-start gap-2 xl:grid-cols-2">
       {allSets.map((s) => {
         if (isVersioned(s))
@@ -697,12 +701,12 @@ export default function BackupSets({
                         {verifying.has(s.id) ? 'Verifying…' : 'Verify'}
                       </button>
                       <button
-                        onClick={() => testRestore(s.id)}
+                        onClick={() => setChecking({ id: s.id, name: s.name })}
                         disabled={restoring.has(s.id)}
                         className="pbtn pbtn--ghost px-2.5 py-1.5 text-[0.8125rem]"
-                        title="Restore test — download 20 random backed-up files from Drive and compare them byte for byte with the originals. Changes nothing; works during a backup."
+                        title="Check this backup on Drive (quick or full), or run a test restore of 20 random files. Changes nothing; works during a backup."
                       >
-                        {restoring.has(s.id) ? 'Testing…' : 'Test restore'}
+                        {restoring.has(s.id) ? 'Testing…' : 'Check on Drive'}
                       </button>
                       {s.mode === 'mirror' && s.lastStatus === 'error' && /confirm (the deletion )?in the set's row/.test(s.lastMessage ?? '') && (
                         <button
@@ -953,5 +957,6 @@ export default function BackupSets({
         );
       })}
     </ul>
+    </>
   );
 }

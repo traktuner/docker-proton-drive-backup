@@ -378,9 +378,24 @@ A file is skipped when:
   link never causes the file or folder it replaced to be trashed. To back up a
   link's target, add the target as a source.
 
+## Check on Drive
+
+**Check on Drive** in a set's row checks what is on Drive against what the set
+uploaded, with the Proton Drive SDK's own checks:
+
+- **Quick check**: every file and folder on Drive is compared with the backup
+  record (name, size, SHA-1), signatures and metadata are checked, and the first
+  block of every file is decrypted. Few downloads.
+- **Full check**: the same, and every byte is downloaded and verified.
+
+The result is a short list in plain words ("12 files differ from the backup
+record", "3 items cannot be decrypted"). Items on Drive that the set did not
+upload (for example files excluded later) are listed but are not an error. One
+check runs at a time; it changes nothing and can run during a backup.
+
 ## Test restore
 
-**Test restore** on a set downloads 20 random backed-up files from Drive,
+**Test restore** (under **Check on Drive**) downloads 20 random backed-up files from Drive,
 decrypted exactly as a restore would, and compares them byte for byte with the
 originals. It changes nothing and can run during a backup. Files over 512 MiB are
 not sampled, and files that changed locally since the backup are skipped. The API
@@ -577,6 +592,7 @@ cookie or HTTP Basic auth.
 | POST | `/api/backup-sets/:id/verify` | Check the catalog against Drive; `?content=1` also compares the SHA-1 of every file |
 | POST | `/api/backup-sets/:id/dry-run` | Preview the next run |
 | POST | `/api/backup-sets/:id/restore-test?files=` | Test restore (default 20 files, at most 200) |
+| GET/POST/DELETE | `/api/backup-sets/:id/drive-check?level=quick\|full` | Check on Drive: state and last result, start, cancel |
 | GET/POST | `/api/config` | Export or import backup sets as YAML |
 | GET/POST | `/api/versioned-sets` | List Versioned sets, or create one from a draft |
 | POST | `/api/versioned-sets/draft` | New recovery key (nothing is created yet); `GET …/draft/:id/recovery-file` downloads its recovery file |

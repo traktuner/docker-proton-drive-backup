@@ -231,6 +231,8 @@ export interface ProtonRuntime {
   requestStats(): { total: number; byEndpoint: Record<string, number>; byStatus?: Record<string, number> };
   /** The SDK's telemetry metrics, aggregated (uploads, downloads, crypto, errors). */
   sdkMetrics?(): Record<string, unknown>;
+  /** "Check on Drive": the SDK diagnostic walk of a folder (see VerifyTreeResult). */
+  verifyTree?(folderUid: string, o: VerifyTreeOptions): AsyncIterable<VerifyTreeResult>;
   dispose(): Promise<void>;
 }
 
@@ -249,4 +251,31 @@ export interface RuntimeOptions {
   entityCacheSize?: number;
   cryptoCacheSize?: number;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+/** The tree a check expects (SDK diagnostic ExpectedTreeNode). */
+export interface ExpectedNode {
+  name: string;
+  expectedSha1?: string;
+  expectedSizeInBytes?: number;
+  children?: ExpectedNode[];
+}
+
+export interface VerifyTreeOptions {
+  /** 'peakOnly': the first block of each file; true: every byte. */
+  content: 'peakOnly' | true;
+  expected?: ExpectedNode;
+  signal?: AbortSignal;
+  onProgress?: (p: { allNodesLoaded: boolean; loadedNodes: number; checkedNodes: number }) => void;
+}
+
+/** One finding of the SDK diagnostic, reduced to safe fields. */
+export interface VerifyTreeResult {
+  type: string;
+  nodeUid?: string;
+  parentUid?: string;
+  name?: string;
+  expected?: { sha1?: string; size?: number };
+  claimed?: { sha1?: string; size?: number };
+  detail?: string;
 }

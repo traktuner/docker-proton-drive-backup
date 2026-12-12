@@ -32,6 +32,8 @@ import {
   type EventSubscription,
 } from '@protontech/drive-sdk';
 import { generateAdditionalNodeMetadata } from '@protontech/drive-sdk/dist/additionalNodeMetadata';
+// No exports map in the SDK (PATCHES.md): the diagnostic module by its dist path.
+import { initDiagnostic } from '@protontech/drive-sdk/dist/diagnostic';
 import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telemetry';
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
@@ -49,6 +51,8 @@ import {
   type RuntimeOptions,
   type UpdateNotice,
   type UploadOptions,
+  type VerifyTreeOptions,
+  type VerifyTreeResult,
   type UploadResult,
 } from './types';
 
@@ -717,11 +721,10 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   } as never);
 
   const flags = new AppFeatureFlags();
-  const sdk = new ProtonDriveClient({
-    telemetry: telemetry as never,
+  // Everything the SDK client needs except caches and telemetry (shared with the
+  // diagnostic client of "Check on Drive", which brings its own).
+  const clientParams = {
     httpClient: httpClient as never,
-    entitiesCache: entitiesCache as never,
-    cryptoCache: cryptoCache as never,
     account: {
       getOwnPrimaryAddress: () => addresses.getOwnPrimaryAddress(),
       getOwnAddresses: () => addresses.getOwnAddresses(),
@@ -734,7 +737,54 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     config: { baseUrl, clientUid: opts.clientUid },
     featureFlagProvider: flags,
     latestEventIdProvider: { getLatestEventId: async () => latestEvent },
+  };
+  const sdk = new ProtonDriveClient({
+    ...clientParams,
+    telemetry: telemetry as never,
+    entitiesCache: entitiesCache as never,
+    cryptoCache: cryptoCache as never,
   } as never);
+
+  /**
+   * "Check on Drive" (SDK diagnostic module): walks a folder with a fresh client
+   * (no entity cache, by design), checks structure, signatures, metadata and —
+   * at 'peakOnly' the first block, at true the whole content — and compares with
+   * the expected tree. Results are reduced to safe fields (no keys, no content).
+   */
+  async function* verifyTree(folderUid: string, o: VerifyTreeOptions): AsyncGenerator<VerifyTreeResult> {
+    if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+    const diag = initDiagnostic(clientParams as never);
+    const node = await sdk.getNode(folderUid);
+    const it = diag.verifyNodeTree(node as never, { verifyContent: o.content, verifyThumbnails: false, expectedStructure: o.expected as never }, (p) => o.onProgress?.(p));
+    for await (const r of it as AsyncIterable<Record<string, any>>) {
+      if (o.signal?.aborted) return;
+      const t = String(r.type);
+      if (t === 'metric' || t === 'log_warning' || t === 'log_error') continue;
+      const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;
+      const name = sensitive?.name?.ok ? sensitive.name.value : (r.expectedNode?.name as string | undefined);
+      const detail =
+        t === 'http_error'
+          ? `HTTP ${r.response?.status ?? '?'}`
+          : t === 'sdk_error'
+            ? String(r.call ?? '')
+            : t === 'fatal_error'
+              ? String(r.message ?? '').slice(0, 200)
+              : t === 'unverified_author'
+                ? String(r.authorType ?? '')
+                : t === 'content_integrity_error' || t === 'expected_structure_integrity_error'
+                  ? [r.claimedSizeInBytes !== r.computedSizeInBytes && r.computedSizeInBytes != null ? 'size' : '', r.claimedSha1 && r.computedSha1 && r.claimedSha1 !== r.computedSha1 ? 'sha1' : ''].filter(Boolean).join(',')
+                  : undefined;
+      yield {
+        type: t,
+        nodeUid: r.safeNodeDetails?.nodeUid,
+        parentUid: r.parentNodeUid ?? sensitive?.parentUid ?? undefined,
+        name,
+        expected: r.expectedNode ? { sha1: r.expectedNode.expectedSha1, size: r.expectedNode.expectedSizeInBytes } : undefined,
+        claimed: t === 'expected_structure_integrity_error' ? { sha1: r.claimedSha1, size: r.claimedSizeInBytes } : undefined,
+        detail,
+      };
+    }
+  }
 
   /* ---------------- events (cache coherence) ---------------- */
   const folderChangedCbs = new Set<(uid: string) => void>();
@@ -1141,6 +1191,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     notices: () => [...notices],
     requestStats: () => ({ total: stats.total, byEndpoint: { ...stats.byEndpoint }, byStatus: { ...stats.byStatus } }),
     sdkMetrics: () => metrics.snapshot(),
+    verifyTree,
     async dispose() {
       loginAbort?.abort();
       stopEvents();

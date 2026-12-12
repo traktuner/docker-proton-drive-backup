@@ -165,6 +165,7 @@ way, overlapping sources are rejected, and a queued or running set stays locked.
 | Add new | Uploads files that are not on Drive yet. Never updates or deletes. Suits write-once archives. |
 | Backup (recommended) | Uploads new files and re-uploads changed ones. Files you delete locally stay on Drive. |
 | Mirror | Like Backup, but also moves files you deleted locally to the Drive trash, within the folders the set backs up. |
+| Versioned | Keeps earlier versions and stores identical data only once. On Drive the set is encrypted data blocks, not single files; you browse and restore it with this app. See [Versioned backups](#versioned-backups). |
 
 In Backup and Mirror, a changed file becomes a new revision of the same Drive
 file, so earlier versions stay in Drive's version history. Folders are created on
@@ -193,6 +194,124 @@ The set's target folder is tracked by its Drive node, not its name. If you renam
 it on Drive, the app follows. If it was moved, deleted or replaced by a new folder
 with the same name, the run stops before writing and tells you; **Verify**
 re-checks the set and starts it over if the folder is really gone.
+
+## Versioned backups
+
+A Versioned set keeps earlier versions of your files and stores identical data
+only once. It suits many versions, duplicates, server data, database dumps and VM
+images. Unlike the other modes, Drive does not hold your files one by one: it
+holds encrypted, deduplicated data blocks. You browse versions and restore files
+with this app (or, in an emergency, without it: see
+[Restore without the app](#restore-without-the-app)).
+
+The backup engine is [restic](https://restic.net) 0.20.0, which ships in the image.
+The app runs it and stores its repository on Proton Drive through the same
+Proton session as everything else. A Versioned set is a standard restic
+repository.
+
+**Create a set.** Pick the **Versioned** tile, choose sources and a Drive folder as
+usual, then:
+
+- **Keep versions**: Recommended (7 daily, 4 weekly, 12 monthly, 3 yearly), every
+  version, or your own rule.
+- **Extra protection**: Off, Standard (any 2 of 16 lost data blocks can be rebuilt,
+  about 13 % more space) or High (any 4 of 16, about 25 %).
+
+Before the set is created, the app shows its **recovery key**. Without it nobody
+can restore the backup, not even you. Copy it or download the recovery file (key
+plus the repository's key file and config, about 1 KB), and keep it somewhere
+else than this server. By default the app also keeps a copy in the backup folder
+on Drive; anyone you share that folder with can then open the backup too.
+
+**On Drive** the set is one folder, `<name> (versioned)`, with exactly two entries:
+
+```
+<name> (versioned)/
+  ! DO NOT TOUCH - READ ME.txt
+  backup data - do not modify/
+    owner.json          which installation writes this backup
+    repo/               the restic repository
+    parity/             extra protection (if on)
+    key/                copy of the recovery key (if on)
+```
+
+Do not rename, move or delete anything in it. If something was deleted by
+mistake, restore it from the Drive trash and click **Verify**. The app also moves
+a moved or trashed data block back by itself when it needs it.
+
+**Runs.** A run reads the sources, uploads only data that is not stored yet, and
+saves a new version at the end. A run without changes saves no version and costs
+only a few Proton requests. Versioned sets have **Stop** instead of Pause: data
+already uploaded is kept, and the next run uploads only what is missing. If a
+source is missing, is an empty mount point, or has far fewer files than the last
+version (the Mirror safety share in Settings), the run saves no version. Use
+**Run with “confirm sources”** if you removed the files on purpose.
+
+**Maintenance** runs weekly (default Sunday 03:00, change it under **Edit**):
+**Verify** reads 1/52 of the data each week, so every block is read once a year,
+and **Clean up** removes versions that “Keep versions” no longer keeps and frees
+their space. A scheduled backup ends a running maintenance cleanly; it continues
+the next week. Both are also buttons in the set's row.
+
+**Restore.** **Versions** shows every version and its files without contacting
+Proton (the file list of the newest and recently opened versions is kept in the
+database). Download one file, or one folder as ZIP. To restore a mixed selection
+or a large folder, add a writable `/restore` volume (see
+[`docker-compose.yml`](docker-compose.yml)): **Restore to folder** writes into a
+new folder `/restore/<set>/<date-time>/` and never overwrites anything.
+
+**Import** (Import → *Import existing versioned backup*) adds a Versioned backup
+from Drive to this app, for example after a reinstall: open the Drive folder that
+holds it on the right, then give the recovery key or the recovery file. If
+another installation still writes to it, the app asks before it takes over; two
+installations must never write the same backup.
+
+**Delete** offers two choices: remove the set from this app (the backup stays on
+Drive; you need the recovery key to use it again), or delete the backup and all
+versions (the folder goes to the Drive trash).
+
+**Local data** lives in `/data/archive/<set-id>/`: the key (mode 0600), the
+engine's cache, a block cache (2 GB by default, **Edit → Advanced**) and spool
+files of the running upload. **Settings → System → Versioned backups** shows the
+cache size and clears it; the next run rebuilds it from Drive. If `/data` is lost,
+import the backup again with the recovery key or file.
+
+**Requests and memory.** One data block of about 32 MiB is uploaded at a time. The
+engine keeps its index in memory: plan about 1 GiB for 1 TB of data on top of the
+app's own memory.
+
+## Restore without the app
+
+You need the Proton sign-in and the recovery key or recovery file of the set.
+
+**First way: rescue mode of the same image.** It needs no configuration and no old
+data volume:
+
+```bash
+mkdir restore
+docker run --rm -it -p 127.0.0.1:3005:3005 -v ./restore:/restore \
+  ghcr.io/traktuner/docker-proton-drive-backup:latest rescue
+```
+
+Open http://127.0.0.1:3005, sign in to Proton, open the Drive folder that holds
+`<name> (versioned)`, click **Import this backup**, give the recovery key or file,
+then open **Versions** and restore into `/restore`.
+
+**Second way: restic and rclone.** The data is a standard restic repository in
+`<name> (versioned)/backup data - do not modify/repo`, and the recovery key is its
+password. rclone's Proton Drive backend is unofficial and marked beta, so prefer
+the rescue mode. Always pass `--no-lock`, so nothing is written to the backup:
+
+```bash
+rclone serve restic --addr 127.0.0.1:8000 \
+  "protondrive:<target folder>/<name> (versioned)/backup data - do not modify/repo"
+# second terminal:
+restic -r rest:http://127.0.0.1:8000/ --no-lock snapshots
+restic -r rest:http://127.0.0.1:8000/ --no-lock restore latest --target ./restored
+```
+
+If the repository's `config` or `keys/` file is lost on Drive, the recovery file
+holds copies of both.
 
 ## Mirror safety
 
@@ -281,7 +400,10 @@ To create backup sets without the UI, mount a `/config` directory with a
 start, matching sets by name, so importing the same file again changes nothing.
 Only the keys the file contains are changed; a key it leaves out keeps the set's
 current value. Get the format with **Export** on the Files page. You still sign in
-once in the browser. See volume `(3)` in [`docker-compose.yml`](docker-compose.yml).
+once in the browser. See volume `(4)` in [`docker-compose.yml`](docker-compose.yml).
+Versioned sets appear in the export under `versionedSets` for reference, without
+their keys; importing a config never creates them (use *Import existing versioned
+backup*).
 
 ## Settings
 
@@ -342,6 +464,8 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PDB_DIR_BACKLOG_CAP` | `100000` | Empty folders queued for creation before the scan waits (about 10 MiB per 100,000) |
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |
 | `PDB_DEBUG` | unset | `1` logs SDK requests and debug messages |
+| `RESTORE_DIR` | `/restore` | Target of "Restore to folder" for Versioned sets (optional writable volume) |
+| `PDB_PACK_SIZE_MIB` | `32` | Size of the data blocks of Versioned sets, 4 to 128 MiB |
 
 `PROTON_DRIVE_CLI`, `PROTON_DRIVE_CREDENTIALS_STORE`, `PROTON_DRIVE_LOG_LEVEL` and
 `BUN_JSC_forceRAMSize` were used by the 0.x releases and are now ignored. Leaving
@@ -451,6 +575,15 @@ cookie or HTTP Basic auth.
 | POST | `/api/backup-sets/:id/dry-run` | Preview the next run |
 | POST | `/api/backup-sets/:id/restore-test?files=` | Test restore (default 20 files, at most 200) |
 | GET/POST | `/api/config` | Export or import backup sets as YAML |
+| GET/POST | `/api/versioned-sets` | List Versioned sets, or create one from a draft |
+| POST | `/api/versioned-sets/draft` | New recovery key (nothing is created yet); `GET …/draft/:id/recovery-file` downloads its recovery file |
+| POST | `/api/versioned-sets/import` | Import an existing Versioned backup (`secret` = key or recovery file) |
+| GET/PATCH/DELETE | `/api/versioned-sets/:id` | Read, update or delete (`{ mode: "remove" \| "delete" }`) |
+| POST | `/api/versioned-sets/:id/run` · `/stop` · `/verify` · `/cleanup` · `/repair` | Run, stop, maintain or repair |
+| GET | `/api/versioned-sets/:id/versions` · `/tree` · `/file-versions` | Versions and their files (no Proton request) |
+| GET | `/api/versioned-sets/:id/download?snapshot=&path=&kind=file\|zip` | One file, or one folder as ZIP |
+| POST | `/api/versioned-sets/:id/restore` | Restore into `/restore/<set>/<date-time>/` |
+| POST | `/api/versioned-sets/:id/recovery-key` | Show the key or (`?file=1`) the recovery file; needs the web password or the set name |
 | GET | `/api/settings` | Settings, versions and account |
 | GET/POST | `/api/settings/uploads` | Read or change parallel uploads and the speed limit |
 | GET/POST | `/api/settings/mirror-safety` | Read or change the Mirror deletion threshold |
@@ -525,6 +658,7 @@ src/
     proton/vendor/        # pinned upstream account module and UPSTREAM.json
     drive.ts              # runtime loader, paths, sign-in, account binding
     engine.ts             # backup engine (add, backup, mirror), preview, verify, test restore
+    archive/              # Versioned sets: restic REST adapter, catalog, runs, parity
     scheduler.ts          # in-process scheduler
     local.ts              # local browsing and the scanner thread
     db.ts                 # SQLite (node:sqlite) and schema migration
@@ -536,6 +670,8 @@ Dockerfile · docker-compose.yml · docker-entrypoint.sh
 
 [MIT](LICENSE) © traktuner.
 
+The image includes [restic](https://github.com/restic/restic) (BSD 2-Clause, ©
+Alexander Neumann and contributors; license in `/usr/share/doc/restic/LICENSE`).
 The image bundles the Proton Drive SDK, `@protontech/crypto` and Proton's account
 module (MIT, © Proton AG; see `dist-proton/runtime.mjs.LEGAL.txt` and
 `src/server/proton/vendor/account/LICENSE.md`). Using Proton's services is subject

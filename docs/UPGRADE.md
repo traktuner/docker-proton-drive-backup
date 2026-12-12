@@ -91,3 +91,15 @@ copy holds an outdated, already invalidated refresh token. If the CLI release
 shows "session expired" after a rollback, sign in again in its UI. Your sets are
 not affected. Both files can be deleted once you stay on 1.x
 (`backup.db.pre-sdk.bak`, `auth-session.pre-sdk.json`).
+
+## 2.x and Versioned sets
+
+Upgrading from 1.x to 2.x works like any image update: sets, schedules, history,
+catalog and the session carry over, and the first run uploads nothing. 2.0 adds
+new tables for Versioned sets (database schema 4) and changes nothing in the
+existing ones.
+
+Rolling back from 2.x to 1.x (or 0.x) keeps your Add new, Backup and Mirror sets
+working. Versioned sets live in their own tables, so an older image neither sees
+nor runs them; their folders on Drive stay as they are. When you start 2.x again,
+the Versioned sets are back and continue where they stopped.

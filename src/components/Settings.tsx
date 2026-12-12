@@ -63,6 +63,45 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
+/** Settings → System → Versioned backups (§12.7). */
+function VersionedSystem() {
+  const [v, setV] = useState<{ engine: string; sets: number; cacheBytes: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const load = useCallback(() => {
+    fetch('/api/settings/versioned')
+      .then((r) => r.json())
+      .then(setV)
+      .catch(() => {});
+  }, []);
+  useEffect(load, [load]);
+  if (!v || v.sets === 0) return null;
+  return (
+    <Section title="Versioned backups">
+      <Row label="Local cache">{formatBytes(v.cacheBytes)}</Row>
+      <Row label="Backup engine">
+        <span className="font-mono">{v.engine}</span>
+      </Row>
+      <button
+        onClick={async () => {
+          setBusy(true);
+          setMsg(null);
+          const r = await fetch('/api/settings/versioned', { method: 'DELETE' });
+          const d = await r.json().catch(() => ({}));
+          setMsg(r.ok ? 'Cleared. The next run rebuilds it.' : d.error || 'Could not clear the cache.');
+          setBusy(false);
+          load();
+        }}
+        disabled={busy}
+        className="pbtn pbtn--ghost mt-2 px-3 py-1.5 text-[0.8125rem] text-[color:var(--muted)] hover:text-[color:var(--text)]"
+      >
+        {busy ? 'Clearing…' : 'Clear cache'}
+      </button>
+      <p className="mt-1 text-xs text-[color:var(--muted)]">{msg ?? 'The next run rebuilds the cache from Drive. Nothing is lost.'}</p>
+    </Section>
+  );
+}
+
 const TABS = [
   { id: 'backup', label: 'Backup', hint: 'Uploads, Mirror safety' },
   { id: 'display', label: 'Display', hint: 'Text size' },
@@ -496,6 +535,7 @@ export default function Settings() {
                   )}
                   {tab === 'system' && (
                     <>
+            <VersionedSystem />
             {/* Updates */}
             <Section title="Updates">
               <Row label="Proton Drive SDK">

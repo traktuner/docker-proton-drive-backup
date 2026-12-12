@@ -29,6 +29,12 @@ export async function register() {
       throw e;
     }
 
+    // Rescue mode (docker run … rescue): restore only, no config import, no schedule.
+    if (process.env.PDB_RESCUE === '1') {
+      console.log('[rescue] rescue mode: sign in, import a versioned backup, restore into /restore');
+      return;
+    }
+
     // Declarative deploy: import backup sets from CONFIG_DIR if present.
     const { autoImportFromConfigDir } = await import('./server/config');
     autoImportFromConfigDir();

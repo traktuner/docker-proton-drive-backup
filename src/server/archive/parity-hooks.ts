@@ -14,6 +14,8 @@ export interface ParityHooks {
   rebuild(setId: string, repo: DriveRepo, f: RepoFile): Promise<boolean>;
   isMember(setId: string, pack: string): boolean;
   bytes(setId: string): number;
+  /** Groups and generations for the diagnostics export. */
+  summary?(setId: string): Record<string, number>;
 }
 
 export const parity: ParityHooks = {

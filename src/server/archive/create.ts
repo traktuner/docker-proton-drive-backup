@@ -32,24 +32,24 @@ export async function prepareDraft(): Promise<Draft> {
   const dirs = setDirs(draftId);
   const key = generateRecoveryKey();
   const files = await initLocal(dirs, key);
-  fs.writeFileSync(path.join(dirs.root, 'draft'), String(Date.now()));
+  fs.writeFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dirs.root, 'draft'), String(Date.now()));
   return { draftId, key, files };
 }
 
 function draftValid(id: string): boolean {
   if (!/^[A-Za-z0-9_-]{6,32}$/.test(id)) return false;
   const dirs = setDirs(id);
-  return fs.existsSync(path.join(dirs.root, 'draft')) && fs.existsSync(dirs.password) && !archiveSets.get(id);
+  return fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dirs.root, 'draft')) && fs.existsSync(/*turbopackIgnore: true*/ dirs.password) && !archiveSets.get(id);
 }
 
 /** Recovery file of a draft (before "Create set"). */
 export function draftRecoveryFile(id: string, setName: string, targetPath: string): string | null {
   if (!draftValid(id)) return null;
   const dirs = setDirs(id);
-  const key = fs.readFileSync(dirs.password, 'utf8');
-  const repo = path.join(dirs.init, 'repo');
-  const config = fs.readFileSync(path.join(repo, 'config'));
-  const keys = fs.readdirSync(path.join(repo, 'keys')).map((name) => ({ name, data: fs.readFileSync(path.join(repo, 'keys', name)) }));
+  const key = fs.readFileSync(/*turbopackIgnore: true*/ dirs.password, 'utf8');
+  const repo = path.join(/*turbopackIgnore: true*/ dirs.init, 'repo');
+  const config = fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'config'));
+  const keys = fs.readdirSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys')).map((name) => ({ name, data: fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ repo, 'keys', name)) }));
   const folder = archiveSets.uniqueFolderName(setName || 'Versioned', targetPath || '/');
   return recoveryFile(setName, `${(targetPath || '/').replace(/\/$/, '')}/${folder}`, key, { config, keys });
 }
@@ -57,7 +57,7 @@ export function draftRecoveryFile(id: string, setName: string, targetPath: strin
 export function createFromDraft(draftId: string, input: Omit<CreateArchiveSet, 'id'>): ArchiveSet | null {
   if (!draftValid(draftId)) return null;
   const set = archiveSets.create({ ...input, id: draftId, state: 'new' });
-  fs.rmSync(path.join(setDirs(draftId).root, 'draft'), { force: true });
+  fs.rmSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ setDirs(draftId).root, 'draft'), { force: true });
   return set;
 }
 
@@ -65,18 +65,18 @@ export function createFromDraft(draftId: string, input: Omit<CreateArchiveSet, '
 export function cleanupDrafts(now = Date.now()): void {
   let names: string[] = [];
   try {
-    names = fs.readdirSync(archiveRoot());
+    names = fs.readdirSync(/*turbopackIgnore: true*/ archiveRoot());
   } catch {
     return;
   }
   for (const id of names) {
     const dirs = setDirs(id);
-    const marker = path.join(dirs.root, 'draft');
-    if (fs.existsSync(marker)) {
-      const at = Number(fs.readFileSync(marker, 'utf8')) || 0;
-      if (now - at > DRAFT_TTL) fs.rmSync(dirs.root, { recursive: true, force: true });
-    } else if (!archiveSets.get(id) && fs.existsSync(path.join(dirs.root, 'deleted'))) {
-      fs.rmSync(dirs.root, { recursive: true, force: true });
+    const marker = path.join(/*turbopackIgnore: true*/ dirs.root, 'draft');
+    if (fs.existsSync(/*turbopackIgnore: true*/ marker)) {
+      const at = Number(fs.readFileSync(/*turbopackIgnore: true*/ marker, 'utf8')) || 0;
+      if (now - at > DRAFT_TTL) fs.rmSync(/*turbopackIgnore: true*/ dirs.root, { recursive: true, force: true });
+    } else if (!archiveSets.get(id) && fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dirs.root, 'deleted'))) {
+      fs.rmSync(/*turbopackIgnore: true*/ dirs.root, { recursive: true, force: true });
     }
   }
 }
@@ -84,7 +84,7 @@ export function cleanupDrafts(now = Date.now()): void {
 /** Local state of a removed set: the key file goes at once, the rest is cleaned up. */
 export function removeLocalState(id: string): void {
   const dirs = setDirs(id);
-  fs.rmSync(dirs.root, { recursive: true, force: true });
+  fs.rmSync(/*turbopackIgnore: true*/ dirs.root, { recursive: true, force: true });
 }
 
 /* ------------------------------------------------------------------- import */
@@ -140,8 +140,8 @@ export async function importExisting(drive: DriveService, input: ImportInput): P
       // Missing config or key files on Drive come back from the recovery file.
       const files = initFilesFrom(rec);
       const stage = (n: string, b: Buffer) => {
-        const p = path.join(dirs.spool, `imp-${n}`);
-        fs.writeFileSync(p, b);
+        const p = path.join(/*turbopackIgnore: true*/ dirs.spool, `imp-${n}`);
+        fs.writeFileSync(/*turbopackIgnore: true*/ p, b);
         return p;
       };
       if (!repoCatalog.get(id, 'config', 'config')) {
@@ -172,7 +172,7 @@ export async function importExisting(drive: DriveService, input: ImportInput): P
     await repo.writeOwner({ lastRunAt: Date.now() });
     // The rest of the catalog comes from Drive in the first run.
     stmt("DELETE FROM archive_files WHERE set_id = ? AND type <> 'config' AND type <> 'keys'").run(id);
-    fs.rmSync(dirs.init, { recursive: true, force: true });
+    fs.rmSync(/*turbopackIgnore: true*/ dirs.init, { recursive: true, force: true });
     return { ok: true, set: archiveSets.get(id)! };
   } catch (e) {
     return fail(502, `Could not read the backup folder: ${(e as Error).message.slice(0, 200)}`);

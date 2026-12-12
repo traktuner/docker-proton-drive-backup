@@ -22,10 +22,10 @@ export async function DELETE() {
   if (sets.some((s) => archiveRunning(s.id))) return Response.json({ error: 'A versioned backup is running. Try again when it finishes.' }, { status: 409 });
   for (const s of sets) {
     const d = setDirs(s.id);
-    fs.rmSync(d.cache, { recursive: true, force: true });
-    fs.rmSync(d.blocks, { recursive: true, force: true });
-    fs.mkdirSync(d.cache, { recursive: true });
-    fs.mkdirSync(d.blocks, { recursive: true });
+    fs.rmSync(/*turbopackIgnore: true*/ d.cache, { recursive: true, force: true });
+    fs.rmSync(/*turbopackIgnore: true*/ d.blocks, { recursive: true, force: true });
+    fs.mkdirSync(/*turbopackIgnore: true*/ d.cache, { recursive: true });
+    fs.mkdirSync(/*turbopackIgnore: true*/ d.blocks, { recursive: true });
   }
   return Response.json({ ok: true });
 }

@@ -344,8 +344,8 @@ export class RestAdapter {
       return send(200);
     }
     const spoolDir = this.o.repo.dirs.spool;
-    fs.mkdirSync(spoolDir, { recursive: true });
-    const spool = path.join(spoolDir, `${type}-${name}-${randomBytes(4).toString('hex')}`);
+    fs.mkdirSync(/*turbopackIgnore: true*/ spoolDir, { recursive: true });
+    const spool = path.join(/*turbopackIgnore: true*/ spoolDir, `${type}-${name}-${randomBytes(4).toString('hex')}`);
     const ctrl = new AbortController();
     const key = `${type}/${name}`;
     this.inflight.set(key, ctrl);
@@ -353,7 +353,7 @@ export class RestAdapter {
     try {
       const hash = createHash('sha256');
       let size = 0;
-      const fh = await fs.promises.open(spool, 'w', 0o600);
+      const fh = await fs.promises.open(/*turbopackIgnore: true*/ spool, 'w', 0o600);
       try {
         for await (const chunk of req as AsyncIterable<Buffer>) {
           hash.update(chunk);
@@ -381,7 +381,7 @@ export class RestAdapter {
       send(200);
     } finally {
       this.inflight.delete(key);
-      if (!keep) fs.rmSync(spool, { force: true });
+      if (!keep) fs.rmSync(/*turbopackIgnore: true*/ spool, { force: true });
     }
   }
 

@@ -69,7 +69,7 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
   const clean = paths.map(safeVersionPath).filter((p): p is string => !!p);
   if (!clean.length) return { ok: false, status: 400, error: 'Select files or folders to restore.' };
   if (!claimBackupSet(setId)) return { ok: false, status: 409, error: 'The set is busy. Try again when the current run finishes.' };
-  const target = path.join(RESTORE_DIR(), set.name.replace(/[/\\\0]/g, '_').slice(0, 100) || set.id, stamp());
+  const target = path.join(/*turbopackIgnore: true*/ RESTORE_DIR(), set.name.replace(/[/\\\0]/g, '_').slice(0, 100) || set.id, stamp());
   const t = trackRun(setId, 'restore');
   const startedAt = Date.now();
   archiveSets.updateStatus(setId, 'running', 'Restoring…', false);
@@ -79,7 +79,7 @@ export function startRestore(setId: string, snapshotId: string, paths: string[])
     let files = 0;
     let bytes = 0;
     try {
-      fs.mkdirSync(target, { recursive: true });
+      fs.mkdirSync(/*turbopackIgnore: true*/ target, { recursive: true });
       const includes = clean.includes('/') ? [] : clean.flatMap((p) => ['--include', p]);
       let ownerErrors = 0;
       const r = await withReadSession(

@@ -294,6 +294,28 @@ export class FakeDrive implements DriveService {
     });
   }
 
+  async downloadRevision(revisionUid: string, write: (chunk: Uint8Array) => Promise<void>) {
+    for (const n of this.nodes.values()) {
+      const r = n.revisions.find((x) => x.uid === revisionUid);
+      if (!r) continue;
+      await write(new Uint8Array(r.content));
+      return r.content.length;
+    }
+    throw new DriveError('NOT_FOUND', 'revision not found');
+  }
+
+  /** The revision becomes the active (last) one again. */
+  async restoreRevision(revisionUid: string) {
+    for (const n of this.nodes.values()) {
+      const i = n.revisions.findIndex((x) => x.uid === revisionUid);
+      if (i < 0) continue;
+      const [r] = n.revisions.splice(i, 1);
+      n.revisions.push(r);
+      return;
+    }
+    throw new DriveError('NOT_FOUND', 'revision not found');
+  }
+
   /** Everything below a folder, trashed items included (like Proton's getFolderSize). */
   async folderSize(uid: string) {
     this.calls.folderSize++;

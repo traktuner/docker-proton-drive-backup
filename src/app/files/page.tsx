@@ -14,6 +14,7 @@ import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER } from '@/lib/schedule';
 import RecoveryKeyModal from '@/components/versioned/RecoveryKeyModal';
 import ImportVersioned from '@/components/versioned/ImportVersioned';
+import EarlierRevisions from '@/components/EarlierRevisions';
 import { KeepVersions, ExtraProtection } from '@/components/versioned/VersionedOptions';
 import type { Retention, Protection } from '@/server/archive/sets';
 
@@ -128,6 +129,7 @@ export default function FilesPage() {
   }, [keyDraft]);
   const [keyOnDrive, setKeyOnDrive] = useState(true);
   const [importOpen, setImportOpen] = useState(false);
+  const [revisionsOf, setRevisionsOf] = useState<{ node: string; name: string } | null>(null);
   const createBtn = useRef<HTMLButtonElement>(null);
   const importBtn = useRef<HTMLButtonElement>(null);
   const [creating, setCreating] = useState(false);
@@ -662,6 +664,17 @@ export default function FilesPage() {
           onNewFolder={newDriveFolder}
           onDelete={deleteDrive}
           onDeepRefresh={deepRefreshDrive}
+          entryExtra={(e) =>
+            e.type === 'file' ? (
+              <button
+                onClick={() => setRevisionsOf({ node: e.id, name: e.name })}
+                className="shrink-0 text-xs text-[color:var(--muted)] underline-offset-2 transition hover:text-[color:var(--text)] hover:underline focus:opacity-100 md:opacity-0 md:group-hover:opacity-100"
+                title="Earlier revisions of this file"
+              >
+                Revisions
+              </button>
+            ) : null
+          }
         />
         <div className="min-w-0 rounded-xl border border-[color:var(--border)] p-3 sm:p-4 md:col-span-2 xl:col-span-1">
           <h3 className="mb-4 text-sm font-semibold">Options</h3>
@@ -908,6 +921,7 @@ export default function FilesPage() {
         </main>
       )}
 
+      {revisionsOf && <EarlierRevisions node={revisionsOf.node} name={revisionsOf.name} onClose={() => setRevisionsOf(null)} />}
       <ImportVersioned open={importOpen} onClose={() => setImportOpen(false)} onImported={() => setRefreshKey((k) => k + 1)} drivePath={targetPath} sources={sources} returnFocus={importBtn} />
       <Footer />
     </div>

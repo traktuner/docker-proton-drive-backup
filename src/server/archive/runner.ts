@@ -20,6 +20,7 @@ import { readInitFiles, readPasswordFile, recoveryFile, type InitFiles } from '.
 import { outcomeOf, MSG, scrub, type Outcome } from './errors';
 import { versions, type SnapshotJson } from './versions';
 import { parity } from './parity-hooks';
+import { checkDrift } from './events';
 
 /**
  * Runs of Versioned sets (docs/design/versioned-backup.md §7): backup, maintenance
@@ -120,7 +121,7 @@ const throttle = makeThrottle(() => getUploadConfig().limitKBps);
 
 /* ------------------------------------------------------------------ session */
 
-interface Session {
+export interface Session {
   set: ArchiveSet;
   dirs: SetDirs;
   repo: DriveRepo;
@@ -165,7 +166,7 @@ async function openSession(set: ArchiveSet, signal: AbortSignal, onFatal: (code:
   };
 }
 
-function engine(s: Session, args: string[], signal: AbortSignal, extra: Parameters<typeof runRestic>[1] extends infer O ? Partial<O> : never = {}) {
+export function engine(s: Session, args: string[], signal: AbortSignal, extra: Parameters<typeof runRestic>[1] extends infer O ? Partial<O> : never = {}) {
   return runRestic(args, { dirs: s.dirs, adapterEnv: s.adapter.env(), signal, onSpawn: (pid) => st.spawnHook?.(pid, args), ...extra });
 }
 
@@ -256,6 +257,13 @@ async function prepare(s: Session, opts: { takeOver?: boolean }, progress: (p: P
   if (owner !== 'ours') await s.repo.writeOwner({ lastRunAt: Date.now() });
   if (staged) await uploadInitFiles(s, staged);
   if (!repoCatalog.get(set.id, 'config', 'config')) return { ok: false, retry: false, state: null, message: MSG.noRepo };
+  // Drive reported changes in the backup folders: check them (move back, restore, rebuild).
+  const drift = await checkDrift(set.id, s.repo, log);
+  if (drift.missing.length) {
+    const n = repoCatalog.byState(set.id, 'missing').length;
+    archiveSets.mergeStats(set.id, { missingPacks: n });
+    archiveSets.setState(set.id, 'needs-repair', `${n} data block${n === 1 ? ' is' : 's are'} missing on Drive. Repair tries to rebuild ${n === 1 ? 'it' : 'them'}.`);
+  }
   await removeDeadLocks(s, log);
   return null;
 }
@@ -384,7 +392,11 @@ async function syncVersions(s: Session, signal: AbortSignal) {
 
 /* ------------------------------------------------------------------ runs */
 
+export type RepairStep = 'rebuild' | 'reupload' | 'forget';
+
 export interface RunOptions {
+  /** Repair: which step (§9 repair chain). */
+  step?: RepairStep;
   /** Confirm once that the sources shrank on purpose (source guard). */
   confirmSources?: boolean;
   /** Take over a repository another installation wrote (owner.json). */
@@ -515,7 +527,7 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
       await syncVersions(s, ctrl.signal);
       finish(id, record, { ok: true, retry: false, state: null, message: '' }, false, `Ready: ${versions.count(id)} version(s)`);
     } else if (kind === 'backup') record = await backup(s, opts, record, progress, log, ctrl.signal, () => sessionLost);
-    else if (kind === 'repair') record = await (await import('./repair')).repair(s, record);
+    else if (kind === 'repair') record = await (await import('./repair')).repair(s, record, progress, log, ctrl.signal, opts.step);
     else record = await maintenance(s, kind, record, progress, log, ctrl.signal, () => sessionLost);
   } catch (e) {
     const stopped = ctrl.signal.aborted && !sessionLost;
@@ -559,7 +571,7 @@ async function doRun(id: string, kind: RunKind, opts: RunOptions): Promise<void>
 }
 
 /** Write the final status and state of a run. */
-function finish(id: string, _r: Omit<ArchiveRun, 'id'>, out: Outcome, stopped: boolean, message?: string) {
+export function finish(id: string, _r: Omit<ArchiveRun, 'id'>, out: Outcome, stopped: boolean, message?: string) {
   const set = archiveSets.get(id);
   if (!set) return;
   if (out.ok) {

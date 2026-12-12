@@ -113,6 +113,17 @@ describe('SDK HTTP path: the request repeated after a token refresh', () => {
     expect(Date.now() - t0).toBeLessThan(1_400);
   });
 
+  it('gives the folder-size request a long timeout (Proton computes it on huge trees)', async () => {
+    replyAfterRefresh = { status: 200, delayMs: 700 };
+    process.env.PDB_FOLDER_SIZE_TIMEOUT_MS = '5000';
+    try {
+      const res = await client.fetchJson({ url: `${base}/drive/volumes/v/folders/f/calculate-descendents-size`, method: 'GET', headers: sdkHeaders(), timeoutMs: 300 });
+      expect(res.status).toBe(200);
+    } finally {
+      delete process.env.PDB_FOLDER_SIZE_TIMEOUT_MS;
+    }
+  });
+
   it('sends a block upload body (FormData) again on the repeat', async () => {
     replyAfterRefresh = { status: 200 };
     const form = new FormData();

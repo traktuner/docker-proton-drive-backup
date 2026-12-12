@@ -1,7 +1,7 @@
 import { backupSets, type BackupSet } from './db';
 import { runBackupSet } from './runner';
 import { writeGate, drive, uploadsBusy } from './drive';
-import { cachedFolderSize, refreshFolderSize, FOLDER_SIZE_TTL } from './folder-size';
+import { refreshFolderSize, folderSizeDue } from './folder-size';
 import { archiveSets } from './archive/sets';
 import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
 import { yieldMaintenance } from './archive/runner';
@@ -46,23 +46,36 @@ function reconcileInterrupted() {
 
 let ticking = false;
 
-/** "On Drive: X": refresh sizes older than 6 h, a few sets per tick, never during runs. */
+/**
+ * "On Drive: X": refresh sizes that are due (folder-size.ts), a few sets at a time,
+ * never during runs. In the background: a slow answer from Proton on a huge tree
+ * must never delay the scheduled runs of this tick.
+ */
+let sizing = false;
 async function refreshStaleSizes() {
-  if (uploadsBusy()) return;
+  if (sizing || uploadsBusy()) return;
   const stale = [
     ...backupSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
     ...archiveSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
-  ].filter((x) => x.uid && Date.now() - (cachedFolderSize(x.id)?.at ?? 0) > FOLDER_SIZE_TTL);
+  ].filter((x) => x.uid && folderSizeDue(x.id));
   if (!stale.length || (await writeGate())) return;
-  const d = await drive();
-  for (const x of stale.slice(0, 3)) await refreshFolderSize(d, x.id, x.uid);
+  sizing = true;
+  try {
+    const d = await drive();
+    for (const x of stale.slice(0, 3)) {
+      if (uploadsBusy()) break;
+      await refreshFolderSize(d, x.id, x.uid);
+    }
+  } finally {
+    sizing = false;
+  }
 }
 
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
-    await refreshStaleSizes().catch(() => {});
+    void refreshStaleSizes().catch(() => {});
     const now = new Date();
     const due = backupSets
       .all()

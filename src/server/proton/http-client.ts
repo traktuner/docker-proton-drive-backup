@@ -26,6 +26,15 @@ export interface SdkRequest {
  * ky's hook options evolve. The refresh itself (single flight, sign-out on a rejected
  * refresh token, rotated tokens to the session store) stays the account module's.
  */
+/**
+ * Proton computes a folder's size on request (getFolderSize). On a tree with
+ * hundreds of thousands of items that takes longer than the SDK's 30 s, and the
+ * SDK then asks twice more (production: 394,086 files). One long request instead.
+ * The caller caps the whole call (folder-size.ts).
+ */
+export const folderSizeTimeoutMs = () => Number(process.env.PDB_FOLDER_SIZE_TIMEOUT_MS) || 300_000;
+const timeoutFor = (o: SdkRequest) => (/\/calculate-descendents-size(\?|$)/.test(o.url) ? Math.max(o.timeoutMs ?? 0, folderSizeTimeoutMs()) : o.timeoutMs);
+
 export function sdkHttpClient(apiClient: ApiClient, credentials: SessionCredentials) {
   const send = (o: SdkRequest, body: Pick<RequestInit, 'body'> | { json: unknown }) => {
     const headers = new Headers(o.headers);
@@ -35,7 +44,7 @@ export function sdkHttpClient(apiClient: ApiClient, credentials: SessionCredenti
       method: o.method,
       ...body,
       headers,
-      timeout: o.timeoutMs,
+      timeout: timeoutFor(o),
       signal: o.signal,
       throwHttpErrors: false,
     });

@@ -5,18 +5,29 @@ import type { DriveService } from './proton/types';
  * "On Drive: X" per backup set (all modes): Proton's own size of the set's folder
  * (getFolderSize, one request, trashed items included). Cached in app_meta, which
  * older images ignore; refreshed after a run and at most every 6 hours, never when
- * the UI renders.
+ * the UI renders. Never in a run's way: in the background, with a cap on the whole
+ * call, a back-off after failures, and at most daily for trees Proton is slow on.
  */
 
 export const FOLDER_SIZE_TTL = 6 * 3600_000;
+/** A tree whose size took longer than this to compute is refreshed at most daily (runs included). */
+export const SLOW_SIZE_MS = 20_000;
+export const SLOW_SIZE_TTL = 24 * 3600_000;
+/** The whole call, the SDK's own retries included. */
+export const FOLDER_SIZE_DEADLINE_MS = 6 * 60_000;
+const FAIL_BACKOFF = 12 * 3600_000;
+const FAIL_BACKOFF_MAX = 7 * 24 * 3600_000;
 
 export interface FolderSize {
   size: number;
   descendants: number;
   at: number;
+  /** How long Proton took to answer. */
+  ms?: number;
 }
 
 const key = (setId: string) => `driveSize:${setId}`;
+const failKey = (setId: string) => `driveSizeFail:${setId}`;
 
 export function cachedFolderSize(setId: string): FolderSize | null {
   const raw = meta.get(key(setId));
@@ -29,21 +40,49 @@ export function cachedFolderSize(setId: string): FolderSize | null {
   }
 }
 
+function lastFailure(setId: string): { at: number; n: number } | null {
+  try {
+    return JSON.parse(meta.get(failKey(setId)) ?? 'null');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the size may be asked for now: after 6 h (24 h for a tree Proton is slow
+ * on), always after a run (`force`) unless the tree is slow, and never within the
+ * back-off after a failure (12 h, doubling up to 7 days).
+ */
+export function folderSizeDue(setId: string, force = false, now = Date.now()): boolean {
+  const fail = lastFailure(setId);
+  if (fail && now < fail.at + Math.min(FAIL_BACKOFF_MAX, FAIL_BACKOFF * 2 ** (fail.n - 1))) return false;
+  const cur = cachedFolderSize(setId);
+  if (!cur) return true;
+  const slow = (cur.ms ?? 0) > SLOW_SIZE_MS;
+  if (force && !slow) return true;
+  return now - cur.at >= (slow ? SLOW_SIZE_TTL : FOLDER_SIZE_TTL);
+}
+
 const g = globalThis as unknown as { __pdFolderSize?: Set<string> };
 const inflight: Set<string> = g.__pdFolderSize ?? (g.__pdFolderSize = new Set());
 
-/** Ask Proton for the folder's size and cache it. Errors leave the old value. */
+/** Ask Proton for the folder's size and cache it. Errors leave the old value and start a back-off. */
 export async function refreshFolderSize(drive: DriveService, setId: string, folderUid: string | null, force = false): Promise<FolderSize | null> {
-  if (!folderUid || !drive.folderSize || inflight.has(setId)) return cachedFolderSize(setId);
   const cur = cachedFolderSize(setId);
-  if (!force && cur && Date.now() - cur.at < FOLDER_SIZE_TTL) return cur;
+  if (!folderUid || !drive.folderSize || inflight.has(setId) || !folderSizeDue(setId, force)) return cur;
   inflight.add(setId);
+  const t0 = Date.now();
   try {
-    const r = await drive.folderSize(folderUid);
-    const v: FolderSize = { size: r.size, descendants: r.descendants, at: Date.now() };
+    const r = await drive.folderSize(folderUid, AbortSignal.timeout(FOLDER_SIZE_DEADLINE_MS));
+    const v: FolderSize = { size: r.size, descendants: r.descendants, at: Date.now(), ms: Date.now() - t0 };
     meta.set(key(setId), JSON.stringify(v));
+    meta.delete(failKey(setId));
     return v;
-  } catch {
+  } catch (e) {
+    const n = (lastFailure(setId)?.n ?? 0) + 1;
+    meta.set(failKey(setId), JSON.stringify({ at: Date.now(), n }));
+    const next = Math.min(FAIL_BACKOFF_MAX, FAIL_BACKOFF * 2 ** (n - 1)) / 3600_000;
+    console.warn(`[folder-size] Proton did not return the size of set ${setId} after ${Math.round((Date.now() - t0) / 1000)} s (${e instanceof Error ? e.message.slice(0, 120) : 'error'}); next try in ${next} h`);
     return cur;
   } finally {
     inflight.delete(setId);
@@ -52,4 +91,5 @@ export async function refreshFolderSize(drive: DriveService, setId: string, fold
 
 export function forgetFolderSize(setId: string): void {
   meta.delete(key(setId));
+  meta.delete(failKey(setId));
 }

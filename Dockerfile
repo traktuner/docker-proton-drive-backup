@@ -23,14 +23,18 @@ RUN npm run sdk:check && npm run build
 # scripts/fetch-restic.mjs reads the same two lines for tests and CI.
 # ---------------------------------------------------------------------------
 FROM node:26-trixie-slim AS restic
+ARG TARGETARCH
 # renovate: datasource=github-releases depName=restic/restic
 ARG RESTIC_VERSION=0.20.0
 ARG RESTIC_SHA256=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+ARG RESTIC_SHA256_ARM64=1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef
 ARG RESTIC_LICENSE_SHA256=6f08a01a9fab5b24e139a09f15cc24a73087c7bc09e3bacf099fdf2d767bf897
 RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf /var/lib/apt/lists/*
-ADD --checksum=sha256:${RESTIC_SHA256} https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2 /restic.bz2
+# amd64 is the tested platform; the arm64 image gets the matching binary, same version.
+ADD --checksum=sha256:${RESTIC_SHA256} https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2 /restic-amd64.bz2
+ADD --checksum=sha256:${RESTIC_SHA256_ARM64} https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_arm64.bz2 /restic-arm64.bz2
 ADD --checksum=sha256:${RESTIC_LICENSE_SHA256} https://raw.githubusercontent.com/restic/restic/v${RESTIC_VERSION}/LICENSE /restic-LICENSE
-RUN bunzip2 -c /restic.bz2 > /restic && chmod 0755 /restic && /restic version
+RUN bunzip2 -c "/restic-${TARGETARCH:-amd64}.bz2" > /restic && chmod 0755 /restic && /restic version
 
 # ---------------------------------------------------------------------------
 # Stage 3: runtime

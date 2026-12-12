@@ -2,6 +2,7 @@ import { runtime, uploadsBusy } from '@/server/drive';
 import { catalog } from '@/server/catalog';
 import { engineActivity } from '@/server/engine';
 import { gcStats } from '@/server/gc-stats';
+import { archiveDiagnosticsAll } from '@/server/archive/diagnostics';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,5 +25,7 @@ export async function GET() {
     listedDirs: catalog.listedSummary(),
     // Drive listings of running backups; a large idleS means the listing is stalled.
     activity: engineActivity(),
+    // Versioned sets: engine version, exit codes, catalog and parity counters (no keys, no file names).
+    versioned: archiveDiagnosticsAll(),
   });
 }

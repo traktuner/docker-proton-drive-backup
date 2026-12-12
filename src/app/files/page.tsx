@@ -69,6 +69,14 @@ export default function FilesPage() {
   const { toast } = useToast();
   const { status: authStatus, reconnect, reportAuthError } = useAuth();
   const [ready, setReady] = useState(false);
+  // Rescue mode (docker run … rescue): only import and restore a versioned backup.
+  const [rescue, setRescue] = useState<{ rescue: boolean; restoreVolume: boolean } | null>(null);
+  useEffect(() => {
+    fetch('/api/rescue')
+      .then((r) => r.json())
+      .then(setRescue)
+      .catch(() => setRescue({ rescue: false, restoreVolume: false }));
+  }, []);
   // "New backup set" folds away: open by default from tablet width up, closed on
   // phones (the sets come first there). The user's choice is remembered.
   const [creatorOpen, setCreatorOpen] = useState(true);
@@ -596,7 +604,30 @@ export default function FilesPage() {
             />
           </div>
         </section>
-        <section aria-labelledby="new-h" className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--panel)]/40 p-3 sm:p-4">
+        {rescue?.rescue && (
+          <section aria-labelledby="rescue-h" className="rounded-2xl border p-3 sm:p-4" style={{ borderColor: 'var(--signal-info)' }}>
+            <h2 id="rescue-h" className="text-sm font-semibold">Rescue mode</h2>
+            <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-[0.8125rem] text-[color:var(--muted)]">
+              <li>Open the Drive folder that holds “… (versioned)” on the right (or the backup folder itself).</li>
+              <li>
+                Click <strong className="text-[color:var(--text)]">Import this backup</strong> and give the recovery key or the recovery file.
+              </li>
+              <li>When it is ready, open Versions, pick a version and files, and use Restore to folder.</li>
+            </ol>
+            {!rescue.restoreVolume && (
+              <p className="mt-2 text-[0.8125rem]" style={{ color: 'var(--signal-warning)' }}>
+                No writable /restore volume: only Download works. Start the container with -v ./restore:/restore to restore into a folder.
+              </p>
+            )}
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-start">
+              <FilePane title="Proton Drive" badge="Backup" rootLabel="Drive" load={loadDrive} onPathChange={handleDrivePath} />
+              <button ref={importBtn} onClick={() => setImportOpen(true)} className="pbtn pbtn--solid px-4 py-2.5 text-sm">
+                Import this backup
+              </button>
+            </div>
+          </section>
+        )}
+        <section hidden={!!rescue?.rescue} aria-labelledby="new-h" className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--panel)]/40 p-3 sm:p-4">
           <button
             type="button"
             onClick={toggleCreator}

@@ -50,6 +50,15 @@ chmod 600 /data/proton/auth-session.json 2>/dev/null || true
 # so this is purely a safety net, not the session store.
 export HOME="${HOME:-/data/proton}"
 
+# Rescue mode (docs/design/versioned-backup.md §11): `docker run … rescue` starts
+# the same app on port 3005 for one purpose only: sign in, pick a versioned backup
+# on Drive, give its recovery key or file, and restore into /restore. No schedule.
+if [ "${1:-}" = "rescue" ]; then
+  export PDB_RESCUE=1
+  export PORT="${RESCUE_PORT:-3005}"
+  set -- node server.js
+fi
+
 # $DROP is intentionally unquoted so it word-splits into the setpriv/gosu prefix;
 # it is empty in the normal (root or compose-`user:`) case → just `exec "$@"`.
 # shellcheck disable=SC2086

@@ -72,7 +72,14 @@ services:
       #     (e.g. "/movies/..."). Both are exercised by the deployment smoke
       #     matrix (test/deployment/smoke.sh).
 
-      # (3) /config — OPTIONAL, declarative job deploy (Ansible/GitOps). Drop a
+      # (3) /restore — OPTIONAL, WRITABLE. Target of "Restore to folder" for
+      #     Versioned sets: each restore goes into a new folder
+      #     /restore/<set>/<date-time>/, nothing existing is overwritten. Without
+      #     this volume a Versioned set can still be downloaded (one file or one
+      #     folder as ZIP). /sources stays read-only either way.
+      # - ./restore:/restore
+
+      # (4) /config — OPTIONAL, declarative job deploy (Ansible/GitOps). Drop a
       #     "backup-sets.yaml" (or .yml / .json) here and the container auto-imports
       #     those backup sets on startup (idempotent, upsert by name). You only log
       #     in interactively once; the jobs are already there. Export the format
@@ -92,7 +99,7 @@ services:
       # change the mount target above.
       # - LOCAL_ROOT=/sources
 
-      # Where the declarative job config is read from (volume 3).
+      # Where the declarative job config is read from (volume 4).
       # - CONFIG_DIR=/config
 
       # SQLite job database path — keep it under /data so it persists.
@@ -117,6 +124,9 @@ services:
       # - GITHUB_REPO=traktuner/docker-proton-drive-backup
 
     restart: unless-stopped
+    # A running Versioned backup needs a few seconds to remove its lock when the
+    # container stops (the default 10 s can be too short on a slow link).
+    stop_grace_period: 60s
 
     # ---------------------------------------------------------------------------
     # HARDENING (safe defaults — the app needs no extra Linux capabilities)

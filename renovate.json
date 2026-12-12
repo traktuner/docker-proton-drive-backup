@@ -12,12 +12,19 @@
         "ky"
       ],
       "enabled": false
+    },
+    {
+      "description": "restic needs hand-updated checksums: never automerge.",
+      "matchDepNames": [
+        "restic/restic"
+      ],
+      "automerge": false
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "restic (backup engine of Versioned sets): version and checksum in the Dockerfile. The checksum must be updated with the version; CI fails the build on a mismatch.",
+      "description": "restic (backup engine of Versioned sets): version and both checksums (amd64, arm64) in the Dockerfile. Renovate updates only the version: update RESTIC_SHA256 and RESTIC_SHA256_ARM64 from the release's SHA256SUMS in the same PR; the build fails on a mismatch.",
       "managerFilePatterns": [
         "/(^|/)Dockerfile$/"
       ],

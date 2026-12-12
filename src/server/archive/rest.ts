@@ -357,11 +357,13 @@ export class RestAdapter {
     let keep = false;
     try {
       const hash = createHash('sha256');
+      const sha1 = createHash('sha1'); // for the SDK's upload check (expectedSha1)
       let size = 0;
       const fh = await fs.promises.open(/*turbopackIgnore: true*/ spool, 'w', 0o600);
       try {
         for await (const chunk of req as AsyncIterable<Buffer>) {
           hash.update(chunk);
+          sha1.update(chunk);
           size += chunk.length;
           await fh.write(chunk);
         }
@@ -377,7 +379,7 @@ export class RestAdapter {
       } else {
         const slot = type === 'data' ? this.packSlot : this.smallSlot;
         await slot(async () => {
-          await this.o.repo.upload(type, name, spool, size, AbortSignal.any([ctrl.signal, this.closing.signal]));
+          await this.o.repo.upload(type, name, spool, size, AbortSignal.any([ctrl.signal, this.closing.signal]), sha1.digest('hex'));
         });
       }
       if (type === 'locks') lockCatalog.record(this.setId, name, this.o.owner);

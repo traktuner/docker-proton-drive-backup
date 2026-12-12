@@ -144,8 +144,10 @@ is small. No tool offers parity over files; we build that ourselves.
 ```
 
 - The set folder holds only the warning file and one folder whose name is itself
-  a warning. The warning stays visible in every sort order. Whether "!" sorts
-  first in the Proton web app is not proven, and it is not needed.
+  a warning. With only two entries, both are visible at once in every sort
+  order. Measured: the Proton web app lists folders first, so `backup data - do
+  not modify` comes first and the warning file second; the "!" does not move the
+  file above the folder. The owner accepted this layout.
 - The README names a limit of about 30,000 items per folder. With 256 subfolders
   under `data/` and `stripes/`, 1 TB in 32 MiB packs puts about 130 files in one
   folder.
@@ -667,7 +669,7 @@ upload the sources 1:1 into the Versioned folder. Therefore:
 | Small-file path in the SDK | Count requests per upload of a small file | Adjust the budget in section 8 | pending |
 | Emergency path through rclone | Play it through with a real backup | Document only the rescue mode | Dropped by the owner (CAPTCHA 9001 on password login); replaced by "download `repo` with Proton's apps + restic", tested offline |
 | Rate limits during verify and clean-up | Log the 429 counter | Throttle harder | pending |
-| Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | pending |
+| Sort order in the Proton web app and the apps | Look at it | No action needed; the layout does not depend on it | Done (owner, web app): folders first, warning file second; layout stays |
 
 ## 16. Phases
 

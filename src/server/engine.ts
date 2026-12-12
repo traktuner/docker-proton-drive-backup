@@ -10,7 +10,7 @@ import { getUploadConfig } from './upload-config';
 import { getMirrorSafetyConfig } from './mirror-safety';
 import { mediaTypeFor } from './mime';
 import { makeThrottle } from './traffic';
-import { DriveError, driveErrorCode, type DriveService, type RemoteNode } from './proton/types';
+import { DriveError, driveErrorCode, type DriveService, type RemoteNode, type UploadOptions } from './proton/types';
 
 /**
  * Backup engine on the Proton Drive SDK.
@@ -1160,10 +1160,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   };
 
   /** Upload one file (new or changed), with reconciliation and retries. */
-  const processFile = async (f: { abs: string; rel: string; size: number; mtimeMs: number }, verdict: 'new' | 'changed', cat?: CatalogFile) => {
+  const processFile = async (f: { abs: string; rel: string; size: number; mtimeMs: number }, verdict: 'new' | 'changed', cat?: CatalogFile, localSha1?: string) => {
     const relDir = path.posix.dirname(f.rel);
     const name = path.posix.basename(f.rel);
-    const opts = {
+    const opts: UploadOptions = {
+      // The SHA-1 the change check computed: the SDK verifies the upload against it.
+      ...(localSha1 && { expectedSha1: localSha1 }),
       mediaType: mediaTypeFor(name),
       thumbnails: !spec.skipThumbnails,
       signal: hooks.signal,
@@ -1299,6 +1301,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
           noteFailed(f.rel, describeUploadError(e));
           return;
         }
+        if (code === 'INTEGRITY' && opts.expectedSha1) {
+          // Changed after we hashed it: upload what is there now, once, without the pin.
+          log(`  note: ${f.rel} changed during upload; uploading the current content`);
+          delete opts.expectedSha1;
+          continue;
+        }
         if (code === 'NOT_FOUND' && attempt === 1) {
           // A cached folder uid went stale (folder deleted on Drive): resolve again.
           await ctx.forgetDir(relDir);
@@ -1427,6 +1435,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       if (ctx.isExcluded(file.rel)) continue; // excluded = left alone (and kept on Drive)
       const cat = catalog.getFile(spec.setId, file.rel);
       let verdict = diffFile(file, cat);
+      let localSha1: string | undefined;
       if (spec.mode === 'add' && cat) verdict = 'unchanged'; // add never updates
       if (verdict === 'hash') {
         // Same size, mtime drifted. Compare content: against our recorded digest, or
@@ -1440,6 +1449,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
             known = remote && !remote.trashed ? remote.sha1 : null;
           }
           const local = known ? await sha1File(file.abs) : null;
+          localSha1 = local ?? undefined;
           if (known && local === known) {
             unchangedCount++;
             record(file.rel, file.size, file.mtimeMs, local, uid); // refresh mtime: no hashing next time
@@ -1481,7 +1491,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
       }
       if (verdict === 'new') newCount++;
       else changedCount++;
-      await schedule(() => processFile(file, verdict as 'new' | 'changed', cat));
+      await schedule(() => processFile(file, verdict as 'new' | 'changed', cat, localSha1));
     }
     if (cancelled || sessionDead) break;
     removed?.finish();

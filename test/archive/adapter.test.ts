@@ -69,6 +69,8 @@ describeRestic('restic against the REST adapter on the fake Drive', () => {
     expect(drive.at('Server (versioned)/backup data - do not modify/repo/config')).toBeTruthy();
     expect(repoCatalog.list(setId, 'snapshots')).toHaveLength(1);
     expect(repoCatalog.list(setId, 'locks')).toHaveLength(0);
+    // Every upload carried the SHA-1 computed while spooling (SDK expectedSha1).
+    expect(drive.sha1Pinned).toBe(drive.calls.uploadNew);
   }, 60_000);
 
   it('check --read-data reads every pack through the adapter', async () => {

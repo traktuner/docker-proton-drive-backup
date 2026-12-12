@@ -63,6 +63,7 @@ export async function createRuntime(opts) {
     const buf = fs.readFileSync(f.abs);
     o.onProgress?.(buf.length);
     const sha1 = createHash('sha1').update(buf).digest('hex');
+    if (o.expectedSha1 && o.expectedSha1 !== sha1) throw new DriveError('INTEGRITY', 'content does not match the expected SHA-1');
     n.revisions.push({ size: buf.length, mtimeMs: Math.round(f.mtimeMs), sha1 });
     fs.mkdirSync(BLOBS, { recursive: true });
     fs.writeFileSync(blobOf(n.uid, n.revisions.length), buf);

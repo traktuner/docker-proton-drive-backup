@@ -129,6 +129,13 @@ function stallGuard(parent: AbortSignal | undefined, ms: number) {
   };
 }
 
+/** SHA-1 of a local file (hex), streamed. */
+export async function sha1Of(file: string): Promise<string> {
+  const h = createHash('sha1');
+  for await (const c of fs.createReadStream(/*turbopackIgnore: true*/ file)) h.update(c as Buffer);
+  return h.digest('hex');
+}
+
 export class DriveRepo {
   readonly setId: string;
   readonly counters: RepoCounters = { waits: 0, uploads: 0, uploadBytes: 0, downloads: 0, downloadBytes: 0, blockHits: 0, restoredFromTrash: 0, movedBack: 0, rebuilt: 0 };
@@ -458,8 +465,10 @@ export class DriveRepo {
    * between confirmation and record) is adopted when the size matches: names are
    * SHA-256 hashes of the content.
    */
-  async upload(type: FileType, name: string, spoolPath: string, size: number, signal?: AbortSignal): Promise<RepoFile> {
+  async upload(type: FileType, name: string, spoolPath: string, size: number, signal?: AbortSignal, sha1?: string): Promise<RepoFile> {
     const d = this.o.drive;
+    // The SDK checks the uploaded content against this SHA-1 (computed while spooling).
+    const expectedSha1 = sha1 ?? (await sha1Of(spoolPath));
     const key = this.folderKeyFor(type, name);
     let overrideDraft = false;
     let attempt = 0;
@@ -476,6 +485,7 @@ export class DriveRepo {
             onProgress: () => guard.touch(),
             throttle: this.o.throttle,
             overrideDraft,
+            expectedSha1,
           });
           return { nodeUid: r.nodeUid, parentUid };
         } catch (e) {

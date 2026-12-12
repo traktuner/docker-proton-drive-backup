@@ -413,9 +413,17 @@ The check runs **in the background on the server**:
 
 - You can close the dialog or the browser. The set's row shows the progress
   ("1,200 of 394,000 items · 5.2 items/s · about 21 h left") with **Stop check**.
-- **Backups and restores come first.** While any set runs or restores, the check
-  pauses and then continues. When Proton asks the app to slow down (429 or server
-  errors), the check pauses and then checks one item at a time for a while.
+- **Backups and restores come first.** While any set runs, restores, downloads or
+  runs a test restore, the check pauses; then it lists the folders it was working
+  on again (the backup may have changed them) and continues. When Proton asks the
+  app to slow down (429 or server errors), the check pauses and then checks one
+  item at a time for a while. While Proton cannot be reached at all, the check
+  waits and tries again (for up to about 2.5 hours per item) instead of reporting
+  the items as unreachable.
+- **Sign-in:** a check starts only while the app is signed in to Proton. After a
+  sign-out it waits and continues after the next sign-in.
+- **If the set changes** during the check (its folder on Drive or its target),
+  the check ends with "could not run": start it again.
 - **After a restart** (container update, `docker stop`) the check continues where
   it stopped, about a minute after the start. Until it is complete, it never shows
   a result, so an interrupted check is never reported as "ok".

@@ -273,7 +273,7 @@ async function checkPar([rel = 'check1kb', ks = '1,2,4,8', level = 'quick']: str
   const set = backupSets.all().find((x) => x.name === `check-${rel}`);
   if (!set?.folderUid) throw new Error(`no uploaded set check-${rel}`);
   const rt = await runtime();
-  const { expectedTree } = await import('@/server/drive-check');
+  const { expectedTree, compareFolder } = await import('@/server/drive-check');
   const expected = expectedTree(set.id, set.targetSubfolder);
   const status = () => ({ ...(rt.requestStats().byStatus ?? {}) }) as Record<string, number>;
   for (const k of ks.split(',').map(Number)) {
@@ -296,7 +296,7 @@ async function checkPar([rel = 'check1kb', ks = '1,2,4,8', level = 'quick']: str
     const walk = async (uid: string, exp: typeof expected | undefined): Promise<void> => {
       const folder = await s.node(uid);
       const kids = await s.children(folder);
-      if (exp) findings += (await s.compare(folder, kids, exp)).length;
+      if (exp) findings += compareFolder(folder.uid, kids, exp).length;
       const subs: Promise<void>[] = [];
       await Promise.all(
         kids.map(async (c) => {

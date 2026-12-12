@@ -43,7 +43,7 @@ describe('"On Drive" size (getFolderSize)', () => {
     expect(folderSizeDue('s3', false, Date.now() + SLOW_SIZE_TTL)).toBe(true);
   });
 
-  it('after a failure it waits 12 h, then longer; a success ends the back-off; the whole call has a deadline', async () => {
+  it('after a failure it waits 1 h, then 12 h and longer; a success ends the back-off; the whole call has a deadline', async () => {
     const drive = new FakeDrive();
     const f = drive.mkdirp('S4');
     let signal: AbortSignal | undefined;
@@ -71,14 +71,37 @@ describe('"On Drive" size (getFolderSize)', () => {
     const calls = drive.calls.folderSize;
     await refreshFolderSize(drive, 's4', f.uid, true); // a run right after: no new request
     expect(drive.calls.folderSize).toBe(calls);
+    expect(folderSizeDue('s4', true, Date.now() + 59 * 60_000)).toBe(false);
+    expect(folderSizeDue('s4', true, Date.now() + 3600_000 + 1)).toBe(true);
+    meta.set('driveSizeFail:s4', JSON.stringify({ at: Date.now(), n: 2 })); // second failure in a row: 12 h
     expect(folderSizeDue('s4', true, Date.now() + 11 * 3600_000)).toBe(false);
     expect(folderSizeDue('s4', true, Date.now() + 12 * 3600_000 + 1)).toBe(true);
-    meta.set('driveSizeFail:s4', JSON.stringify({ at: Date.now(), n: 3 })); // third failure in a row: 48 h
+    meta.set('driveSizeFail:s4', JSON.stringify({ at: Date.now(), n: 4 })); // fourth: 48 h
     expect(folderSizeDue('s4', true, Date.now() + 47 * 3600_000)).toBe(false);
+    expect(folderSizeDue('s4', true, Date.now() + 48 * 3600_000 + 1)).toBe(true);
     meta.set('driveSizeFail:s4', JSON.stringify({ at: 0, n: 1 }));
     await refreshFolderSize(drive, 's4', f.uid, true);
     expect(cachedFolderSize('s4')).toMatchObject({ descendants: 0 });
     expect(meta.get('driveSizeFail:s4')).toBeNull();
     void FOLDER_SIZE_TTL;
+  });
+
+  it('a set deleted while Proton computes its size leaves nothing behind', async () => {
+    const drive = new FakeDrive();
+    const f = drive.mkdirp('S5');
+    let answer!: () => void;
+    const orig = drive.folderSize.bind(drive);
+    drive.folderSize = async (uid: string) => {
+      await new Promise<void>((r) => (answer = r));
+      return orig(uid);
+    };
+    const p = refreshFolderSize(drive, 's5', f.uid, true);
+    await new Promise((r) => setTimeout(r, 0));
+    forgetFolderSize('s5');
+    answer();
+    expect(await p).toBeNull();
+    expect(cachedFolderSize('s5')).toBeNull();
+    expect(meta.get('driveSize:s5')).toBeNull();
+    expect(meta.get('driveSizeFail:s5')).toBeNull();
   });
 });

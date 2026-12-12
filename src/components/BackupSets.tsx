@@ -27,7 +27,7 @@ interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   /** "Check on Drive" (background job on the server): progress, or the last result. */
   check?: {
     progress: CheckProgress | null;
-    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; problems: number; checkedNodes: number; total: number | null } | null;
+    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; failed?: boolean; problems: number; checkedNodes: number; total: number | null } | null;
   };
 }
 
@@ -186,6 +186,7 @@ export default function BackupSets({
             const l = n.check.last;
             if (l.ok) toast(`“${n.name}” checked on Drive: everything matches`, 'success');
             else if (l.cancelled) toast(`Check of “${n.name}” stopped`, 'info');
+            else if (l.failed) toast(`Check of “${n.name}” could not run. Open Check on Drive for details.`, 'error');
             else toast(`Check of “${n.name}” found problems. Open Check on Drive for details.`, 'error');
           }
           if (prev?.lastStatus === 'running' && n.lastStatus !== 'running') {
@@ -863,7 +864,9 @@ export default function BackupSets({
                             ? `Checked on Drive ${relTime(s.check.last.at)}: everything matches`
                             : s.check.last.cancelled
                               ? `Check on Drive stopped ${relTime(s.check.last.at)} after ${s.check.last.checkedNodes.toLocaleString('en')} of ${(s.check.last.total ?? s.check.last.checkedNodes).toLocaleString('en')} items`
-                              : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
+                              : s.check.last.failed
+                                ? `Check on Drive ${relTime(s.check.last.at)} could not run. Show details`
+                                : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
                         </button>
                       </p>
                     )

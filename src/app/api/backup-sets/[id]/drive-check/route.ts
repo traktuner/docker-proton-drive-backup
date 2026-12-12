@@ -1,4 +1,5 @@
 import { backupSets } from '@/server/db';
+import { runtime } from '@/server/drive';
 import { startCheck, checkProgress, lastCheck, cancelCheck, checkEstimate, type CheckLevel } from '@/server/drive-check';
 
 export const dynamic = 'force-dynamic';
@@ -24,6 +25,8 @@ export async function POST(req: Request, { params }: Ctx) {
   const id = (await params).id;
   const level = (new URL(req.url).searchParams.get('level') ?? 'quick') as CheckLevel;
   if (level !== 'quick' && level !== 'full') return Response.json({ error: 'level must be quick or full' }, { status: 400 });
+  const rt = await runtime().catch(() => null);
+  if (!rt?.hasSession()) return Response.json({ error: 'Sign in to Proton first.' }, { status: 409 });
   const r = startCheck(id, level);
   if (!r.ok) return Response.json({ error: r.error }, { status: r.status });
   return Response.json({ ok: true, resumed: !!r.resumed });

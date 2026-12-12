@@ -1,5 +1,4 @@
 import { getDb, meta, backupSets, tx } from './db';
-import { catalog } from './catalog';
 import { runtime } from './drive';
 import { anyBackupSetBusy } from './backup-lock';
 import { DriveError, type CheckNode, type CheckSession, type ExpectedNode, type VerifyTreeResult } from './proton/types';
@@ -76,6 +75,10 @@ interface Live {
   /** activeMs of the job when this worker started, and when. */
   base: { activeMs: number; at: number; requests: number };
   done: Promise<void>;
+  /** Finished, stopped or deleted: nothing may write to the job any more. */
+  closed: boolean;
+  /** Counts the backup pauses: a folder in work lists its children again after one. */
+  epoch: number;
 }
 
 export const NODE_PARALLEL = Math.max(1, Math.min(8, Number(process.env.PDB_CHECK_PARALLEL) || 4));
@@ -218,6 +221,7 @@ export function checkView(setId: string) {
       at: last.at,
       ok: last.ok,
       cancelled: !!last.cancelled,
+      failed: !!last.error,
       problems: last.ok ? 0 : last.messages.length,
       checkedNodes: last.checkedNodes,
       total: last.total ?? null,
@@ -253,8 +257,13 @@ function subtree(setId: string): { items: number; bytes: number } | null {
   return { items: r.n + 1, bytes: r.b };
 }
 
+const estimates = new Map<string, { at: number; v: { items: number; bytes: number } | null }>();
+
+/** The duration estimate for the dialog (the catalog count is cached for a minute). */
 export function checkEstimate(setId: string) {
-  const t = subtree(setId);
+  let e = estimates.get(setId);
+  if (!e || Date.now() - e.at > 60_000) estimates.set(setId, (e = { at: Date.now(), v: subtree(setId) }));
+  const t = e.v;
   if (!t) return null;
   const r = rates();
   const quick = Math.round(t.items * r.quick);
@@ -324,31 +333,51 @@ const fileNode = (name: string, r: { size: number | null; sha1: string | null })
   ...(r.size != null && r.size >= 0 && { expectedSizeInBytes: r.size }),
 });
 
-/** One folder's direct children as the catalog knows them (subfolders without their content). */
+/**
+ * One folder's direct children as the catalog knows them (subfolders without their
+ * content). The filtering runs in SQLite: on a set with 400,000 items no row object
+ * is built for anything deeper than the folder's own children.
+ */
+/** Whether the record still has the folder (its own row, or anything inside it). */
+function inRecord(setId: string, subfolder: string, rel: string): boolean {
+  const path = `${subfolder}/${rel}`;
+  return !!getDb().prepare('SELECT 1 FROM backup_catalog WHERE set_id = ? AND (rel = ? OR (rel >= ? AND rel < ?)) LIMIT 1').get(setId, path, `${path}/`, `${path}0`);
+}
+
 export function expectedFolder(setId: string, subfolder: string, rel: string): ExpectedNode {
   const prefix = `${subfolder}/${rel ? `${rel}/` : ''}`;
-  const node: ExpectedNode = {
-    name: rel ? rel.slice(rel.lastIndexOf('/') + 1) : subfolder,
-    children: [],
-  };
-  const dirs = new Set<string>();
-  const it = getDb()
-    .prepare('SELECT rel, kind, size, sha1 FROM backup_catalog WHERE set_id = ? AND rel >= ? AND rel < ?')
-    .iterate(setId, prefix, `${prefix.slice(0, -1)}0`) as Iterable<{
-    rel: string;
-    kind: string;
-    size: number | null;
-    sha1: string | null;
-  }>;
-  for (const r of it) {
-    const rest = r.rel.slice(prefix.length);
-    const i = rest.indexOf('/');
-    if (i >= 0) dirs.add(rest.slice(0, i));
-    else if (r.kind === 'dir') dirs.add(rest);
-    else node.children!.push(fileNode(rest, r));
-  }
-  for (const d of dirs) node.children!.push({ name: d, children: [] });
+  const node: ExpectedNode = { name: rel ? rel.slice(rel.lastIndexOf('/') + 1) : subfolder, children: [] };
+  const db = getDb();
+  const from = prefix.length + 1;
+  const range = [setId, prefix, `${prefix.slice(0, -1)}0`, from] as const;
+  const files = db
+    .prepare("SELECT substr(rel, ?4) AS name, size, sha1 FROM backup_catalog WHERE set_id = ?1 AND rel >= ?2 AND rel < ?3 AND kind = 'file' AND instr(substr(rel, ?4), '/') = 0")
+    .all(...range) as { name: string; size: number | null; sha1: string | null }[];
+  for (const f of files) node.children!.push(fileNode(f.name, f));
+  // Subfolders: their own rows, and the first segment of anything deeper (a folder
+  // without its own row still exists on Drive).
+  const dirs = db
+    .prepare(
+      "SELECT DISTINCT CASE WHEN instr(substr(rel, ?4), '/') = 0 THEN substr(rel, ?4) ELSE substr(rel, ?4, instr(substr(rel, ?4), '/') - 1) END AS name FROM backup_catalog WHERE set_id = ?1 AND rel >= ?2 AND rel < ?3 AND (kind = 'dir' OR instr(substr(rel, ?4), '/') > 0)",
+    )
+    .all(...range) as { name: string }[];
+  for (const d of dirs) node.children!.push({ name: d.name, children: [] });
   return node;
+}
+
+/**
+ * Missing and unexpected children of a folder (the SDK's verifyExpectedNodeChildren,
+ * which compares in O(n²): a folder with 30,000 items would block the server).
+ * A child whose name cannot be decrypted is always unexpected.
+ */
+export function compareFolder(folderUid: string, kids: CheckNode[], expected: ExpectedNode): VerifyTreeResult[] {
+  const out: VerifyTreeResult[] = [];
+  const actual = new Set(kids.map((k) => k.name).filter((x): x is string => x != null));
+  const wanted = new Set((expected.children ?? []).map((c) => c.name));
+  for (const name of wanted) if (!actual.has(name)) out.push({ type: 'expected_structure_missing_node', name, parentUid: folderUid });
+  for (const k of kids)
+    if (k.name == null || !wanted.has(k.name)) out.push({ type: 'expected_structure_unexpected_node', name: k.name ?? undefined, nodeUid: k.uid, parentUid: folderUid });
+  return out;
 }
 
 /* ---------------- findings ---------------- */
@@ -434,48 +463,16 @@ export type StartResult = { ok: true; resumed?: boolean } | { ok: false; status:
 export function startCheck(setId: string, level: CheckLevel): StartResult {
   const set = backupSets.get(setId);
   if (!set) return { ok: false, status: 404, error: 'not found' };
-  if (st.live?.job.setId === setId)
-    return {
-      ok: false,
-      status: 409,
-      error: 'This set is already being checked.',
-    };
-  if (st.live)
-    return {
-      ok: false,
-      status: 409,
-      error: 'Another set is being checked. Start this one when it finishes.',
-    };
+  if (st.live?.job.setId === setId) return { ok: false, status: 409, error: 'This set is already being checked.' };
+  if (st.live) return { ok: false, status: 409, error: 'Another set is being checked. Start this one when it finishes.' };
   const other = persistedJob();
-  if (other && other.setId !== setId)
-    return {
-      ok: false,
-      status: 409,
-      error: 'The check of another set continues after the restart. Stop it first or wait until it finishes.',
-    };
+  if (other && other.setId !== setId) return { ok: false, status: 409, error: 'The check of another set continues after the restart. Stop it first or wait until it finishes.' };
   if (other) {
     launch(other, true);
     return { ok: true, resumed: true };
   }
-  if (!set.folderUid)
-    return {
-      ok: false,
-      status: 409,
-      error: 'Run the set once first: there is nothing on Drive to check yet.',
-    };
-  const total = subtree(setId)?.items ?? 1;
-  const job: Job = {
-    setId,
-    level,
-    startedAt: Date.now(),
-    total,
-    checked: 0,
-    counts: {},
-    samples: {},
-    requests: 0,
-    activeMs: 0,
-    resumed: 0,
-  };
+  if (!set.folderUid) return { ok: false, status: 409, error: 'Run the set once first: there is nothing on Drive to check yet.' };
+  const job: Job = { setId, level, startedAt: Date.now(), total: subtree(setId)?.items ?? 1, checked: 0, counts: {}, samples: {}, requests: 0, activeMs: 0, resumed: 0 };
   const split = splitUids(setId);
   tx(() => {
     getDb().prepare('DELETE FROM drive_check_folders WHERE set_id = ?').run(setId);
@@ -511,15 +508,17 @@ export async function suspendChecks(waitMs = 5_000) {
 /** Scheduler tick: continue a check that a restart (or a lost session) interrupted. */
 export async function resumeChecks(): Promise<boolean> {
   if (st.live) return false;
-  const job = persistedJob();
-  if (!job) return false;
-  if (!backupSets.get(job.setId)) {
-    dropJob(job.setId);
+  const first = persistedJob();
+  if (!first) return false;
+  if (!backupSets.get(first.setId)) {
+    dropJob(first.setId);
     return false;
   }
   const rt = await runtime().catch(() => null);
-  if (!rt?.hasSession()) return false;
-  if (st.live) return false;
+  if (!rt?.hasSession() || st.live) return false;
+  // Read it again: the user may have stopped it while the runtime started.
+  const job = readJob(first.setId);
+  if (!job) return false;
   launch(job, true);
   return true;
 }
@@ -537,8 +536,11 @@ function launch(job: Job, resumed: boolean) {
     pausedMs: 0,
     base: { activeMs: job.activeMs, at: Date.now(), requests: job.requests },
     done: Promise.resolve(),
+    closed: false,
+    epoch: 0,
   };
   st.live = live;
+  st.backoff.seen = -1; // count Proton's answers from now on, not from before this check
   live.done = work(live)
     .catch((e) => console.error('[drive-check]', e))
     .finally(() => {
@@ -575,12 +577,15 @@ function finish(job: Job, o: { cancelled?: boolean; error?: string }) {
   if (done) learnRate(job);
 }
 
+/** Folders continued in "<name> · part N" and their parts (all of them, no display limit). */
 function splitUids(setId: string): Set<string> {
   const split = new Set<string>();
-  for (const p of catalog.partsSummary(setId)) {
-    const dir = catalog.getDir(setId, p.rel);
-    if (dir?.nodeUid) split.add(dir.nodeUid);
-    for (const x of catalog.parts(setId, p.rel)) split.add(x.nodeUid);
+  const rows = getDb()
+    .prepare('SELECT p.node_uid AS part, c.node_uid AS dir FROM drive_parts p LEFT JOIN backup_catalog c ON c.set_id = p.set_id AND c.rel = p.rel WHERE p.set_id = ?')
+    .all(setId) as { part: string | null; dir: string | null }[];
+  for (const r of rows) {
+    if (r.part) split.add(r.part);
+    if (r.dir) split.add(r.dir);
   }
   return split;
 }
@@ -588,6 +593,13 @@ function splitUids(setId: string): Set<string> {
 /* ---------------- the worker ---------------- */
 
 class Stopped extends Error {}
+/** The set's target or folder changed during the check: what was expected no longer applies. */
+class SetChanged extends Error {}
+
+const TRANSIENT_CODES = new Set(['NETWORK', 'SERVER', 'RATE_LIMITED', 'UNKNOWN', 'CANCELLED']);
+const transientError = (e: unknown) => !(e instanceof DriveError) || TRANSIENT_CODES.has(e.code);
+/** Retries while Proton seems unreachable, each after a growing back-off (≈ 2.5 h in all), before an item counts as unreachable. */
+const OUTAGE_TRIES = 20;
 
 async function work(l: Live) {
   const { job, ctrl } = l;
@@ -597,25 +609,28 @@ async function work(l: Live) {
   let session: CheckSession | null = null;
   const rt = await runtime();
   const reqAtStart = rt.requestStats().total;
-  const gone = () => signal.reason === 'deleted';
+  // Nothing is written once the job is closed (finished, stopped, deleted).
+  const gone = () => l.closed || signal.reason === 'deleted';
   const save = () => {
-    if (gone()) return; // the set is deleted: write nothing back
+    if (gone()) return;
     job.activeMs = Math.max(0, activeMs(l));
     job.requests = l.base.requests + (rt.requestStats().total - reqAtStart);
     meta.set(jobKey(job.setId), JSON.stringify(job));
   };
+  const close = () => {
+    save();
+    l.closed = true;
+  };
+  let failure: { e: unknown } | null = null;
   try {
     if (!rt.openCheck) throw new Error('This build cannot check on Drive.');
-    session = rt.openCheck({
-      content: job.level === 'full' ? true : 'peakOnly',
-      signal,
-    });
-    const split = splitUids(job.setId);
+    session = rt.openCheck({ content: job.level === 'full' ? true : 'peakOnly', signal });
+    let wake = () => {};
     const ctx: Ctx = {
       l,
       s: session,
-      set: { id: set.id, sub: set.targetSubfolder },
-      split,
+      set: { id: set.id, sub: set.targetSubfolder, folderUid: set.folderUid },
+      split: splitUids(job.setId),
       save,
       gone,
       rt,
@@ -624,10 +639,9 @@ async function work(l: Live) {
     };
     // A pool of folders: a new one starts as soon as one ends (a subfolder is
     // pending as soon as its parent's listing is committed). The first failure
-    // stops new folders; the ones in work end before the error goes on.
+    // stops everything (siblings via the abort); all folders in work end before
+    // the job is closed, so none writes after that.
     const inWork = new Map<string, Promise<void>>();
-    let failure: { e: unknown } | null = null;
-    let wake = () => {};
     const next = getDb().prepare("SELECT rel, node_uid, state, after, expected, split FROM drive_check_folders WHERE set_id = ? AND state != 'done' ORDER BY rel LIMIT ?");
     for (;;) {
       if (!failure && signal.aborted) failure = { e: new Stopped() };
@@ -639,7 +653,10 @@ async function work(l: Live) {
           inWork.set(
             f.rel,
             folder(ctx, f)
-              .catch((e) => void (failure ??= { e }))
+              .catch((e) => {
+                failure ??= { e };
+                if (!signal.aborted) ctrl.abort('error');
+              })
               .finally(() => inWork.delete(f.rel)),
           );
         }
@@ -648,16 +665,26 @@ async function work(l: Live) {
       await Promise.race([...inWork.values(), new Promise<void>((r) => (wake = r))]);
     }
     if (failure) throw failure.e;
-    save();
+    checkSet(ctx);
+    // Complete only if the walk really covered the set: the folder table must hold
+    // the set's folder and nothing may be left. An empty table is never "ok".
+    const rows = getDb().prepare("SELECT COUNT(*) AS n, SUM(state = 'done') AS d, SUM(rel = '') AS root FROM drive_check_folders WHERE set_id = ?").get(job.setId) as {
+      n: number;
+      d: number | null;
+      root: number | null;
+    };
+    close();
+    if (!rows.n || !rows.root || rows.d !== rows.n) return finish(job, { error: 'The check lost track of its progress. Start it again.' });
     finish(job, {});
   } catch (e) {
     const why = signal.reason;
     if (why === 'deleted') return;
-    save();
+    close();
     if (why === 'user') return finish(job, { cancelled: true });
     if (why === 'shutdown') return; // the job stays for the next start
     if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') return; // continues after the next sign-in
-    if (e instanceof Stopped) return;
+    if (e instanceof SetChanged) return finish(job, { error: 'The set was changed during the check (its folder on Drive or its target). Start the check again.' });
+    if (e instanceof Stopped) return finish(job, { error: 'The check stopped unexpectedly. Start it again.' });
     finish(job, { error: e instanceof Error ? e.message : String(e) });
   } finally {
     session?.dispose();
@@ -667,14 +694,11 @@ async function work(l: Live) {
 interface Ctx {
   l: Live;
   s: CheckSession;
-  set: { id: string; sub: string };
+  set: { id: string; sub: string; folderUid: string | null };
   split: Set<string>;
   save: () => void;
   gone: () => boolean;
-  rt: {
-    requestStats(): { byStatus?: Record<string, number> };
-    hasSession(): boolean;
-  };
+  rt: { requestStats(): { byStatus?: Record<string, number> }; hasSession(): boolean };
   slots: { active: number; waiting: (() => void)[] };
   /** A folder's listing is committed: its subfolders can start. */
   listed: () => void;
@@ -686,7 +710,7 @@ const childRel = (f: Folder, c: CheckNode) => {
   return f.rel ? `${f.rel}/${name}` : name;
 };
 
-/** Pause while any set runs or Proton pushes back; returns when the check may start a node. */
+/** Pause while any set runs, restores or downloads, or Proton pushes back; returns when the check may start a node. */
 async function gate(ctx: Ctx) {
   const l = ctx.l;
   for (;;) {
@@ -702,9 +726,22 @@ async function gate(ctx: Ctx) {
       return;
     }
     if (!l.pausedSince) l.pausedSince = Date.now();
+    // A backup may change what is on Drive: folders in work list their children again.
+    if (reason === 'backup' && l.paused !== 'backup') l.epoch++;
     l.paused = reason;
     await st.sleep(1_000, l.ctrl.signal);
   }
+}
+
+/** Start or extend a back-off: once per back-off window, so a burst of errors doubles it only once. */
+function backOff() {
+  const b = st.backoff;
+  const now = st.now();
+  if (now < b.until) return;
+  b.ms = Math.min(BACKOFF_MAX, Math.max(BACKOFF_MIN, b.ms * 2));
+  b.until = now + b.ms;
+  b.slowUntil = b.until + SLOW_FOR;
+  b.lastBad = now;
 }
 
 /** New 429 or 5xx answers since the last look: back off, then one node at a time for a while. */
@@ -713,19 +750,16 @@ function noteErrors(ctx: Ctx) {
   let bad = 0;
   for (const [code, v] of Object.entries(by)) if (code === '429' || code.startsWith('5')) bad += v;
   const b = st.backoff;
-  const now = st.now();
-  if (b.seen >= 0 && bad > b.seen) {
-    b.ms = Math.min(BACKOFF_MAX, Math.max(BACKOFF_MIN, b.ms * 2));
-    b.until = now + b.ms;
-    b.slowUntil = b.until + SLOW_FOR;
-    b.lastBad = now;
-  } else if (b.ms && now - b.lastBad > SLOW_FOR * 2) {
-    b.ms = 0;
-  }
+  if (b.seen >= 0 && bad > b.seen) backOff();
+  else if (b.ms && st.now() - b.lastBad > SLOW_FOR * 2) b.ms = 0;
   b.seen = bad;
 }
 
+const limit = () => (st.now() < st.backoff.slowUntil ? 1 : NODE_PARALLEL);
+
+/** A place among the NODE_PARALLEL items in work; waiters keep their order (the commit point moves in that order). */
 async function slot(ctx: Ctx) {
+  let woken = false;
   for (;;) {
     try {
       await gate(ctx);
@@ -733,21 +767,26 @@ async function slot(ctx: Ctx) {
       ctx.slots.waiting.shift()?.(); // pass the wake-up on, or the next waiter never leaves
       throw e;
     }
-    const limit = st.now() < st.backoff.slowUntil ? 1 : NODE_PARALLEL;
-    if (ctx.slots.active < limit) {
+    if (ctx.slots.active < limit()) {
       ctx.slots.active++;
       return;
     }
-    await new Promise<void>((r) => ctx.slots.waiting.push(r));
+    await new Promise<void>((r) => (woken ? ctx.slots.waiting.unshift(r) : ctx.slots.waiting.push(r)));
+    woken = true;
   }
 }
 
 function free(ctx: Ctx) {
   ctx.slots.active--;
-  ctx.slots.waiting.shift()?.();
+  // Wake as many as may run now (after a slow phase, more than one).
+  for (let n = limit() - ctx.slots.active; n > 0 && ctx.slots.waiting.length; n--) ctx.slots.waiting.shift()!();
 }
 
-/** A Drive call with retries: back-off on passing errors, Stop and sign-out end it. */
+/**
+ * A Drive call with retries. Stop and sign-out end it, a node that is gone ends it.
+ * Passing errors back off (growing); while Proton seems unreachable the folder
+ * waits (≈ 2.5 h in all) instead of being written off.
+ */
 async function retry<T>(ctx: Ctx, fn: () => Promise<T>): Promise<T> {
   for (let i = 1; ; i++) {
     await gate(ctx);
@@ -756,17 +795,32 @@ async function retry<T>(ctx: Ctx, fn: () => Promise<T>): Promise<T> {
     } catch (e) {
       if (ctx.l.ctrl.signal.aborted) throw new Stopped();
       if (e instanceof DriveError && (e.code === 'UNAUTHENTICATED' || e.code === 'NOT_FOUND')) throw e;
-      if (i >= FOLDER_TRIES) throw e;
+      if (!ctx.rt.hasSession()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+      if (!transientError(e) && i >= FOLDER_TRIES) throw e;
+      if (i >= OUTAGE_TRIES) throw e;
       noteErrors(ctx);
-      await st.sleep(Math.min(60_000, 2_000 * 2 ** i), ctx.l.ctrl.signal);
+      if (i < FOLDER_TRIES) await st.sleep(Math.min(60_000, 2_000 * 2 ** i), ctx.l.ctrl.signal);
+      else backOff();
     }
   }
 }
 
-async function folder(ctx: Ctx, f: Folder) {
+/** The set must still be the one the check started with. */
+function checkSet(ctx: Ctx) {
+  const cur = backupSets.get(ctx.set.id);
+  if (!cur) {
+    ctx.l.ctrl.abort('deleted');
+    throw new Stopped();
+  }
+  if (cur.targetSubfolder !== ctx.set.sub || cur.folderUid !== ctx.set.folderUid) throw new SetChanged();
+}
+
+async function folder(ctx: Ctx, f: Folder): Promise<void> {
   const { l, s } = ctx;
   const job = l.job;
   const db = getDb();
+  checkSet(ctx);
+  const epoch = l.epoch;
   let node: CheckNode;
   let kids: CheckNode[];
   try {
@@ -774,13 +828,11 @@ async function folder(ctx: Ctx, f: Folder) {
     kids = await retry(ctx, () => s.children(node, l.ctrl.signal));
   } catch (e) {
     if (e instanceof Stopped || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
-    // Gone since it was listed (a backup moved or removed it), or unreachable after
-    // retries: the folder counts as one item Proton could not give us.
+    // Gone since it was listed and no longer in the record: a backup removed it, nothing to report.
+    // Otherwise (gone although expected, or unreachable for hours) it counts as one item Proton could not give us.
+    const removed = f.rel !== '' && e instanceof DriveError && e.code === 'NOT_FOUND' && !inRecord(ctx.set.id, ctx.set.sub, f.rel);
     const t: Tally = { counts: {}, samples: {} };
-    tally(t, [{ type: 'sdk_error', name: f.rel || ctx.set.sub }], {
-      ...f,
-      rel: '',
-    });
+    if (!removed) tally(t, [{ type: 'sdk_error', name: f.rel || ctx.set.sub }], { ...f, rel: '' });
     if (ctx.gone()) return;
     tx(() => {
       merge(job, t);
@@ -789,112 +841,150 @@ async function folder(ctx: Ctx, f: Folder) {
     });
     return;
   }
-  kids.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0));
-  const expected = f.expected ? expectedFolder(ctx.set.id, ctx.set.sub, f.rel) : undefined;
-  const byName = new Map((expected?.children ?? []).map((c) => [c.name, c]));
+  let relist = false;
+  try {
+    checkSet(ctx);
+    kids.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0));
+    const expected = f.expected ? expectedFolder(ctx.set.id, ctx.set.sub, f.rel) : undefined;
+    const byName = new Map((expected?.children ?? []).map((c) => [c.name, c]));
 
-  if (f.state === 'pending') {
-    // The listing step: missing and unexpected children, the subfolders to walk,
-    // and (for the set's folder) the folder node itself — one transaction.
-    const t: Tally = { counts: {}, samples: {} };
-    let checked = 0;
-    if (expected) tally(t, await s.compare(node, kids, expected), f);
-    if (f.rel === '') {
-      await slot(ctx);
-      try {
-        tally(t, await verifyOnce(ctx, node, undefined), f);
-        checked = 1;
-      } finally {
-        free(ctx);
-      }
-    }
-    if (ctx.gone()) throw new Stopped();
-    const ins = db.prepare("INSERT OR IGNORE INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?)");
-    tx(() => {
-      for (const c of kids) {
-        if (!c.folder) continue;
-        const part = c.name != null && / · part \d+$/.test(c.name);
-        const known = !!(expected && c.name != null && byName.get(c.name)?.children && !part);
-        ins.run(job.setId, childRel(f, c), c.uid, known ? 1 : 0, part || ctx.split.has(c.uid) ? 1 : 0);
-      }
-      merge(job, t);
-      job.checked += checked;
-      db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ?").run(job.setId, f.rel);
-      ctx.save();
-    });
-    ctx.listed();
-  }
-
-  // The children after the checkpoint, NODE_PARALLEL at a time (shared over folders).
-  const todo = f.after == null ? kids : kids.filter((c) => sortKey(c) > f.after!);
-  const results: (VerifyTreeResult[] | undefined)[] = new Array(todo.length);
-  let next = 0; // first child not yet committed
-  let lastCommit = Date.now();
-  const commit = (all: boolean) => {
-    let end = next;
-    while (end < todo.length && results[end]) end++;
-    if (end === next && !all) return;
-    if (!all && end - next < COMMIT_EVERY && Date.now() - lastCommit < COMMIT_MS) return;
-    const t: Tally = { counts: {}, samples: {} };
-    for (let i = next; i < end; i++) tally(t, results[i]!, f);
-    const after = end > 0 ? sortKey(todo[end - 1]) : f.after;
-    const finished = all && end === todo.length;
-    if (ctx.gone()) return;
-    tx(() => {
-      merge(job, t);
-      job.checked += end - next;
-      db.prepare('UPDATE drive_check_folders SET after = ?, state = ? WHERE set_id = ? AND rel = ?').run(after, finished ? 'done' : 'listed', job.setId, f.rel);
-      ctx.save();
-    });
-    for (let i = next; i < end; i++) results[i] = []; // keep memory small
-    next = end;
-    lastCommit = Date.now();
-  };
-  let failure: unknown = null;
-  await Promise.all(
-    todo.map(async (c, i) => {
-      if (failure) return;
-      try {
+    if (f.state === 'pending') {
+      // The listing step: missing and unexpected children, the subfolders to walk,
+      // and (for the set's folder) the folder node itself — one transaction.
+      const t: Tally = { counts: {}, samples: {} };
+      let checked = 0;
+      if (expected) tally(t, compareFolder(node.uid, kids, expected), f);
+      if (f.rel === '') {
         await slot(ctx);
-      } catch (e) {
-        failure ??= e;
+        try {
+          tally(t, await verifyOnce(ctx, node, undefined, node.uid), f);
+          checked = 1;
+        } finally {
+          free(ctx);
+        }
+      }
+      if (ctx.gone()) throw new Stopped();
+      if (l.epoch !== epoch) {
+        relist = true; // a backup ran while the folder was listed: list it again
         return;
       }
-      try {
-        if (failure) return;
-        results[i] = await verifyOnce(ctx, c, c.name != null ? byName.get(c.name) : undefined);
-        commit(false);
-      } catch (e) {
-        failure ??= e;
-      } finally {
-        free(ctx);
-      }
-    }),
-  );
-  try {
-    if (failure) {
-      commit(false);
-      throw failure;
+      const ins = db.prepare("INSERT OR IGNORE INTO drive_check_folders (set_id, rel, node_uid, state, after, expected, split) VALUES (?, ?, ?, 'pending', NULL, ?, ?)");
+      tx(() => {
+        for (const c of kids) {
+          if (!c.folder) continue;
+          const part = c.name != null && / · part \d+$/.test(c.name);
+          const known = !!(expected && c.name != null && byName.get(c.name)?.children && !part);
+          ins.run(job.setId, childRel(f, c), c.uid, known ? 1 : 0, part || ctx.split.has(c.uid) ? 1 : 0);
+        }
+        merge(job, t);
+        job.checked += checked;
+        db.prepare("UPDATE drive_check_folders SET state = 'listed' WHERE set_id = ? AND rel = ?").run(job.setId, f.rel);
+        ctx.save();
+      });
+      ctx.listed();
     }
-    commit(true);
+
+    // The children after the checkpoint, NODE_PARALLEL at a time (shared over folders).
+    const todo = f.after == null ? kids : kids.filter((c) => sortKey(c) > f.after!);
+    const results: (VerifyTreeResult[] | undefined)[] = new Array(todo.length);
+    let next = 0; // first child not yet committed
+    let lastCommit = Date.now();
+    /** 'some': when enough is ready; 'flush': everything ready (on the way out); 'all': the folder is through. */
+    const commit = (mode: 'some' | 'flush' | 'all') => {
+      let end = next;
+      while (end < todo.length && results[end]) end++;
+      const finished = mode === 'all' && end === todo.length;
+      if (end === next && !finished) return;
+      if (mode === 'some' && end - next < COMMIT_EVERY && Date.now() - lastCommit < COMMIT_MS) return;
+      if (ctx.gone()) return;
+      const t: Tally = { counts: {}, samples: {} };
+      for (let i = next; i < end; i++) tally(t, results[i]!, f);
+      const after = end > 0 ? sortKey(todo[end - 1]) : f.after;
+      tx(() => {
+        merge(job, t);
+        job.checked += end - next;
+        db.prepare('UPDATE drive_check_folders SET after = ?, state = ? WHERE set_id = ? AND rel = ?').run(after, finished ? 'done' : 'listed', job.setId, f.rel);
+        ctx.save();
+      });
+      for (let i = next; i < end; i++) results[i] = []; // keep memory small
+      next = end;
+      lastCommit = Date.now();
+    };
+    let failure: unknown = null;
+    await Promise.all(
+      todo.map(async (c, i) => {
+        if (failure || relist) return;
+        try {
+          await slot(ctx);
+        } catch (e) {
+          failure ??= e;
+          return;
+        }
+        try {
+          if (failure || relist) return;
+          if (l.epoch !== epoch) {
+            relist = true; // a backup ran: list again from the checkpoint
+            return;
+          }
+          results[i] = await verifyOnce(ctx, c, c.name != null ? byName.get(c.name) : undefined, node.uid);
+          commit('some');
+        } catch (e) {
+          failure ??= e;
+        } finally {
+          free(ctx);
+        }
+      }),
+    );
+    if (failure || relist) {
+      commit('flush');
+      if (failure) throw failure;
+    } else commit('all');
   } finally {
     s.release([node, ...kids]);
   }
+  if (relist) {
+    const row = db.prepare('SELECT rel, node_uid, state, after, expected, split FROM drive_check_folders WHERE set_id = ? AND rel = ?').get(job.setId, f.rel) as unknown as
+      Folder | undefined;
+    if (row && row.state !== 'done') return folder(ctx, row);
+  }
 }
 
-/** Check one node; a result that may come from a passing network problem is checked once more. */
-async function verifyOnce(ctx: Ctx, c: CheckNode, expected: ExpectedNode | undefined): Promise<VerifyTreeResult[]> {
-  const first = await ctx.s.verify(c, expected, ctx.l.ctrl.signal);
-  if (ctx.l.ctrl.signal.aborted) throw new Stopped();
-  if (!first.some((r) => TRANSIENT.has(r.type))) return first;
-  noteErrors(ctx);
-  await gate(ctx);
-  const again = await ctx.s.verify(c, expected, ctx.l.ctrl.signal);
-  if (ctx.l.ctrl.signal.aborted) throw new Stopped();
-  // Signed out meanwhile: every node would fail the same way. Keep the job; it
-  // continues after the next sign-in instead of reporting the rest unreachable.
-  if (again.some((r) => TRANSIENT.has(r.type)) && !ctx.rt.hasSession()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
-  return again;
+/**
+ * Check one node. A result that may come from a passing problem is checked again;
+ * if Proton itself is unreachable (the parent folder cannot be read either), the
+ * check backs off and tries again rather than counting the item. Only an item that
+ * fails while Proton answers counts as a finding.
+ */
+async function verifyOnce(ctx: Ctx, c: CheckNode, expected: ExpectedNode | undefined, parentUid: string): Promise<VerifyTreeResult[]> {
+  const signal = ctx.l.ctrl.signal;
+  const attempt = async (): Promise<VerifyTreeResult[]> => {
+    try {
+      return await ctx.s.verify(c, expected, signal);
+    } catch (e) {
+      if (signal.aborted) throw new Stopped();
+      if (e instanceof DriveError && e.code === 'UNAUTHENTICATED') throw e;
+      return [{ type: 'sdk_error', name: c.name ?? undefined, nodeUid: c.uid, detail: e instanceof Error ? e.message.slice(0, 100) : 'error' }];
+    }
+  };
+  let answers = false; // Proton answered just before this attempt
+  for (let i = 1; ; i++) {
+    const r = await attempt();
+    if (signal.aborted) throw new Stopped();
+    if (!r.some((x) => TRANSIENT.has(x.type))) return r;
+    if (!ctx.rt.hasSession()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+    if (answers || i >= OUTAGE_TRIES) return r;
+    noteErrors(ctx);
+    if (i > 1) {
+      // Failed twice: is Proton there at all? If it is, one more try decides.
+      answers = await ctx.s
+        .node(parentUid, signal)
+        .then((n) => (ctx.s.release([n]), true))
+        .catch((e) => !transientError(e));
+      if (signal.aborted) throw new Stopped();
+      if (!answers) backOff();
+    }
+    await gate(ctx);
+  }
 }
 
 /** For tests: replace the pause clock and the back-off clock, reset the back-off. */

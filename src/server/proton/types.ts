@@ -278,11 +278,9 @@ export interface CheckNode {
 export interface CheckSession {
   node(uid: string, signal?: AbortSignal): Promise<CheckNode>;
   children(folder: CheckNode, signal?: AbortSignal): Promise<CheckNode[]>;
-  /** Structure findings of a folder: missing and unexpected children. */
-  compare(folder: CheckNode, children: CheckNode[], expected: ExpectedNode): Promise<VerifyTreeResult[]>;
   /** Signatures, metadata, expected name/size/SHA-1 and content (first block or all). */
   verify(node: CheckNode, expected?: ExpectedNode, signal?: AbortSignal): Promise<VerifyTreeResult[]>;
-  /** The walk is done with these nodes (memory). */
+  /** The walk is done with these nodes (memory). Each node()/children() result is released once. */
   release(nodes: CheckNode[]): void;
   dispose(): void;
 }

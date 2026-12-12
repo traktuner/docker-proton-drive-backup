@@ -794,21 +794,25 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       const own = client.getFileDownloader.bind(client);
       (client as { getFileDownloader: typeof own }).getFileDownloader = (n, s) => own(n, s ?? o.signal);
     }
-    // verifyNode and verifyExpectedNodeChildren are internal (TS private/protected);
-    // PATCHES.md #11, the bundle test checks that they exist.
+    // verifyNode is internal (TS private); PATCHES.md #11, the bundle test checks that it exists.
     const diag = new SDKDiagnosticBase(client as never, { verifyContent: o.content, verifyThumbnails: false } as never) as unknown as {
       verifyNode(node: unknown, expected: unknown): AsyncIterable<Record<string, any>>;
-      verifyExpectedNodeChildren(parentUid: string, children: unknown[], expected: unknown): AsyncIterable<Record<string, any>>;
     };
-    const nodes = new Map<string, unknown>(); // CheckNode uid -> SDK node, until the walk releases it
+    // CheckNode uid -> SDK node, counted: a folder is held by its parent's listing and
+    // by its own walk at the same time, and each lets go of it on its own.
+    const nodes = new Map<string, { n: unknown; refs: number }>();
     const wrap = (n: any): CheckNode => {
-      nodes.set(n.uid, n);
+      const held = nodes.get(n.uid);
+      if (held) {
+        held.n = n;
+        held.refs++;
+      } else nodes.set(n.uid, { n, refs: 1 });
       return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder' };
     };
     const raw = (c: CheckNode) => {
-      const n = nodes.get(c.uid);
-      if (!n) throw new Error('check node no longer held');
-      return n as any;
+      const held = nodes.get(c.uid);
+      if (!held) throw new Error('check node no longer held');
+      return held.n as any;
     };
     const collect = async (it: AsyncIterable<Record<string, any>>) => {
       const out: VerifyTreeResult[] = [];
@@ -836,15 +840,15 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return out;
       },
-      async compare(folder, children, expected) {
-        return collect(diag.verifyExpectedNodeChildren(folder.uid, children.map(raw), expected));
-      },
       async verify(node, expected, signal) {
         signal?.throwIfAborted();
         return collect(diag.verifyNode(raw(node), expected));
       },
       release(list) {
-        for (const c of list) nodes.delete(c.uid);
+        for (const c of list) {
+          const held = nodes.get(c.uid);
+          if (held && --held.refs <= 0) nodes.delete(c.uid);
+        }
       },
       dispose() {
         nodes.clear();

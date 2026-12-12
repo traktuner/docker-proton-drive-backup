@@ -203,14 +203,14 @@ export default function DriveCheck({
               <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
                 Compares every file on Drive with the backup record, checks signatures and metadata, and reads the first block of each file. {about('quick')}
               </p>
-              <button onClick={() => start('quick')} disabled={!!state?.other || busy} className="pbtn pbtn--solid mt-2 px-3 py-1.5 text-[0.8125rem]">
+              <button onClick={() => start('quick')} disabled={!state || !!state.other || busy} className="pbtn pbtn--solid mt-2 px-3 py-1.5 text-[0.8125rem]">
                 Quick check
               </button>
             </div>
             <div className="rounded-lg border border-[color:var(--border)] p-3">
               <p className="font-medium">Full check</p>
               <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">The same, and downloads and verifies every byte. {about('full')}</p>
-              <button onClick={() => start('full')} disabled={!!state?.other || busy} className="pbtn pbtn--ghost mt-2 px-3 py-1.5 text-[0.8125rem]">
+              <button onClick={() => start('full')} disabled={!state || !!state.other || busy} className="pbtn pbtn--ghost mt-2 px-3 py-1.5 text-[0.8125rem]">
                 Full check
               </button>
             </div>

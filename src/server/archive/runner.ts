@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { meta } from '../db';
 import { LOCAL_ROOT, sourceMark } from '../local';
-import { claimBackupSet, releaseBackupSet, isBackupSetBusy } from '../backup-lock';
+import { claimBackupSet, releaseBackupSet, isBackupSetBusy, holdForeground } from '../backup-lock';
 import { enqueueRun } from '../runner';
 import { makeThrottle } from '../traffic';
 import { getUploadConfig } from '../upload-config';
@@ -1009,13 +1009,21 @@ export async function withReadSession<T>(id: string, fn: (run: (args: string[], 
   }
   const ctrl = new AbortController();
   signal?.addEventListener('abort', () => ctrl.abort(), { once: true });
-  const s = await openSession(set, ctrl.signal, () => ctrl.abort(), (m) => console.log(`[archive ${id} read] ${m}`));
+  const fgRelease = holdForeground(); // Check on Drive pauses while a download or restore reads
+  let s: Awaited<ReturnType<typeof openSession>>;
+  try {
+    s = await openSession(set, ctrl.signal, () => ctrl.abort(), (m) => console.log(`[archive ${id} read] ${m}`));
+  } catch (e) {
+    fgRelease();
+    throw e;
+  }
   try {
     if (!(await s.repo.open(false))) throw Object.assign(new Error(MSG.noRepo), { status: 404 });
     if (s.repo.getMark('catalogComplete') !== '1') await s.repo.rebuildCatalog(undefined, ctrl.signal);
     // --no-lock right after the subcommand: never behind a "--".
     return await fn((args, extra = {}) => engine(s, [args[0], '--no-lock', ...args.slice(1)], ctrl.signal, extra), ctrl.signal);
   } finally {
+    fgRelease();
     await s.close();
     noteUnreadable(id);
   }

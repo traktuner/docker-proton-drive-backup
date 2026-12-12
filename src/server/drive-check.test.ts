@@ -4,10 +4,11 @@ import { setRuntimeForTests } from './drive';
 import { DriveError, type CheckNode, type ExpectedNode, type ProtonRuntime, type VerifyTreeResult } from './proton/types';
 import { backupSets, getDb, meta } from './db';
 import { catalog } from './catalog';
-import { claimBackupSet, releaseBackupSet } from './backup-lock';
+import { claimBackupSet, releaseBackupSet, holdForeground } from './backup-lock';
 import {
   expectedTree,
   expectedFolder,
+  compareFolder,
   startCheck,
   lastCheck,
   checkProgress,
@@ -22,7 +23,7 @@ import {
   checkWorkerForTests,
   NODE_PARALLEL,
 } from './drive-check';
-import { GET } from '@/app/api/backup-sets/[id]/drive-check/route';
+import { GET, POST } from '@/app/api/backup-sets/[id]/drive-check/route';
 
 /* ---------- a fake Drive tree behind runtime.openCheck ---------- */
 
@@ -48,57 +49,68 @@ let hold: Promise<void> | null = null;
 let stats = { total: 0, byStatus: {} as Record<string, number> };
 let session = true;
 let onVerify: ((uid: string) => void) | null = null;
+/** verify of these uids waits until the promise resolves. */
+let waitFor: Record<string, Promise<void>> = {};
+/** verify of these uids throws (an SDK bug, not a finding). */
+let throwsOn = new Set<string>();
+/** Pause reasons the check slept in (recorded by the fake clock). */
+let pausesSeen = new Set<string>();
 
 const index = (n: TNode) => {
   byUid.set(n.uid, n);
   n.children?.forEach(index);
 };
 
+/** Nodes the walk holds, counted like the runtime does (each node()/children() result is released once). */
+let held = new Map<string, number>();
+/** Calls that fail like an outage (no HTTP status) while > 0. */
+let outage = 0;
+
 function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
   content = o.content;
-  const view = (n: TNode): CheckNode => ({
-    uid: n.uid,
-    name: n.name,
-    folder: n.folder,
-  });
+  held = new Map();
+  const view = (n: TNode): CheckNode => {
+    held.set(n.uid, (held.get(n.uid) ?? 0) + 1);
+    return { uid: n.uid, name: n.name, folder: n.folder };
+  };
+  const need = (c: CheckNode) => {
+    if (!held.get(c.uid)) throw new Error('check node no longer held');
+  };
+  const down = () => {
+    if (outage > 0) {
+      outage--;
+      throw new DriveError('NETWORK', 'fetch failed');
+    }
+  };
   return {
     async node(uid: string) {
       stats.total++;
+      down();
       const n = byUid.get(uid);
       if (!n) throw new DriveError('NOT_FOUND', 'gone');
       return view(n);
     },
     async children(f: CheckNode) {
       stats.total++;
-      return (byUid.get(f.uid)!.children ?? []).map(view);
-    },
-    async compare(f: CheckNode, kids: CheckNode[], exp: ExpectedNode) {
-      const out: VerifyTreeResult[] = [];
-      const names = kids.map((k) => k.name);
-      for (const e of exp.children ?? [])
-        if (!names.includes(e.name))
-          out.push({
-            type: 'expected_structure_missing_node',
-            name: e.name,
-            parentUid: f.uid,
-          });
-      for (const k of kids)
-        if (!(exp.children ?? []).some((e) => e.name === k.name))
-          out.push({
-            type: 'expected_structure_unexpected_node',
-            name: k.name ?? undefined,
-            nodeUid: k.uid,
-          });
-      return out;
+      need(f);
+      down();
+      return (byUid.get(f.uid)?.children ?? []).map(view);
     },
     async verify(c: CheckNode, exp?: ExpectedNode) {
       active++;
       mostActive = Math.max(mostActive, active);
       try {
+        need(c);
         stats.total += 3;
         verifies.push(c.uid);
+        if (outage > 0) {
+          outage--;
+          return [{ type: 'sdk_error', name: c.name ?? undefined, nodeUid: c.uid }];
+        }
         onVerify?.(c.uid);
         if (hold) await hold;
+        if (c.uid in waitFor) await waitFor[c.uid];
+        if (throwsOn.has(c.uid)) throw new TypeError("Cannot read properties of undefined (reading 'x')");
         await new Promise((r) => setTimeout(r, 1));
         const n = byUid.get(c.uid) ?? {
           uid: c.uid,
@@ -117,7 +129,14 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
         active--;
       }
     },
-    release() {},
+    release(list: CheckNode[]) {
+      for (const c of list) {
+        const n = (held.get(c.uid) ?? 0) - 1;
+        if (n < 0) throw new Error(`released twice: ${c.uid}`);
+        if (n) held.set(c.uid, n);
+        else held.delete(c.uid);
+      }
+    },
     dispose() {},
   };
 }
@@ -162,6 +181,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(async () => {
   await suspendChecks(1000);
+  releaseBackupSet('another-set');
   getDb().exec('DELETE FROM backup_sets; DELETE FROM backup_catalog; DELETE FROM drive_parts; DELETE FROM app_meta; DELETE FROM drive_check_folders;');
   setRuntimeForTests(rt);
   script = {};
@@ -172,12 +192,18 @@ beforeEach(async () => {
   stats = { total: 0, byStatus: {} };
   session = true;
   onVerify = null;
+  outage = 0;
+  waitFor = {};
+  throwsOn = new Set();
+  pausesSeen = new Set();
   now = 1_000_000;
   setCheckClockForTests({
     now: () => now,
     sleep: async (ms) => {
+      const p = checkProgress()?.paused;
+      if (p) pausesSeen.add(p);
       now += ms;
-      await tick();
+      await new Promise((r) => setImmediate(r));
     },
   });
 });
@@ -305,6 +331,40 @@ describe('Check on Drive: what the catalog expects', () => {
       children: [],
     });
     expect(expectedFolder(s.id, 'Chk', 'docs').children!.map((c) => c.name)).toEqual(['a.txt', 'b.txt']);
+  });
+
+  it('one folder: only direct children, no prefix look-alikes, implicit folders once', () => {
+    const s = makeSet(1);
+    const t = Date.now();
+    catalog.upsertFile(s.id, 'Chk/docs2/x.txt', 1, t, null, t, 'x');
+    catalog.upsertFile(s.id, 'Chk/docs/deep/y.txt', 1, t, null, t, 'y');
+    catalog.upsertFile(s.id, 'Chk/docs/deep/z.txt', 1, t, null, t, 'z');
+    expect(
+      expectedFolder(s.id, 'Chk', 'docs')
+        .children!.map((c) => c.name)
+        .sort(),
+    ).toEqual(['a.txt', 'b.txt', 'deep']);
+    expect(expectedFolder(s.id, 'Chk', 'docs2').children!.map((c) => c.name)).toEqual(['x.txt']);
+    expect(
+      expectedFolder(s.id, 'Chk', 'docs/deep')
+        .children!.map((c) => c.name)
+        .sort(),
+    ).toEqual(['y.txt', 'z.txt']);
+  });
+
+  it('compares a folder with the record: missing, not in the record, undecryptable names', () => {
+    const exp: ExpectedNode = { name: 'f', children: [{ name: 'a' }, { name: 'b' }, { name: 'c', children: [] }] };
+    const kids: CheckNode[] = [
+      { uid: 'ua', name: 'a', folder: false },
+      { uid: 'ux', name: 'x', folder: false },
+      { uid: 'un', name: null, folder: false },
+      { uid: 'uc', name: 'c', folder: true },
+    ];
+    expect(compareFolder('f1', kids, exp)).toEqual([
+      expect.objectContaining({ type: 'expected_structure_missing_node', name: 'b' }),
+      expect.objectContaining({ type: 'expected_structure_unexpected_node', name: 'x', nodeUid: 'ux' }),
+      expect.objectContaining({ type: 'expected_structure_unexpected_node', nodeUid: 'un' }),
+    ]);
   });
 
   it('estimates the duration from the item count and the measured rate', () => {
@@ -587,16 +647,12 @@ describe('Check on Drive: the background job', () => {
         after = verifies.length;
       }
     };
-    let paused = false;
     startCheck(s.id, 'quick');
-    await until(() => {
-      if (checkProgress(s.id)?.paused === 'proton') paused = true;
-      return after > 0 && verifies.length > after + 10;
-    });
+    await until(() => after > 0 && verifies.length > after + 10);
     // From now on one at a time (within the slow window of the fake clock).
     mostActive = 0;
     await finished();
-    expect(paused).toBe(true);
+    expect(pausesSeen).toContain('proton');
     expect(mostActive).toBe(1);
     expect(lastCheck(s.id)).toMatchObject({ ok: true });
   });
@@ -666,6 +722,253 @@ describe('Check on Drive: the background job', () => {
       status: 409,
       error: expect.stringMatching(/Run the set once first/),
     });
+  });
+
+  it('a subfolder that finishes before its parent checks it stays usable; every node is let go', async () => {
+    const s = makeSet(3);
+    // The root checks "photos" (its child) only after the photos folder itself is through.
+    let open!: () => void;
+    waitFor = { photos: new Promise<void>((r) => (open = r)) };
+    startCheck(s.id, 'quick');
+    await until(() => !!getDb().prepare("SELECT 1 FROM drive_check_folders WHERE rel = 'photos' AND state = 'done'").get());
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {}, checkedNodes: nodesIn(tree) });
+    expect([...held.entries()]).toEqual([]); // nothing held after the walk
+  });
+
+  it('a resumed check with a half-done parent and a pending subfolder ends ok', async () => {
+    const s = makeSet(40);
+    let open!: () => void;
+    onVerify = (uid) => {
+      if (uid === 'p20') {
+        onVerify = null;
+        hold = new Promise((r) => (open = r));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold);
+    const stopping = suspendChecks(2000);
+    hold = null;
+    open();
+    await stopping;
+    await checkWorkerForTests();
+    expect(await resumeChecks()).toBe(true);
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {}, resumed: 1, checkedNodes: nodesIn(tree) });
+    expect([...held.entries()]).toEqual([]);
+  });
+
+  it('never ok when its progress is gone; a stopped check is not continued by a later resume', async () => {
+    const s = makeSet(30);
+    let open!: () => void;
+    onVerify = (uid) => {
+      if (uid === 'p5') {
+        onVerify = null;
+        hold = new Promise((r) => (open = r));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold);
+    getDb().prepare('DELETE FROM drive_check_folders WHERE set_id = ?').run(s.id); // lost
+    hold = null;
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringMatching(/lost track/) });
+    expect(meta.get(`driveCheckJob:${s.id}`)).toBeNull();
+
+    // Interrupted, then stopped while the scheduler's resume waits for the runtime.
+    onVerify = (uid) => {
+      if (uid === 'p5') {
+        onVerify = null;
+        hold = new Promise((r) => (open = r));
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => !!hold);
+    const stopping = suspendChecks(2000);
+    hold = null;
+    open();
+    await stopping;
+    await checkWorkerForTests();
+    const resuming = resumeChecks();
+    expect(cancelCheck(s.id)).toBe(true);
+    expect(await resuming).toBe(false);
+    expect(checkProgress()).toBeNull();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, cancelled: true });
+    expect(meta.get(`driveCheckJob:${s.id}`)).toBeNull();
+  });
+
+  it('after the slow phase that follows a 429 it runs several items at a time again', async () => {
+    const s = makeSet(60);
+    let phase = 0;
+    onVerify = () => {
+      if (phase === 0 && verifies.length === 10) {
+        phase = 1;
+        stats.byStatus['503'] = 1;
+      } else if (phase === 1 && verifies.length === 25) {
+        phase = 2;
+        expect(mostActive).toBeGreaterThan(1); // before the 503
+        mostActive = 0;
+        now += 60 * 60_000; // the slow window is over
+      }
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(phase).toBe(2);
+    expect(mostActive).toBeGreaterThan(1);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+  });
+
+  it('errors from before the check do not slow it down', async () => {
+    const s = makeSet(20);
+    stats.byStatus['429'] = 7;
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(pausesSeen.size).toBe(0);
+    expect(mostActive).toBeGreaterThan(1);
+  });
+
+  it('while Proton is unreachable the check waits instead of reporting findings', async () => {
+    const s = makeSet(30);
+    onVerify = (uid) => {
+      if (uid === 'p1') {
+        onVerify = null;
+        outage = 30; // verifies, listings and the reachability probes fail for a while
+      }
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(outage).toBe(0);
+    expect(pausesSeen).toContain('proton');
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, checkedNodes: nodesIn(tree) });
+    expect(lastCheck(s.id)!.samples).toEqual({});
+    expect(lastCheck(s.id)!.counts).toEqual({});
+  });
+
+  it('a listing that fails for a while (outage) is retried, the folder is not written off', async () => {
+    const s = makeSet(5);
+    outage = 12; // the first calls (the set's folder, its listing) fail
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {}, checkedNodes: nodesIn(tree) });
+  });
+
+  it('after a backup pause the folders in work are listed again (new and removed files)', async () => {
+    const s = makeSet(40);
+    onVerify = (uid) => {
+      if (uid === 'p12') {
+        onVerify = null;
+        claimBackupSet('another-set');
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 0);
+    // The backup added pz.jpg and removed p7.jpg (both after the checkpoint: p0, p1, p10 … p39, p4 … p9).
+    expect(verifies).not.toContain('p7');
+    const photos = byUid.get('photos')!;
+    photos.children = photos.children!.filter((c) => c.uid !== 'p7');
+    photos.children.push({ uid: 'pz', name: 'pz.jpg', folder: false, size: 1, sha1: 'e'.repeat(40) });
+    byUid.delete('p7');
+    byUid.set('pz', photos.children.at(-1)!);
+    const t = Date.now();
+    getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel = 'Chk/photos/p7.jpg'").run(s.id);
+    catalog.upsertFile(s.id, 'Chk/photos/pz.jpg', 1, t, 'e'.repeat(40), t, 'pz');
+    releaseBackupSet('another-set');
+    await finished();
+    expect(verifies).toContain('pz');
+    expect(verifies).not.toContain('p7');
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
+    expect([...held.entries()]).toEqual([]);
+  });
+
+  it('a folder a backup removed after the check listed it is not a finding; one still in the record is', async () => {
+    const s = makeSet(20);
+    const t = Date.now();
+    // Two more folders; with three folders at a time they wait until docs or photos is through.
+    for (const name of ['zold', 'zkept']) {
+      catalog.upsertDir(s.id, `Chk/${name}`, t, name);
+      catalog.upsertFile(s.id, `Chk/${name}/f.txt`, 1, t, null, t, `${name}-f`);
+      const n: TNode = { uid: name, name, folder: true, children: [{ uid: `${name}-f`, name: 'f.txt', folder: false, size: 1 }] };
+      tree.children!.push(n);
+    }
+    byUid = new Map();
+    index(tree);
+    onVerify = (uid) => {
+      if (uid === 'docs') {
+        onVerify = null; // the root's first child: its listing is committed, zold waits for a place
+        claimBackupSet('another-set');
+      }
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    await until(() => active === 0);
+    expect(getDb().prepare("SELECT state FROM drive_check_folders WHERE rel = 'zold'").get()).toEqual({ state: 'pending' });
+    // The backup (a mirror) removed zold from Drive and from the record; zkept vanished from Drive only.
+    tree.children = tree.children!.filter((c) => c.uid !== 'zold' && c.uid !== 'zkept');
+    for (const u of ['zold', 'zold-f', 'zkept', 'zkept-f']) byUid.delete(u);
+    getDb().prepare("DELETE FROM backup_catalog WHERE set_id = ? AND rel LIKE 'Chk/zold%'").run(s.id);
+    releaseBackupSet('another-set');
+    await finished();
+    const r = lastCheck(s.id)!;
+    expect(r.samples).toEqual({ unreachable: ['zkept'] });
+    expect(r.counts).toEqual({ unreachable: 1 });
+  });
+
+  it('a set whose folder or target changes during the check ends with an error, not ok', async () => {
+    const s = makeSet(30);
+    onVerify = (uid) => {
+      if (uid === 'p5') {
+        onVerify = null;
+        backupSets.setFolderUid(s.id, 'elsewhere');
+      }
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringMatching(/changed during the check/) });
+    expect(checkView(s.id).last).toMatchObject({ ok: false, failed: true });
+  });
+
+  it('a test restore or a download (no set lock) also pauses the check', async () => {
+    const s = makeSet(30);
+    let release: () => void = () => {};
+    let held_ = false;
+    onVerify = () => {
+      if (verifies.length === 6 && !held_) ((held_ = true), (release = holdForeground()));
+    };
+    startCheck(s.id, 'quick');
+    await until(() => checkProgress(s.id)?.paused === 'backup');
+    const during = verifies.length;
+    for (let i = 0; i < 20; i++) await tick();
+    expect(verifies.length).toBe(during);
+    release();
+    release(); // twice is harmless
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+  });
+
+  it('an item whose check throws counts as a finding; the rest is still checked', async () => {
+    const s = makeSet(10);
+    throwsOn = new Set(['p4']);
+    startCheck(s.id, 'quick');
+    await finished();
+    const r = lastCheck(s.id)!;
+    expect(r).toMatchObject({ ok: false, checkedNodes: nodesIn(tree) });
+    expect(r.counts.unreachable).toBe(1);
+    expect(r.samples.unreachable).toEqual(['photos/p4.jpg']);
+  });
+
+  it('Start while signed out is refused (nothing waits silently)', async () => {
+    const s = makeSet(2);
+    session = false;
+    const res = await POST(new Request('http://x/?level=quick', { method: 'POST' }), { params: Promise.resolve({ id: s.id }) });
+    expect(res.status).toBe(409);
+    expect(checkProgress()).toBeNull();
+    session = true;
+    const ok = await POST(new Request('http://x/?level=quick', { method: 'POST' }), { params: Promise.resolve({ id: s.id }) });
+    expect(ok.status).toBe(200);
+    await finished();
   });
 
   it('describes every category', () => {

@@ -1,6 +1,7 @@
 import { backupSets } from '@/server/db';
 import { restoreTest, specFor } from '@/server/engine';
 import { drive, writeGate } from '@/server/drive';
+import { holdForeground } from '@/server/backup-lock';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +20,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (!set) return Response.json({ error: 'not found' }, { status: 404 });
   if (g.__pdRestoreTest) return Response.json({ error: 'A restore test is already running.' }, { status: 409 });
   g.__pdRestoreTest = true;
+  const release = holdForeground(); // Check on Drive pauses meanwhile
   try {
     const blocked = await writeGate();
     if (blocked) return Response.json({ error: blocked }, { status: 409 });
@@ -27,5 +29,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     return Response.json(res, { status: res.mismatched.length ? 502 : 200 });
   } finally {
     g.__pdRestoreTest = false;
+    release();
   }
 }

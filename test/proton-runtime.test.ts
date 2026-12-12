@@ -129,7 +129,6 @@ describe('build patches', () => {
   it('patch 11: the per-node checks that Check on Drive walks with still exist in the SDK', () => {
     const proto = DiagnosticBaseForTests.prototype as unknown as Record<string, unknown>;
     expect(typeof proto.verifyNode).toBe('function');
-    expect(typeof proto.verifyExpectedNodeChildren).toBe('function');
     expect(typeof proto.verifyContentPeak).toBe('function');
   });
 

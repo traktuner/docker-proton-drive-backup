@@ -104,9 +104,15 @@ describe.skipIf(!on)('engine performance (fake Drive)', () => {
     write('gone/still-here.txt', 's');
     drive.reset();
     const requests = countNodeRequests();
+    let trashRequests = 0; // the SDK sends up to 100 uids per trash_multiple request
+    const tr = drive.trash.bind(drive);
+    drive.trash = async (uids: string[]) => {
+      trashRequests += Math.ceil(uids.length / 100);
+      return tr(uids);
+    };
     const t0 = performance.now();
     const r = await runSet(drive, spec);
-    console.log(`F5: ${r.deletedCount} trashed, getNode ${drive.calls.getNode}, getNodes ${drive.calls.getNodes}, ~${requests()} node requests, trash calls ${drive.calls.trash}, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    console.log(`F5: ${r.deletedCount} trashed, getNode ${drive.calls.getNode}, getNodes ${drive.calls.getNodes}, ~${requests()} node requests, ${trashRequests} trash requests, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   }, 300_000);
 
   it.skipIf(!part('hash'))('nit: 1,000 files with a drifted modification time (256 KiB each)', async () => {

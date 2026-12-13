@@ -209,8 +209,9 @@ describe('F5: Mirror deletions and moves read nodes in batches', () => {
     return calls;
   };
 
-  for (const count of [49, 50, 51]) {
-    it(`${count} removed files: ${Math.ceil(count / 50)} batched read(s), one per trash call, each read before its trash`, async () => {
+  // Chunks of 90: 3 node requests (30 each) + 1 trash request (the SDK trashes up to 100 per request).
+  for (const count of [89, 90, 91]) {
+    it(`${count} removed files: ${Math.ceil(count / 90)} batched read(s), one per trash call, each read before its trash`, async () => {
       const spec = await removedSet(count);
       const order: string[] = [];
       const origGet = drive.getNodes.bind(drive);
@@ -226,7 +227,7 @@ describe('F5: Mirror deletions and moves read nodes in batches', () => {
       const r = await runSet(drive, spec);
       expect(r.ok).toBe(true);
       expect(r.deletedCount).toBe(count);
-      const expected = count <= 50 ? [`read ${count}`, `trash ${count}`] : ['read 50', 'trash 50', `read ${count - 50}`, `trash ${count - 50}`];
+      const expected = count <= 90 ? [`read ${count}`, `trash ${count}`] : ['read 90', 'trash 90', `read ${count - 90}`, `trash ${count - 90}`];
       expect(order).toEqual(expected);
       expect(drive.calls.getNode).toBe(1); // only the set folder's identity check (before: 1 + one per removed file)
       for (let i = 0; i < count; i++) expect(drive.at(rel(spec, i))).toBeUndefined(); // in the trash (at() skips trashed)
@@ -274,9 +275,9 @@ describe('F5: Mirror deletions and moves read nodes in batches', () => {
   });
 
   it('the dry run counts the same deletions with batched reads', async () => {
-    const spec = await removedSet(51);
+    const spec = await removedSet(91);
     const pv = await previewSet(drive, spec);
-    expect(pv.wouldDeleteCount).toBe(51);
+    expect(pv.wouldDeleteCount).toBe(91);
     expect(drive.calls.getNodes).toBe(2);
     expect(drive.calls.getNode).toBe(0);
     expect(drive.calls.trash).toBe(0);
@@ -323,16 +324,16 @@ describe('F5: Mirror deletions and moves read nodes in batches', () => {
   it('Mirror moves read the moved nodes in batches too', async () => {
     setMirrorSafetyConfig({ enabled: false, deleteSafetyPct: 0.3 });
     // Distinct sizes: move detection only considers a few candidates of one size and time.
-    for (let i = 0; i < 60; i++) write(`m/a${String(i).padStart(2, '0')}.bin`, Buffer.alloc(2_000 + i, i));
+    for (let i = 0; i < 95; i++) write(`m/a${String(i).padStart(2, '0')}.bin`, Buffer.alloc(2_000 + i, i));
     const spec = makeSet('mirror');
     await runSet(drive, spec);
-    for (let i = 0; i < 60; i++) fs.renameSync(path.join(src, `m/a${String(i).padStart(2, '0')}.bin`), path.join(src, `m/b${String(i).padStart(2, '0')}.bin`));
+    for (let i = 0; i < 95; i++) fs.renameSync(path.join(src, `m/a${String(i).padStart(2, '0')}.bin`), path.join(src, `m/b${String(i).padStart(2, '0')}.bin`));
     drive.reset();
     const r = await runSet(drive, spec);
     expect(r.ok).toBe(true);
     expect(drive.calls.uploadNew).toBe(0);
-    expect(drive.calls.rename).toBe(60);
-    expect(drive.calls.getNodes).toBe(2); // 50 + 10 (before: one getNode per moved file)
+    expect(drive.calls.rename).toBe(95);
+    expect(drive.calls.getNodes).toBe(2); // 90 + 5 (before: one getNode per moved file)
     expect(drive.calls.getNode).toBe(1);
   });
 });

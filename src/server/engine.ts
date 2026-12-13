@@ -784,8 +784,14 @@ interface DeletionOutcome {
   sessionDead: boolean;
 }
 
-/** Nodes read per batch before a trash (or move) step: the SDK loads 30 per request. */
-const READ_BATCH = 50;
+/**
+ * Removed items per chunk: read in one batch, then trashed in one call. The SDK
+ * loads 30 nodes per request (nodesAccess BATCH_LOADING_SIZE) and trashes up to 100
+ * per request (trash_multiple, API_NODES_BATCH_SIZE): 90 = 3 reads + 1 trash request,
+ * the fewest requests per item with one trash request per chunk (100 would need 4
+ * reads). Continuation folders of a removed folder may add a few more uids.
+ */
+const READ_BATCH = 90;
 /**
  * A node read is relied on for at most this long: a trash or move call is never sent
  * on an identity check older than this (read again, or not sent this run).

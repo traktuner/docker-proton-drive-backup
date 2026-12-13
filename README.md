@@ -628,7 +628,7 @@ shown, when any of these is true:
   below it, so a vanished nested share or a moved top-level folder counts as most
   of the set, not as one entry.
 
-Before trashing an item, the app reads it again from Drive, 50 items at a time,
+Before trashing an item, the app reads it again from Drive, 90 items at a time,
 right before they go to the trash. It must still be the node this backup
 uploaded, in the same place and under the same name. If more than 30 seconds pass
 between that read and the trash request, the items are read again first. An item

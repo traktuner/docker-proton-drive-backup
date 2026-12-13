@@ -79,7 +79,7 @@ describeRestic('Versioned runs on the fake Drive', () => {
     const before = drive.totalCalls;
     setArchiveDepsForTests({ drive: async () => drive, writeGate: async () => null, requests: async () => drive.totalCalls, drainEvents: async () => void at.push(drive.totalCalls - before) });
     await runArchive(set.id, 'backup');
-    expect(at).toEqual([0]);
+    expect(at[0]).toBe(0); // before any Drive call (a later session of the same run reads it again)
     expect(drive.totalCalls - before).toBeGreaterThan(0);
   });
 

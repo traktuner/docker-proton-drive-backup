@@ -166,6 +166,26 @@ describe('the app’s Drive change feed', () => {
     expect(seen).toEqual(['b']);
   });
 
+  it('a read from an older cursor that finds nothing keeps that cursor (the next read does not jump to the newest event)', async () => {
+    const f = source();
+    const feed = createEventFeed(f.src);
+    f.emit('a'); // before: the check's saved cursor is "1"
+    const seen: string[] = [];
+    feed.listen((_s, e) => e.kind === 'node' && seen.push(e.uid));
+    expect(await feed.drain('vol', { from: '1' })).toBe('1');
+    expect(feed.cursor('vol')).toBe('1');
+    f.emit('b');
+    await feed.drain('vol');
+    expect(seen).toEqual(['b']);
+  });
+
+  it('reset bumps the generation (a reader that saw another one reads again from its own cursor)', () => {
+    const feed = createEventFeed(source().src);
+    const g = feed.generation();
+    feed.reset();
+    expect(feed.generation()).toBe(g + 1);
+  });
+
   it('sign-out: no cursor, no timer; a read in flight delivers nothing more', async () => {
     const f = source();
     const t = timers();

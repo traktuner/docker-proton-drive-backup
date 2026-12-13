@@ -530,7 +530,7 @@ const saveFound = (t: Tally) => (Object.keys(t.counts).length ? JSON.stringify(t
 function dropBelow(job: Job, rel: string) {
   const db = getDb();
   const lo = rel ? `${rel}/` : '';
-  const hi = rel ? `${rel}0` : '\uffff';
+  const hi = rel ? `${rel}0` : '\u{10FFFF}\u{10FFFF}';
   const rows = db.prepare("SELECT found FROM drive_check_folders WHERE set_id = ? AND rel >= ? AND rel < ? AND rel != '' AND found IS NOT NULL").all(job.setId, lo, hi) as { found: string }[];
   for (const r of rows) unmerge(job, readFound(r.found));
   db.prepare("DELETE FROM drive_check_folders WHERE set_id = ? AND rel >= ? AND rel < ? AND rel != ''").run(job.setId, lo, hi);
@@ -761,7 +761,19 @@ async function work(l: Live) {
     if (!rt.openCheck) throw new Error('This build cannot check on Drive.');
     if (!rt.events) throw new Error('This build cannot follow changes on Drive.');
     const inbox: Ctx['inbox'] = [];
-    unlisten = rt.events.listen((scope, ev) => void inbox.push({ scope, ev }));
+    let me: Ctx | null = null;
+    unlisten = rt.events.listen((scope, ev) => {
+      inbox.push({ scope, ev });
+      if (inbox.length > inboxPeak) inboxPeak = inbox.length;
+      if (!me) return;
+      if (me.draining) {
+        if (inbox.length >= 200) flushInbox(me);
+      } else if (inbox.length > INBOX_MAX) {
+        // Another reader of the feed (a big run while the check waits): drop it, read it again from the job's cursor.
+        inbox.length = 0;
+        me.fromSaved = true;
+      }
+    });
     session = rt.openCheck({ content: job.level === 'full' ? true : 'peakOnly', signal });
     let wake = () => {};
     let drained: Promise<unknown> | null = null;
@@ -777,6 +789,11 @@ async function work(l: Live) {
       feed: rt.events,
       inbox,
       fromSaved: !!job.events,
+      feedGen: rt.events.generation(),
+      draining: false,
+      relevant: 0,
+      applyError: null,
+      prunedTo: 0,
       slots: { active: 0, waiting: [] },
       listed: () => wake(),
       dropped: new Map(),
@@ -792,6 +809,7 @@ async function work(l: Live) {
       listing: new Set(),
       churn: new Map(),
     };
+    me = ctx;
     ctx.startClaims = ctx.cursorClaims = claimCount([...ctx.relatedEver]);
     ctx.cursorBusy = [...ctx.relatedEver].some(isBackupSetBusy);
     // Drive's change feed: a new job takes its cursor before anything is listed; a job that
@@ -889,6 +907,21 @@ async function work(l: Live) {
         checkSet(ctx);
         throw new FolderTrashed();
       }
+      // Its parents as they are now (one may have moved since the job noted them): Proton marks only the trashed folder itself.
+      for (let p = root.parentUid ?? null, depth = 0; p && depth < 64; depth++) {
+        const at: string = p;
+        const a = await retry(ctx, () => session!.node(at, signal)).catch((e) => {
+          if (e instanceof DriveError && e.code === 'NOT_FOUND') return null;
+          throw e;
+        });
+        if (!a) break;
+        session.release([a]);
+        if (a.trashed) {
+          checkSet(ctx);
+          throw new FolderTrashed();
+        }
+        p = a.parentUid ?? null;
+      }
       checkSet(ctx); // the set may have been edited while that read waited
     }
     // Complete only if the walk really covered the set: the folder table must hold
@@ -962,8 +995,10 @@ async function followFrom(ctx: Ctx) {
   if (inTrash) throw trashed();
   if (!scope) throw new Error('This build cannot follow changes on Drive.');
   // Read the app's feed up to now: its cursor is where this check starts (what came before is in the listings).
+  const gen = ctx.feed.generation();
   const cursor = await retry(ctx, () => ctx.feed.drain(scope, { signal }));
   ctx.inbox.length = 0;
+  ctx.feedGen = gen;
   const ancestors: string[] = [];
   for (let p = parentUid ?? null; p && ancestors.length < 64; ) {
     const at: string = p;
@@ -1012,18 +1047,28 @@ async function catchUp(ctx: Ctx): Promise<{ relevant: number; own: boolean }> {
     const claims = claimCount(ids);
     const busy = ids.some(isBackupSetBusy);
     const own = claims !== ctx.cursorClaims || busy || ctx.cursorBusy;
-    let relevant = 0;
+    ctx.relevant = 0;
+    ctx.applyError = null;
     try {
       const ev = job.events;
       if (!ev) throw new DriveChanged();
       // The feed delivers to every listener, this check's inbox too (also what other readers of the feed read meanwhile).
-      await retry(ctx, () => ctx.feed.drain(ev.scope, { from: ctx.fromSaved ? ev.cursor : undefined, signal }));
-      ctx.fromSaved = false;
-      const mine = ctx.inbox.splice(0).filter((x) => x.scope === ev.scope);
-      for (let i = 0; i < mine.length; i += 200) {
-        const batch = mine.slice(i, i + 200).map((x) => x.ev);
-        if (batch.some((e) => e.kind === 'gap')) throw new DriveChanged();
-        relevant += applyEvents(ctx, batch);
+      // From the job's own cursor when the feed may have moved on without the check: after a restart, an inbox that
+      // overflowed, a reset of the feed (sign-in), or a feed without a cursor.
+      for (;;) {
+        const gen = ctx.feed.generation();
+        const replay = ctx.fromSaved || gen !== ctx.feedGen || ctx.feed.cursor(ev.scope) == null;
+        ctx.fromSaved = false;
+        ctx.draining = true;
+        try {
+          await retry(ctx, () => ctx.feed.drain(ev.scope, { from: replay ? ev.cursor : undefined, signal }));
+        } finally {
+          ctx.draining = false;
+        }
+        flushInbox(ctx);
+        if (ctx.applyError) throw ctx.applyError;
+        ctx.feedGen = gen;
+        if (ctx.feed.generation() === gen && !ctx.fromSaved) break;
       }
     } catch (e) {
       if (e instanceof Stopped || e instanceof DriveChanged || e instanceof FolderTrashed || e instanceof SetChanged || (e instanceof DriveError && e.code === 'UNAUTHENTICATED')) throw e;
@@ -1034,10 +1079,27 @@ async function catchUp(ctx: Ctx): Promise<{ relevant: number; own: boolean }> {
     }
     ctx.cursorClaims = claims;
     ctx.cursorBusy = busy;
+    const relevant = ctx.relevant;
     if (relevant) ctx.listed();
     return { relevant, own };
   } finally {
     release();
+  }
+}
+
+/** Events waiting in the check's inbox (and delivered while it is unread at most this many). */
+const INBOX_MAX = 20_000;
+
+/** Apply what the inbox holds (the error, if any, is thrown when the read ends: the feed must not swallow it). */
+function flushInbox(ctx: Ctx) {
+  const scope = ctx.l.job.events?.scope;
+  const mine = ctx.inbox.splice(0).filter((x) => x.scope === scope).map((x) => x.ev);
+  if (ctx.applyError || !mine.length) return;
+  try {
+    if (mine.some((e) => e.kind === 'gap')) throw new DriveChanged();
+    for (let i = 0; i < mine.length; i += 200) ctx.relevant += applyEvents(ctx, mine.slice(i, i + 200));
+  } catch (e) {
+    ctx.applyError = e;
   }
 }
 
@@ -1083,8 +1145,12 @@ function applyEvents(ctx: Ctx, batch: CheckEvent[]): number {
     ctx.save();
     // Keep only what a listing in flight may still ask about.
     if (ctx.named.size > 50_000) {
-      const oldest = Math.min(ctx.seq, ...[...ctx.listing].map((x) => x.at));
-      for (const [uid, at] of ctx.named) if (at <= oldest) ctx.named.delete(uid);
+      let oldest = ctx.seq;
+      for (const x of ctx.listing) oldest = Math.min(oldest, x.at);
+      if (oldest > ctx.prunedTo) {
+        for (const [uid, at] of ctx.named) if (at <= oldest) ctx.named.delete(uid);
+        ctx.prunedTo = oldest;
+      }
     }
     return n;
   });
@@ -1115,8 +1181,17 @@ interface Ctx {
   feed: EventFeed;
   /** Events the feed delivered (to every listener) since the check last applied them. */
   inbox: { scope: string; ev: CheckEvent }[];
-  /** The next read starts at the job's own cursor (a check that continues: the feed may have moved on without it). */
+  /** The next read starts at the job's own cursor (a check that continues, an inbox that overflowed: the feed may have moved on without it). */
   fromSaved: boolean;
+  /** The feed's generation at the last read (a reset in between, such as a sign-in, means: read again from the job's cursor). */
+  feedGen: number;
+  /** The check's own read is in flight: what arrives is applied at once (memory stays small); else it waits in the inbox. */
+  draining: boolean;
+  /** Folders sent back by the read in flight, and the first error applying it (thrown when the read ends). */
+  relevant: number;
+  applyError: unknown;
+  /** `named` was pruned up to this seq. */
+  prunedTo: number;
   slots: { active: number; waiting: (() => void)[] };
   /** A folder's listing is committed: its subfolders can start. */
   listed: () => void;
@@ -1619,7 +1694,8 @@ async function walkFolder(
         else if (!rec) {
           const base = c.name.replace(PART_NAME, '');
           const rel = f.rel ? `${f.rel}/${c.name}` : c.name;
-          if (names.has(base) && !catalog.getDir(ctx.set.id, catalogRel(ctx.set.sub, rel))) of = f.rel ? `${f.rel}/${base}` : base;
+          // Not a part when the record has it as a folder of its own (also one without its own row, only files below it).
+          if (names.has(base) && !inRecord(ctx.set.id, ctx.set.sub, rel)) of = f.rel ? `${f.rel}/${base}` : base;
         }
         if (of) partOf.set(c.uid, of);
       }
@@ -1707,11 +1783,14 @@ async function walkFolder(
         // Children that are no longer here: their rows, nodes and findings go (they are compared above).
         const here = new Set(kids.map((c) => c.uid));
         const prefix = f.rel ? `${f.rel}/` : '';
-        const sub = db
-          .prepare(
-            "SELECT rel, node_uid FROM drive_check_folders WHERE set_id = ?1 AND rel >= ?2 AND rel < ?3 AND rel != '' AND instr(substr(rel, ?4), '/') = 0",
-          )
-          .all(job.setId, prefix, f.rel ? `${f.rel}0` : '￿', [...prefix].length + 1) as { rel: string; node_uid: string }[];
+        // The set folder's children: no upper bound (names beyond U+FFFF, such as emoji, sort above any bound as UTF-8).
+        const sub = (
+          f.rel
+            ? db
+                .prepare("SELECT rel, node_uid FROM drive_check_folders WHERE set_id = ?1 AND rel >= ?2 AND rel < ?3 AND instr(substr(rel, ?4), '/') = 0")
+                .all(job.setId, prefix, `${f.rel}0`, [...prefix].length + 1)
+            : db.prepare("SELECT rel, node_uid FROM drive_check_folders WHERE set_id = ? AND rel != '' AND instr(rel, '/') = 0").all(job.setId)
+        ) as { rel: string; node_uid: string }[];
         for (const r of sub) if (!here.has(r.node_uid)) dropRow(job, r.rel);
         const listed = db.prepare('SELECT uid, found FROM drive_check_nodes WHERE set_id = ? AND parent = ?').all(job.setId, f.rel) as { uid: string; found: string | null }[];
         const del = db.prepare('DELETE FROM drive_check_nodes WHERE set_id = ? AND uid = ?');
@@ -1894,6 +1973,14 @@ export function setCheckClockForTests(c: { sleep: (ms: number, signal: AbortSign
   st.now = c.now;
   st.pollMs = c.pollMs ?? 30_000;
   st.backoff = { until: 0, ms: 0, slowUntil: 0, lastBad: 0, seen: -1 };
+}
+
+let inboxPeak = 0;
+/** For tests: the most events the check's inbox held at once (reset by the call). */
+export function inboxPeakForTests() {
+  const n = inboxPeak;
+  inboxPeak = 0;
+  return n;
 }
 
 /** For tests: the worker of the running check. */

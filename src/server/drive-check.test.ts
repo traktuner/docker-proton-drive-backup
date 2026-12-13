@@ -24,6 +24,7 @@ import {
   checkWorkerForTests,
   NODE_PARALLEL,
   CHANGED_MESSAGE,
+  inboxPeakForTests,
 } from './drive-check';
 import { GET, POST } from '@/app/api/backup-sets/[id]/drive-check/route';
 import { createEventFeed } from './proton/event-feed';
@@ -2867,6 +2868,94 @@ describe('Check on Drive: changes on Drive during the check (change feed)', () =
     expect(r).toMatchObject({ ok: false, counts: { decrypt: 1 }, checkedNodes: checkedBefore + nodesIn(tree), total: checkedBefore + nodesIn(tree) });
   });
 
+  it('review M1: a reset of the app’s feed during the check (a sign-in) does not lose the changes in between', async () => {
+    const s = makeSet(6);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    appFeed.reset(); // sign-in: the feed starts anew …
+    changeOnDrive('b', 'docs');
+    await appFeed.drain('vol'); // … and the app's activity takes the newest event as its cursor (b's change is behind it)
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 } });
+  });
+
+  it('review B1: a check that continues with nothing new since its cursor still sees a later change (the feed keeps the cursor)', async () => {
+    const s = makeSet(40);
+    const open = holdItems('p30');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p30'));
+    const stopping = suspendChecks(2000);
+    open();
+    await stopping;
+    await checkWorkerForTests();
+    appFeed.reset(); // a new process: the feed has no cursor
+    let changed = false;
+    onVerify = () => {
+      if (changed || !verifies.includes('p31')) return;
+      changed = true;
+      changeOnDrive('b', 'docs'); // after the resume read (it found nothing)
+    };
+    expect(await resumeChecks()).toBe(true);
+    await finished();
+    expect(changed).toBe(true);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 } });
+  });
+
+  it('review m5: the set folder moved under another parent during the check, which then goes to the trash: not ok', async () => {
+    const s = makeSet(4);
+    byUid.set('tgt', { uid: 'tgt', name: 'Backups', folder: true });
+    byUid.set('tgt2', { uid: 'tgt2', name: 'Old', folder: true });
+    parentOf.set('root', 'tgt');
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => verifies.includes('p3'));
+    parentOf.set('root', 'tgt2'); // moved outside the app
+    emit({ uid: 'root', parentUid: 'tgt2' });
+    byUid.get('tgt2')!.trashed = true; // its new parent goes to the trash (Proton marks only that folder)
+    emit({ uid: 'tgt2', trashed: true });
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringContaining('in the trash') });
+  });
+
+  it('review M2: what other readers of the feed deliver while the check waits is bounded; the check reads it again from its cursor', async () => {
+    const s = makeSet(6);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    inboxPeakForTests();
+    for (let i = 0; i < 25_000; i++) emit({ uid: `other${i}`, parentUid: 'elsewhere' }); // a big run of another set
+    changeOnDrive('b', 'docs');
+    await appFeed.drain('vol'); // read by the app's activity while the check waits
+    open();
+    await finished();
+    expect(inboxPeakForTests()).toBeLessThanOrEqual(20_001);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 } });
+  });
+
+  it('review m3: a top-level folder named with an emoji that goes away takes its row and findings with it', async () => {
+    const s = makeSet(2);
+    const t = Date.now();
+    catalog.upsertDir(s.id, 'Chk/📷 pics', t, 'cam');
+    catalog.upsertFile(s.id, 'Chk/📷 pics/c.jpg', 3, t, 'c'.repeat(40), t, 'c');
+    tree.children!.push({ uid: 'cam', name: '📷 pics', folder: true, children: [{ uid: 'c', name: 'c.jpg', folder: false, size: 3, sha1: 'f'.repeat(40) }] });
+    byUid = new Map();
+    index(tree);
+    clock(2);
+    const open = holdItems('p1');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('📷 pics')?.state === 'done' && verifies.includes('p1'));
+    tree.children = tree.children!.filter((c) => c.uid !== 'cam');
+    byUid.delete('cam');
+    emit({ uid: 'cam', parentUid: 'root', deleted: true });
+    await until(() => !rowOf('📷 pics'));
+    open();
+    await finished();
+    expect(lastCheck(s.id)!.counts).toEqual({ missing: 1 }); // not also "differs" for a file that is no longer there
+  });
+
   it('rule 6: changes made by the app’s own runs only cost time: they never stall the check or end it as "Drive changed"', async () => {
     const s = makeSet(4);
     // Each read brings a change in docs that a run of the set made (the run claimed the set since the last read).
@@ -3019,6 +3108,18 @@ describe('Check on Drive: folders split into "· part N"', () => {
       await finished();
       expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs/b.txt'] } });
     });
+
+  it('review m1: a real folder of the record named "<sibling> · part N" (only files below it in the record) is compared, not taken for a part', async () => {
+    const s = makeSet(2);
+    const t = Date.now();
+    catalog.upsertFile(s.id, 'Chk/docs · part 2/x.txt', 1, t, 'x'.repeat(40), t, 'x');
+    tree.children!.push({ uid: 'realpart', name: 'docs · part 2', folder: true, children: [] });
+    byUid = new Map();
+    index(tree);
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs · part 2/x.txt'] } });
+  });
 
   it('a part a run adds while the check runs: the folder is listed and compared again with it', async () => {
     const s = makeSet(2);

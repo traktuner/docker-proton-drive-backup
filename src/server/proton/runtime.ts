@@ -887,8 +887,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   /* ---------------- events (cache coherence, one feed for the app) ---------------- */
   // The app reads Drive's change feed itself (event-feed.ts) on the main client, so the SDK's
   // cache listeners still see every event; the deprecated subscribeToTreeEvents kept polling
-  // every 30 s after dispose() (its EventManager is never stopped). The feed reads only while
-  // held: Drive activity (drive.ts starts and pauses it), and a Check on Drive while it runs.
+  // every 30 s after dispose() (its EventManager is never stopped). The feed reads on its timer
+  // only while held by Drive activity (drive.ts starts and pauses it); runs drain it before they
+  // start, and a Check on Drive drains it on its own poll while it runs.
   const folderChangedCbs = new Set<(uid: string, ev?: DriveChange) => void>();
   const feed = createEventFeed(
     {
@@ -967,6 +968,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         stopEvents();
         feed.reset(); // another account may sign in
         myScope = null;
+        folderChangedCbs.forEach((cb) => cb('*')); // what changed while signed out is not in any feed: compare everything again
         await Promise.allSettled([entitiesCache.clear(), cryptoCache.clear()]);
         await auth.authViaWeb((url) => {
           if (ctrl.signal.aborted) throw new Error('Cancelled');

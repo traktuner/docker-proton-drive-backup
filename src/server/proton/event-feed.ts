@@ -39,6 +39,8 @@ export interface EventFeed {
   hold(scope: string): () => void;
   listen(cb: FeedListener): () => void;
   cursor(scope: string): string | null;
+  /** Bumped by reset(): a reader that saw another value may have missed events (it reads again from its own cursor). */
+  generation(): number;
   /** Holders and running timers (diagnostics, tests). */
   stats(): { holds: number; timers: number };
   /** Sign-out: no cursor, no timer. */
@@ -101,7 +103,9 @@ export function createEventFeed(
       if (e instanceof DriveError && e.code === 'NOT_FOUND' && mine === epoch) return await gap(at);
       throw e;
     }
-    return s.cursor ?? at;
+    // Read through: this is the position, also when nothing came (a read from an older cursor must not leave none).
+    if (mine === epoch) s.cursor = at;
+    return at;
   };
 
   const feed: EventFeed = {
@@ -139,6 +143,7 @@ export function createEventFeed(
       return () => void listeners.delete(cb);
     },
     cursor: (scope) => scopes.get(scope)?.cursor ?? null,
+    generation: () => epoch,
     stats() {
       let holds = 0;
       let timers = 0;

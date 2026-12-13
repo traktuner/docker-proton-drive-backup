@@ -47,6 +47,11 @@ export function sdkHttpClient(apiClient: ApiClient, credentials: SessionCredenti
       timeout: timeoutFor(o),
       signal: o.signal,
       throwHttpErrors: false,
+      // The SDK retries itself (apiService.fetch: network errors, timeouts, 429, 5xx).
+      // ky's own retry would repeat network errors of GETs on top of that, and to be
+      // able to, it clones every request first: a second copy of each 4 MiB block body.
+      // The refresh after a 401 below repeats the request itself, not through ky's retry.
+      retry: 0,
     });
   };
 

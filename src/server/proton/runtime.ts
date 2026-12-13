@@ -1026,14 +1026,17 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       });
     },
     /**
-     * Many nodes at once (the SDK loads 30 per request, fresh cache entries without
-     * one), each as getNode would return it. A uid Drive reports as missing maps to
-     * null; a uid that came back neither way is absent from the map (unknown).
+     * Many nodes at once, read from Drive (30 per request), each as getNode would
+     * return it. Callers check identity on the result (Mirror trash and moves), so the
+     * entity cache is bypassed: it is only marked stale by the event poll, which runs
+     * every 30 s at best. A uid Drive reports as missing maps to null; a uid that came
+     * back neither way is absent from the map (unknown).
      */
     async getNodes(uids) {
       return guard(async () => {
         const out = new Map<string, RemoteNode | null>();
         if (!uids.length) return out;
+        await entitiesCache.removeEntities(uids.map((u) => `node-${u}`)).catch(() => {});
         for await (const n of sdk.iterateNodes(uids)) {
           if ('missingUid' in n) out.set(n.missingUid, null);
           else out.set(n.uid, toRemote(n as NodeEntity));

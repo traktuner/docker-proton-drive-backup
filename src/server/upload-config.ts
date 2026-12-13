@@ -62,7 +62,8 @@ export function getUploadConfig(): UploadConfig {
   // uploads, so map an old value to its real equivalent — keeping each existing
   // install's throughput unchanged until the user adjusts it. v2+ values are verbatim
   // (a version-aware check, so bumping to v3 does NOT re-migrate a v2 concurrency).
-  if (raw.v == null || raw.v < 2) concurrency = concurrency <= 4 ? 1 : 2;
+  // A v1 file without a value meant the v1 default (≤4 → 1), not today's default.
+  if (raw.v == null || raw.v < 2) concurrency = typeof raw.concurrency === 'number' && raw.concurrency >= 5 ? 2 : 1;
   const limitKBps = typeof raw.limitKBps === 'number' ? raw.limitKBps : DEFAULTS.limitKBps;
   return { concurrency: clamp(concurrency), limitKBps: clampLimit(limitKBps) };
 }

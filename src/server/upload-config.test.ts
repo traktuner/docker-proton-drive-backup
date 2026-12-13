@@ -40,6 +40,11 @@ describe('getUploadConfig', () => {
     }
   });
 
+  it('a v1 file without a concurrency value keeps the v1 result (1), not the new default', () => {
+    writeRaw({ thresholdMB: 500 });
+    expect(getUploadConfig().concurrency).toBe(1);
+  });
+
   it('ignores a stale thresholdMB field left over from v1', () => {
     writeRaw({ thresholdMB: 500, concurrency: 8 });
     expect(getUploadConfig()).toEqual({ concurrency: 2, limitKBps: 0 }); // migrated, threshold dropped

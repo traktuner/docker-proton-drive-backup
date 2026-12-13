@@ -385,3 +385,145 @@ describe('mtime-drifted files are compared in a small pool, off the walk', () =>
     expect([r.unchangedCount, r.newCount, r.changedCount]).toEqual([1, 1, 0]);
   });
 });
+
+describe('review follow-ups', () => {
+  it('F9: uploads run in the network-wait scope with the run signal; the Mirror deletion pass runs outside it', async () => {
+    const { networkWait } = await import('@/server/network-wait');
+    setMirrorSafetyConfig({ enabled: false, deleteSafetyPct: 0.3 });
+    write('gone.txt', 'g');
+    write('keep.txt', 'k');
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    fs.rmSync(path.join(src, 'gone.txt'));
+    write('new.txt', 'n');
+    const ctrl = new AbortController();
+    const seen: string[] = [];
+    drive.onUploadStart = () => seen.push(`upload ${networkWait.getStore()?.signal === ctrl.signal ? 'in run scope' : 'NOT in scope'}`);
+    const gn = drive.getNodes.bind(drive);
+    drive.getNodes = async (u: string[]) => {
+      seen.push(`read ${networkWait.getStore() ? 'WAITS' : 'no wait'}`);
+      return gn(u);
+    };
+    const tr = drive.trash.bind(drive);
+    drive.trash = async (u: string[]) => {
+      seen.push(`trash ${networkWait.getStore() ? 'WAITS' : 'no wait'}`);
+      return tr(u);
+    };
+    const r = await runSet(drive, spec, { signal: ctrl.signal });
+    expect(r.deletedCount).toBe(1);
+    expect(seen).toEqual(['upload in run scope', 'read no wait', 'trash no wait']);
+  });
+
+  it('F9: Mirror moves and Backup copies are sent outside the network-wait scope (never long after their check)', async () => {
+    const { networkWait } = await import('@/server/network-wait');
+    setMirrorSafetyConfig({ enabled: false, deleteSafetyPct: 0.3 });
+    const seen: string[] = [];
+    const watch = <K extends 'rename' | 'copyNodes'>(k: K) => {
+      const f = (drive[k] as (...a: unknown[]) => Promise<unknown>).bind(drive);
+      (drive as unknown as Record<string, unknown>)[k] = async (...a: unknown[]) => {
+        seen.push(`${k} ${networkWait.getStore() ? 'WAITS' : 'no wait'}`);
+        return f(...a);
+      };
+    };
+    watch('rename');
+    watch('copyNodes');
+    write('m/a.bin', Buffer.alloc(3_000, 1));
+    write('keep.txt', 'k');
+    const mirror = makeSet('mirror');
+    await runSet(drive, mirror);
+    fs.renameSync(path.join(src, 'm/a.bin'), path.join(src, 'm/b.bin'));
+    await runSet(drive, mirror); // a rename on Drive
+    const backup = makeSet('backup');
+    await runSet(drive, backup);
+    fs.renameSync(path.join(src, 'm/b.bin'), path.join(src, 'm/c.bin'));
+    await runSet(drive, backup); // a server-side copy
+    expect(seen).toEqual(['rename no wait', 'copyNodes no wait']);
+  });
+
+  it('F5: a move whose check is older than the window is checked again right before it is sent', async () => {
+    setMirrorSafetyConfig({ enabled: false, deleteSafetyPct: 0.3 });
+    write('m/a.bin', Buffer.alloc(3_000, 1));
+    write('keep.txt', 'k');
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    const node = drive.at(remote(spec, 'm/a.bin'))!;
+    fs.renameSync(path.join(src, 'm/a.bin'), path.join(src, 'm/b.bin'));
+    process.env.PDB_IDENTITY_WINDOW_MS = '1';
+    let reads = 0;
+    drive.afterGetNodes = () => {
+      if (++reads !== 1) return;
+      drive.nodes.get(node.uid)!.name = 'renamed-by-someone.bin'; // after the batched read
+      const until = Date.now() + 5;
+      while (Date.now() < until); // the window passes
+    };
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(drive.calls.moveNodes + drive.calls.rename).toBe(0); // not moved on an old check
+    expect(drive.calls.uploadNew).toBe(1); // b.bin uploaded instead
+    expect(node.name).toBe('renamed-by-someone.bin');
+    expect(node.trashed).toBe(false);
+  });
+
+  it('F4: a new continuation folder keeps its folder listed: run 2 adds a file with zero listings', async () => {
+    drive.maxChildren = 10;
+    for (let i = 0; i < 25; i++) write(`big/f${String(i).padStart(2, '0')}.jpg`, `p${i}`);
+    const spec = makeSet('backup');
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    expect(drive.at(remote(spec, 'big · part 3'))).toBeDefined();
+    expect(catalog.isListed(spec.setId, `${relBaseFor(spec.subfolder, src)}/big`)).toBe(true);
+    write('big/new.jpg', 'n');
+    drive.reset();
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    expect(drive.calls.children).toBe(0);
+    expect([...drive.nodes.values()].filter((x) => x.name === 'new.jpg')).toHaveLength(1);
+  });
+
+  it('F4: a continuation folder that already existed (adopted) is listed before files go in', async () => {
+    drive.maxChildren = 10;
+    for (let i = 0; i < 10; i++) write(`big/f${String(i).padStart(2, '0')}.jpg`, `p${i}`);
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    const t = Date.now() - 60_000;
+    write('big/dup.jpg', 'same', t);
+    // Another client creates "big · part 2" with this very file just before our create.
+    const cf = drive.createFolder.bind(drive);
+    drive.createFolder = async (parent: string, name: string) => {
+      if (name === 'big · part 2' && !drive.at(remote(spec, name))) drive.putFile(remote(spec, `${name}/dup.jpg`), 'same', t);
+      return cf(parent, name);
+    };
+    const listed: string[] = [];
+    const ch = drive.children.bind(drive);
+    drive.children = (uid: string) => {
+      listed.push(drive.nodes.get(uid)!.name);
+      return ch(uid);
+    };
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(listed).toContain('big · part 2');
+    expect(r.adoptedCount).toBe(1); // found by that listing, not uploaded twice
+    expect([...drive.nodes.values()].filter((x) => x.name === 'dup.jpg')).toHaveLength(1);
+  });
+
+  it('hash pool: at most 4 drifted files are compared at once', async () => {
+    for (let i = 0; i < 12; i++) write(`h/f${String(i).padStart(2, '0')}.txt`, `x${i}`, Date.now() - 3_600_000);
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    // CLI-era rows (no digest): each comparison reads Drive's digest, slowly.
+    getDb().prepare('UPDATE backup_catalog SET sha1 = NULL WHERE set_id = ?').run(spec.setId);
+    for (let i = 0; i < 12; i++) write(`h/f${String(i).padStart(2, '0')}.txt`, `x${i}`, Date.now() - 60_000);
+    let now = 0;
+    let max = 0;
+    const g = drive.getNode.bind(drive);
+    drive.getNode = async (uid: string) => {
+      max = Math.max(max, ++now);
+      await new Promise((res) => setTimeout(res, 40));
+      now--;
+      return g(uid);
+    };
+    const r = await runSet(drive, spec);
+    expect(r.unchangedCount).toBe(12);
+    expect(max).toBe(4);
+  });
+});

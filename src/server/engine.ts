@@ -10,6 +10,7 @@ import { adaptiveConcurrency, getUploadConfig } from './upload-config';
 import { getMirrorSafetyConfig } from './mirror-safety';
 import { mediaTypeFor } from './mime';
 import { makeThrottle } from './traffic';
+import { networkWait } from './network-wait';
 import { DriveError, driveErrorCode, type DriveErrorCode, type DriveService, type RemoteNode, type UploadOptions } from './proton/types';
 
 /**
@@ -504,15 +505,18 @@ class RunContext {
           // A real local folder of that name is in the catalog: not ours, skip the number.
           if (ex.kind !== 'folder' || catalog.getDir(this.spec.setId, sibling)) continue;
           this.addPart(rel, n, ex.uid); // a part from an earlier run (index rebuilt)
+          // Its contents are not known: `rel` no longer counts as listed.
+          if (this.write) catalog.unmarkListed(this.spec.setId, rel);
           return ex.uid;
         }
         const made = parentRel === null ? await this.drive.createFolder(this.targetUid, name) : await this.createIn(parentRel, name);
         // A new part is empty, so whether `rel` counts as listed does not change. An
-        // existing folder returned instead (created: false) is listed like one found.
+        // existing folder returned instead (created: false) is listed like one found,
+        // and `rel` no longer counts as listed.
         if (made.created !== false) {
           this.created.add(made.uid);
           this.rememberKids(made.uid, new Map());
-        }
+        } else if (this.write) catalog.unmarkListed(this.spec.setId, rel);
         this.addPart(rel, n, made.uid);
         return made.uid;
       }
@@ -1117,7 +1121,8 @@ export function engineActivity() {
 export async function runSet(drive: DriveService, specIn: RunSpec, hooks: RunHooks = {}): Promise<DeltaResult> {
   const cleanups: (() => void)[] = [];
   try {
-    return await runSetImpl(drive, specIn, hooks, cleanups);
+    // Requests of this run may wait out a network outage (bounded); a cancel ends the wait.
+    return await networkWait.run({ signal: hooks.signal }, () => runSetImpl(drive, specIn, hooks, cleanups));
   } finally {
     for (const c of cleanups) c();
     activeRuns.delete(specIn.setId);
@@ -1536,7 +1541,8 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
   /** A's node is still what the catalog says: same place, name, kind, size and SHA-1, not trashed. */
   /** `read`: the node from a batched read (undefined: read it now). */
   const nodeIsRecorded = async (from: PendingMove['from'], size: number, read?: RemoteNode | null): Promise<RemoteNode | null> => {
-    const node = read !== undefined ? read : await drive.getNode(from.nodeUid);
+    // A fresh read (not the SDK cache): a move or copy relies on it.
+    const node = read !== undefined ? read : ((await readNodes(drive, [from.nodeUid])).get(from.nodeUid) ?? null);
     if (!node || node.trashed || node.kind !== 'file' || node.name !== path.posix.basename(from.rel) || node.size !== size) return null;
     if (node.sha1 && node.sha1 !== from.sha1) return null;
     const parents = await ctx.folders(path.posix.dirname(from.rel), false);
@@ -1563,9 +1569,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
   /**
    * Move node (file or folder) from `fromRel` to `toRel`. The target name must be
    * free; same folder = rename only. If the rename after a move fails, the node goes
-   * back where it was, so no untracked item is left behind.
+   * back where it was, so no untracked item is left behind. `readAt`: when `node`
+   * was read; if that is older than the identity window when the move is about to be
+   * sent (the target folder may have needed a listing or a create), it is read again
+   * and must be unchanged.
    */
-  const moveNode = async (node: RemoteNode, fromRel: string, toRel: string) => {
+  const moveNode = async (node: RemoteNode, fromRel: string, toRel: string, readAt: number) => {
     const toDir = path.posix.dirname(toRel);
     const toName = path.posix.basename(toRel);
     // The target folder first: resolving it decides whether it is one this backup
@@ -1573,6 +1582,12 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     const folders = await ctx.folders(toDir, true);
     if (await ctx.lookup(toDir, toName)) throw new DriveError('NAME_CONFLICT', `${toRel} already exists on Drive`);
     const parentUid = folders[folders.length - 1];
+    if (Date.now() - readAt > identityWindowMs()) {
+      const now = (await readNodes(drive, [node.uid])).get(node.uid);
+      if (!now || now.trashed || now.parentUid !== node.parentUid || now.name !== node.name || now.kind !== node.kind || now.sha1 !== node.sha1) {
+        throw new DriveError('UNKNOWN', `${fromRel} changed on Drive since it was checked`);
+      }
+    }
     const moved = node.parentUid !== parentUid;
     if (moved) opOk((await retrying(() => drive.moveNodes!([node.uid], parentUid)))[0], 'move');
     if (toName !== path.posix.basename(fromRel)) {
@@ -1585,8 +1600,13 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     }
     ctx.noteChild(parentUid, { ...node, parentUid, name: toName, trashed: false });
   };
-  /** Backup/Add: copy A's node to B on the server. False: upload B instead. */
-  const copyInstead = async (f: PendingMove['file'], from: PendingMove['from']): Promise<boolean> => {
+  /**
+   * Backup/Add: copy A's node to B on the server. False: upload B instead. Outside
+   * the network-wait scope: in an outage the check fails at once and B is uploaded
+   * (that upload waits), so the copy is never sent long after its check.
+   */
+  const copyInstead = (f: PendingMove['file'], from: PendingMove['from']): Promise<boolean> => networkWait.exit(() => copyInsteadNow(f, from));
+  const copyInsteadNow = async (f: PendingMove['file'], from: PendingMove['from']): Promise<boolean> => {
     const relDir = path.posix.dirname(f.rel);
     const name = path.posix.basename(f.rel);
     try {
@@ -1649,10 +1669,11 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
       const to = targets.size === 1 ? [...targets][0] : '';
       if (!to || catalog.hasDir(spec.setId, to) || catalog.getFile(spec.setId, to)) continue;
       try {
-        const node = await drive.getNode(d.nodeUid!);
+        const readAt = Date.now();
+        const node = (await readNodes(drive, [d.nodeUid!])).get(d.nodeUid!) ?? null;
         const parents = await ctx.folders(path.posix.dirname(d.rel), false);
         if (!node || node.trashed || node.kind !== 'folder' || node.name !== path.posix.basename(d.rel) || !parents.includes(node.parentUid ?? '')) continue;
-        await moveNode(node, d.rel, to);
+        await moveNode(node, d.rel, to, readAt);
       } catch (e) {
         if (driveErrorCode(e) === 'UNAUTHENTICATED') {
           dead = true;
@@ -1696,12 +1717,14 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
           preAt = Date.now();
           pre = await readNodes(drive, singles.slice(i, i + READ_BATCH).map((x) => x.from.nodeUid));
         }
-        const node = await nodeIsRecorded(m.from, m.file.size, pre.get(m.from.nodeUid));
+        const batched = pre.get(m.from.nodeUid);
+        const readAt = batched !== undefined ? preAt : Date.now(); // else nodeIsRecorded reads it now
+        const node = await nodeIsRecorded(m.from, m.file.size, batched);
         if (!node) {
           fallback.push(m.file);
           continue;
         }
-        await moveNode(node, m.from.rel, m.file.rel);
+        await moveNode(node, m.from.rel, m.file.rel, readAt);
         tx(() => {
           catalog.remove(spec.setId, [m.from.rel]);
           record(m.file.rel, m.file.size, m.file.mtimeMs, m.from.sha1, m.from.nodeUid);
@@ -1969,7 +1992,10 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
       } else {
         const failedBefore = failedCount;
         if (pendingMoves.length) {
-          const m = await applyMoves(pendingMoves.splice(0), stale, log);
+          // Moves and deletions act on identity checks: outside the network-wait scope,
+          // so in an outage they fail at once (nothing is moved or trashed) instead of
+          // being sent long after their check.
+          const m = await networkWait.exit(() => applyMoves(pendingMoves.splice(0), stale, log));
           movedCount += m.moved;
           newCount -= m.moved;
           stale = m.stale;
@@ -1987,7 +2013,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
           deletionSkipped = `${failedCount - failedBefore} file(s) failed to upload — "gone locally" can't be trusted until uploads succeed`;
           log(`Safety: ${deletionSkipped} — deletion skipped.`);
         }
-        const d = deletionSkipped || cancelled ? { deleted: 0, failed: 0, sessionDead: false } : await planAndDelete(ctx, stale, shouldCancel, log);
+        const d = deletionSkipped || cancelled ? { deleted: 0, failed: 0, sessionDead: false } : await networkWait.exit(() => planAndDelete(ctx, stale, shouldCancel, log));
         deletedCount = d.deleted;
         failedCount += d.failed;
         if (d.sessionDead) return result(SESSION_EXPIRED_MSG, { deletedCount });

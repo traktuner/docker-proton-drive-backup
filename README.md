@@ -813,15 +813,18 @@ When Proton cannot be reached (router restart, DNS down, no route), a running
 backup waits for the network instead of failing. The run shows *waiting for the
 network*, and each upload continues where it stopped: the blocks already uploaded
 are kept, and the file does not start over. The wait ends when the network is
-back, when you cancel the run, or after 30 minutes (`PDB_OFFLINE_WAIT_MINUTES`).
-After that, requests fail as before, and the files that could not be uploaded are
-retried on the next run.
+back, when you cancel the run, when you sign out, or after 30 minutes without a
+connection to that Proton server (`PDB_OFFLINE_WAIT_MINUTES`). After that,
+requests fail as before, and the files that could not be uploaded are retried on
+the next run.
 
 Only failures to connect are waited out. TLS and certificate errors, error answers
 from Proton and connections that break after the request was sent are handled as
-before. Moving items to the Drive trash (Mirror), moves and renames never wait:
-they rely on a check made just before, so they fail and run again next time.
-Nothing is deleted while Proton is unreachable.
+before. Only backup runs wait: the Drive browser in the web UI, Versioned sets and
+Check on Drive fail as before. The Mirror steps that rely on a check made just
+before (moving items to the Drive trash, moves and renames of moved files) and
+server-side copies never wait: they fail, nothing is moved or deleted, and the
+next run tries again.
 
 ## Environment variables
 

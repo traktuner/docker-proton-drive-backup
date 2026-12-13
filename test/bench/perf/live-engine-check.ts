@@ -23,6 +23,7 @@ import { catalog } from '@/server/catalog';
 import { LOCAL_ROOT } from '@/server/local';
 import { ApiClient } from '@/server/proton/vendor/account/apiClient';
 import { sdkHttpClient } from '@/server/proton/http-client';
+import { networkWait } from '@/server/network-wait';
 import type { DriveService, RemoteNode } from '@/server/proton/types';
 
 const FOLDER = process.env.LIVE_FOLDER || 'pdb-perf-engine-check';
@@ -252,7 +253,8 @@ async function main() {
       const creds = { uid: 'local-check', accessToken: 'local-check', refreshToken: 'local-check', isLoggedIn: () => true, on: () => {} };
       const noop = () => {};
       const client = sdkHttpClient(new ApiClient({ baseUrl: `http://127.0.0.1:${port}`, appVersion: 'external-drive-check@1.0.0', credentials: creds, logger: { debug: noop, info: noop, warn: noop, error: noop } } as never), creds as never);
-      const req = (signal?: AbortSignal) => client.fetchJson({ url: `http://127.0.0.1:${port}/drive/x`, method: 'GET', headers: new Headers({ 'x-pm-drive-sdk-version': 'js@0.25.0' }), timeoutMs: 5000, signal });
+      // As inside a backup run (only runs wait for the network).
+      const req = (signal?: AbortSignal) => networkWait.run({}, () => client.fetchJson({ url: `http://127.0.0.1:${port}/drive/x`, method: 'GET', headers: new Headers({ 'x-pm-drive-sdk-version': 'js@0.25.0' }), timeoutMs: 5000, signal }));
       process.env.PDB_OFFLINE_RETRY_MS = '100';
       try {
         process.env.PDB_OFFLINE_WAIT_MINUTES = '0.02'; // 1.2 s

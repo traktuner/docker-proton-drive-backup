@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import PasswordField from '@/components/PasswordField';
 import { safeReturnTo } from '@/lib/return-to';
 import { SIGNED_OUT_KEY } from '@/components/WebSignOut';
+import { autoRedirectAllowed, takeAutoRedirect } from '@/lib/sso-auto';
 
 type Phase = 'checking' | 'ready' | 'submitting' | 'done' | 'config' | 'damaged' | 'redirecting' | 'unreachable';
 
@@ -76,9 +77,11 @@ export default function Login() {
         if (d.damaged) return setPhase('damaged');
         if (d.configError) return setPhase('config');
         if (d.methods.length === 0 || d.signedIn) return window.location.replace(nextTarget());
-        // SSO-only with automatic redirect: straight to the IdP, unless we just came
-        // back from it with a problem (no redirect loop) or the user signed out.
-        if (d.sso?.autoRedirect && !d.password && !code) {
+        // SSO-only with automatic redirect: straight to the IdP. Also when the session
+        // just ended (idle, maximum, or the periodic check after a container restart),
+        // so a live IdP session signs the user in again without a click. Not after a
+        // sign-in problem or a sign-out, and not twice within a minute (no loop).
+        if (d.sso?.autoRedirect && !d.password && autoRedirectAllowed(code) && takeAutoRedirect(() => window.sessionStorage)) {
           setPhase('redirecting');
           return window.location.assign(ssoHref());
         }

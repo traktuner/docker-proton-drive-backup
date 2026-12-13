@@ -24,6 +24,9 @@ let DiagnosticBaseForTests: new (client: unknown, options: unknown) => { verifyC
 let SeekableStreamForTests: new (source: object) => ReadableStream<Uint8Array>;
 let listChildren: (sdk: unknown, folderUid: string, signal?: AbortSignal) => AsyncGenerator<{ uid: string; name: string | null }>;
 let LISTING_BATCH: number;
+let thumbnailConcurrencyFor: (cores: number) => number;
+let gatedThumbnails: (n: number, make: (abs: string, mediaType: string) => Promise<unknown[]>) => (abs: string, mediaType: string) => Promise<unknown[]>;
+let THUMBNAIL_CAP: number;
 let SDK_NODE_BATCH: number;
 let UploadDigestsForTests: new () => { digestSha1: unknown; update(d: Uint8Array): void; digests(): { sha1: string } };
 let LruCache: new <T>(max: number) => {
@@ -37,7 +40,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH, thumbnailConcurrencyFor, gatedThumbnails, THUMBNAIL_CAP } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -255,6 +258,38 @@ describe('folder listing batches (F10)', () => {
     expect(Math.ceil(LISTING_BATCH / sdkBatch())).toBe(LISTING_BATCH / sdkBatch());
     expect(seen).toHaveLength(total - Math.ceil(total / 10)); // the uids ending in 7 were removed meanwhile and are skipped
     expect(new Set(seen).size).toBe(seen.length);
+  });
+});
+
+describe('thumbnail concurrency (F3)', () => {
+  it('one decode per core but one, at least 1, at most the cap', () => {
+    expect(THUMBNAIL_CAP).toBe(4);
+    expect([1, 2, 3, 4, 5, 8, 64].map(thumbnailConcurrencyFor)).toEqual([1, 1, 2, 3, 4, 4, 4]);
+  });
+
+  it('decodes in parallel up to the gate, never more (memory bound)', async () => {
+    for (const n of [1, 3]) {
+      let live = 0;
+      let most = 0;
+      const make = async () => {
+        most = Math.max(most, ++live);
+        await new Promise((r) => setTimeout(r, 15));
+        live--;
+        return [];
+      };
+      const gated = gatedThumbnails(n, make);
+      await Promise.all(Array.from({ length: 10 }, (_, i) => gated(`f${i}`, 'image/jpeg')));
+      expect(most).toBe(n);
+    }
+  });
+
+  it('a decode that throws gives its slot back', async () => {
+    const gated = gatedThumbnails(1, async (abs) => {
+      if (abs === 'bad') throw new Error('corrupt');
+      return [];
+    });
+    await expect(gated('bad', 'image/jpeg')).rejects.toThrow('corrupt');
+    await expect(gated('ok', 'image/jpeg')).resolves.toEqual([]);
   });
 });
 

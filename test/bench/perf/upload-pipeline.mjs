@@ -11,12 +11,12 @@ const { privateKey } = await openpgp.generateKey({ type: 'ecc', curve: 'curve255
 const { privateKey: addrKey } = await openpgp.generateKey({ type: 'ecc', curve: 'curve25519Legacy', userIDs: [{ name: 'a' }], format: 'object' });
 const cfg = { ignoreSEIPDv2FeatureFlag: false, preferredCompressionAlgorithm: openpgp.enums.compression.uncompressed };
 const sessionKey = await openpgp.generateSessionKey({ encryptionKeys: [privateKey.toPublic()], config: cfg });
-async function file(blocks, { nobleSha = true, verify = true } = {}) {
+async function file(blocks, { nobleSha = true, verify = true, appSha = true } = {}) {
   const h = createHash('sha1');
   const d = nobleSha ? sha1.create() : createHash('sha1');
   const hashes = [];
   for (let i = 0; i < blocks; i++) {
-    h.update(data); // app
+    if (appSha) h.update(data); // app
     d.update(data); // SDK digests
     const message = await openpgp.createMessage({ binary: data });
     const [enc] = await Promise.all([
@@ -40,9 +40,11 @@ async function run(label, k, blocks, opts) {
   console.log(`${label.padEnd(52)} ${String(k).padStart(2)} file(s): ${(mb / wall).toFixed(0).padStart(4)} MB/s = ${((mb * 8) / wall).toFixed(0).padStart(4)} Mbit/s   cpu ${(((c.user + c.system) / 1e6) / wall).toFixed(2)} cores, ${(((c.user + c.system) / 1e3) / (k * blocks)).toFixed(0)} cpu-ms/block`);
 }
 console.log('UV_THREADPOOL_SIZE=' + (process.env.UV_THREADPOOL_SIZE ?? 'default(4)'));
-await run('SDK pipeline as shipped', 1, 24);
-await run('SDK pipeline as shipped', 2, 16);
-await run('SDK pipeline as shipped', 5, 8);
-await run('with native SHA-1 in SDK digests', 1, 24, { nobleSha: false });
-await run('with native SHA-1 in SDK digests', 5, 8, { nobleSha: false });
-await run('native SHA-1, no decrypt-verify (NOT proposed)', 1, 24, { nobleSha: false, verify: false });
+// F1 (patch 12): the SDK's digest goes from pure-JS to node:crypto; "no app hash" is
+// the variant where the app reuses the SDK's digest instead of hashing a second time.
+await run('before: noble SHA-1 in the SDK, app hash', 1, 24);
+await run('before: noble SHA-1 in the SDK, app hash', 5, 8);
+await run('patch 12: node SHA-1 in the SDK, app hash', 1, 24, { nobleSha: false });
+await run('patch 12: node SHA-1 in the SDK, app hash', 5, 8, { nobleSha: false });
+await run('patch 12 and no second (app) hash', 1, 24, { nobleSha: false, appSha: false });
+await run('patch 12 and no second (app) hash', 5, 8, { nobleSha: false, appSha: false });

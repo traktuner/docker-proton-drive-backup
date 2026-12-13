@@ -17,6 +17,7 @@
  *     from its dist path.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash, type Hash } from 'node:crypto';
 import { CryptoProxy, updateServerTime } from '@protontech/crypto';
 import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
@@ -363,7 +364,7 @@ async function headerBlob(abs: string, size: number, mtimeMs: number) {
 const THUMB_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/tiff', 'image/webp']);
 
 /** Same sizes/limits as the official CLI (cli/src/commands/fileSystem/generateThumbnails.ts). */
-async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
+export async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
   if (!THUMB_TYPES.has(mediaType)) return [];
   const sharp = (await import('sharp')).default;
   // No libvips operation cache: every image is decoded once and never reused, the
@@ -496,6 +497,26 @@ function semaphore(n: number) {
       waiters.shift()?.();
     }
   };
+}
+
+/**
+ * Thumbnails decoded at the same time. Measured on 24 MP JPEGs (test/bench/perf/
+ * thumbnails.mjs, 8 cores): one decode is single-threaded (1.06 cores, ~0.9 s,
+ * ~35 MiB RSS); 2/4 at a time give 2.0×/3.5–4× the images per second, 6 give no
+ * more than 4. So: one decode per core except one left for the encryption and
+ * request work, at most THUMBNAIL_CAP. The uploads running at the same time are
+ * the only callers (one thumbnail each, before its upload starts), so the number of
+ * parallel uploads (1–5) bounds it from the other side without a second setting.
+ */
+export const THUMBNAIL_CAP = 4;
+export function thumbnailConcurrencyFor(cores: number): number {
+  return Math.min(THUMBNAIL_CAP, Math.max(1, Math.floor(cores) - 1));
+}
+
+/** makeThumbnails behind a gate of `n` concurrent decodes (memory bound). */
+export function gatedThumbnails(n: number, make: (abs: string, mediaType: string) => Promise<Thumbnail[]> = makeThumbnails) {
+  const gate = semaphore(Math.max(1, n));
+  return (abs: string, mediaType: string) => gate(() => make(abs, mediaType));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -986,7 +1007,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   };
 
   /* ---------------- drive service ---------------- */
-  const thumbGate = semaphore(Math.max(1, opts.thumbnailConcurrency ?? 1));
+  const thumbnails = gatedThumbnails(opts.thumbnailConcurrency ?? thumbnailConcurrencyFor(os.availableParallelism()));
   const guard = async <T>(fn: () => Promise<T>, fallback?: DriveErrorCode): Promise<T> => {
     if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
     try {
@@ -1020,7 +1041,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   const thumbnailsFor = async (file: LocalFile, o: UploadOptions): Promise<Thumbnail[]> => {
     if (!o.thumbnails) return [];
     try {
-      return await thumbGate(() => makeThumbnails(file.abs, o.mediaType));
+      return await thumbnails(file.abs, o.mediaType);
     } catch (e) {
       log('debug', `thumbnail skipped for ${file.abs}: ${e instanceof Error ? e.message : e}`);
       return []; // a broken image still gets backed up, just without a preview

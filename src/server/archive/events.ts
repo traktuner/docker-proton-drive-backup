@@ -1,7 +1,7 @@
 import { repoCatalog, type RepoFile } from './catalog';
 import { archiveSets } from './sets';
 import { HttpError, type DriveRepo } from './drive-repo';
-import { driveErrorCode } from '../proton/types';
+import { driveErrorCode, type DriveChange } from '../proton/types';
 
 /**
  * Drift detection without listing folders (docs/design/versioned-backup.md §4):
@@ -12,17 +12,42 @@ import { driveErrorCode } from '../proton/types';
 const g = globalThis as unknown as { __pdArchiveChanged?: Set<string> };
 const changed: Set<string> = g.__pdArchiveChanged ?? (g.__pdArchiveChanged = new Set());
 
-/** Called by the runtime's onFolderChanged (src/server/drive.ts). */
-export function noteFolderChanged(uid: string): void {
+/**
+ * A change the app's own runs made: an upload that is in the catalog where the event says
+ * it is. Compared: the event's node uid with archive_files.node_uid, its parent with
+ * archive_files.parent_uid, the catalog state ('ok'), and the event is no trash and no
+ * deletion. Anything else (an unknown node, a move, a trash, a deletion) is foreign.
+ */
+export function ownWrite(change: DriveChange): boolean {
+  if (change.trashed || change.deleted || !change.parentUid) return false;
+  const f = repoCatalog.byNode(change.uid);
+  return !!f && f.state === 'ok' && f.parentUid === change.parentUid;
+}
+
+/** Called by the runtime's onFolderChanged (src/server/drive.ts): for the folder and for the changed node; '*': a gap in Drive's feed. */
+export function noteFolderChanged(uid: string, change?: DriveChange): void {
   if (changed.size > 10_000) changed.clear(); // bounded; a later verify still finds everything
+  if (uid === '*') {
+    // Anything may have changed: every folder of every Versioned set is compared at its next run.
+    for (const s of archiveSets.all()) for (const [k, v] of Object.entries(s.layout)) if (LAYOUT.test(k)) changed.add(v);
+    return;
+  }
+  if (change) {
+    // Its own upload does not make the next run list the folder (a 2 TB set: thousands of folder listings).
+    if (ownWrite(change)) return;
+    // A catalogued file moved, trashed or deleted: its folder in the catalog lost it (the event names only the new parent).
+    const f = repoCatalog.byNode(change.uid);
+    if (f?.parentUid) changed.add(f.parentUid);
+  }
   changed.add(uid);
 }
+const LAYOUT = /^(repo|keys|snapshots|index|data|d[0-9a-f]{2})$/;
 
 /** Folders of this set that Drive reported as changed. */
 export function changedFolders(setId: string): string[] {
   const set = archiveSets.get(setId);
   if (!set) return [];
-  const mine = new Set(Object.entries(set.layout).filter(([k]) => /^(repo|keys|snapshots|index|data|d[0-9a-f]{2})$/.test(k)).map(([, v]) => v));
+  const mine = new Set(Object.entries(set.layout).filter(([k]) => LAYOUT.test(k)).map(([, v]) => v));
   if (set.folderUid) mine.add(set.folderUid);
   return [...changed].filter((u) => mine.has(u));
 }

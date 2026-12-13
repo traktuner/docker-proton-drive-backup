@@ -92,9 +92,9 @@ export async function runtime(): Promise<ProtonRuntime> {
           (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(`[proton] ${msg}`);
         },
       });
-      rt.onFolderChanged((uid) => {
+      rt.onFolderChanged((uid, change) => {
         nameIndex().delete(uid);
-        noteFolderChanged(uid); // Versioned sets: drift check at the next run
+        noteFolderChanged(uid, change); // Versioned sets: drift check at the next run (not for their own uploads)
       });
       rt.onSessionLost(() => markSessionLost());
       return rt; // events start with the first Drive activity (see noteActivity)

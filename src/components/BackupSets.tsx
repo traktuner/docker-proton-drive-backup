@@ -4,7 +4,7 @@ import type { BackupSet as StoredSet } from '@/server/db';
 import type { Progress } from '@/server/progress';
 import type { RunRow } from '@/server/runs';
 import type { PreviewResult as EnginePreview } from '@/server/engine';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useToast } from './Toast';
 import { useAuth } from './AuthProvider';
@@ -173,10 +173,21 @@ export default function BackupSets({
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const [addingSources, setAddingSources] = useState(false);
 
-  const load = () =>
-    fetch('/api/backup-sets')
+  // Only the newest answer counts: a slower, older answer (a poll started before a delete or a
+  // run) must not bring back a set that is gone or hide one that just started.
+  const loadSeq = useRef(0);
+  // After an action (run, delete, create) the list is polled for a while even when nothing
+  // shows "running" yet: the server marks a run a moment after the request came back.
+  const [burstUntil, setBurstUntil] = useState(0);
+  const [, endTick] = useState(0);
+  const burst = () => setBurstUntil(Date.now() + 20_000);
+
+  const load = () => {
+    const seq = ++loadSeq.current;
+    return fetch('/api/backup-sets')
       .then((r) => r.json())
       .then((d) => {
+        if (seq !== loadSeq.current) return;
         const next: ListedSet[] = d.backupSets ?? [];
         // Toast when a run finishes (running → terminal).
         for (const n of next) {
@@ -211,18 +222,27 @@ export default function BackupSets({
         setPausing(prune);
       })
       .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
+    burst(); // a new set or an import (refreshKey) may start running right away
     load();
   }, [refreshKey]);
 
   useEffect(() => {
-    if (!allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing') || (!isVersioned(s) && s.check?.progress))) return;
+    const busy = allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing') || (!isVersioned(s) && s.check?.progress));
+    const bursting = Date.now() < burstUntil;
+    if (!busy && !bursting) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') load();
     }, 1500);
-    return () => clearInterval(t);
-  }, [allSets]);
+    // End the burst by itself: render again when it is over so the interval can stop.
+    const end = bursting ? setTimeout(() => endTick((n) => n + 1), Math.max(0, burstUntil - Date.now()) + 50) : undefined;
+    return () => {
+      clearInterval(t);
+      if (end) clearTimeout(end);
+    };
+  }, [allSets, burstUntil]);
 
   const run = async (id: string) => {
     const cur = sets.find((s) => s.id === id);
@@ -231,7 +251,9 @@ export default function BackupSets({
     closePreview(id); // a fresh run makes any open preview stale
     toast(`${verb}${cur?.name ? ` “${cur.name}”` : ''}…`, 'info');
     await fetch(`/api/backup-sets/${id}/run`, { method: 'POST' });
-    load();
+    // The server marks the run "running" a moment after this answer; an immediate reload would
+    // still say "idle" and undo the optimistic state. The burst polls until it shows.
+    burst();
   };
   const cancel = async (id: string) => {
     setCancelling((prev) => new Set(prev).add(id)); // immediate feedback
@@ -333,6 +355,8 @@ export default function BackupSets({
       return;
     }
     toast(`Backup set${name ? ` “${name}”` : ''} deleted`, 'info');
+    setAllSets((prev) => prev.filter((s) => s.id !== id)); // gone at once, whatever an older answer says
+    burst();
     load();
   };
   const startEdit = (s: BackupSet) => {
@@ -427,7 +451,7 @@ export default function BackupSets({
         if (isVersioned(s))
           return (
             <li key={s.id} className="min-w-0 rounded-xl border border-[color:var(--border)] bg-[color:var(--panel-2)]/40 p-3 transition hover:border-[color:var(--border-strong)]">
-              <VersionedRow s={s} reload={load} />
+              <VersionedRow s={s} reload={() => { burst(); return load(); }} />
             </li>
           );
         const editing = editId === s.id;

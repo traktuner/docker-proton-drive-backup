@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, Hash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -22,6 +22,7 @@ let scopedSignal: (p?: AbortSignal) => { signal: AbortSignal; dispose(): void };
 let fileStream: (abs: string, o: object, h: import('node:crypto').Hash) => { stream: ReadableStream<Uint8Array>; close(): void };
 let DiagnosticBaseForTests: new (client: unknown, options: unknown) => { verifyContentPeak(node: unknown): AsyncGenerator<{ type: string }> };
 let SeekableStreamForTests: new (source: object) => ReadableStream<Uint8Array>;
+let UploadDigestsForTests: new () => { digestSha1: unknown; update(d: Uint8Array): void; digests(): { sha1: string } };
 let LruCache: new <T>(max: number) => {
   setEntity(k: string, v: T, tags?: string[]): Promise<void>;
   getEntity(k: string): Promise<T>;
@@ -33,7 +34,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -124,6 +125,49 @@ describe('build patches', () => {
     const bundle = fs.readFileSync(path.join(ROOT, 'dist-proton/runtime.mjs'), 'utf8');
     expect(bundle).toContain('PDB_SDK_BUFFERED_BLOCKS');
     expect(bundle).not.toMatch(/MAX_BUFFERED_BLOCKS\s*=\s*15/);
+  });
+
+  describe('patch 12: the SDK upload digest uses node:crypto SHA-1', () => {
+    const BLOCK = 4 << 20;
+    const reference = (parts: Uint8Array[]) => {
+      const h = createHash('sha1');
+      for (const p of parts) h.update(p);
+      return h.digest('hex');
+    };
+    const patched = (parts: Uint8Array[]) => {
+      const d = new UploadDigestsForTests();
+      for (const p of parts) d.update(p);
+      return d.digests().sha1;
+    };
+
+    it('is node:crypto, not the pure-JS hash of @noble/hashes (fails when the patch is removed)', () => {
+      expect(new UploadDigestsForTests().digestSha1).toBeInstanceOf(Hash);
+    });
+
+    it('empty input gives the SHA-1 of nothing, as lowercase hex', () => {
+      expect(patched([])).toBe('da39a3ee5e6b4b0d3255bfef95601890afd80709');
+      expect(patched([new Uint8Array(0)])).toBe('da39a3ee5e6b4b0d3255bfef95601890afd80709');
+    });
+
+    it('matches a reference on random data, however the stream is cut (block boundaries included)', () => {
+      const data = new Uint8Array(randomBytes(2 * BLOCK + 12345));
+      const want = reference([data]);
+      expect(patched([data])).toBe(want);
+      for (const cut of [1, 63, 64, 65, BLOCK - 1, BLOCK, BLOCK + 1, data.length - 1]) {
+        expect(patched([data.subarray(0, cut), data.subarray(cut)])).toBe(want);
+      }
+      // what the uploader really does: consecutive 4 MiB blocks, the last one short
+      const blocks: Uint8Array[] = [];
+      for (let o = 0; o < data.length; o += BLOCK) blocks.push(data.subarray(o, o + BLOCK));
+      expect(blocks.length).toBe(3);
+      expect(patched(blocks)).toBe(want);
+    });
+
+    it('accepts a plain Uint8Array view with an offset (the SDK passes slices of a larger buffer)', () => {
+      const big = new Uint8Array(randomBytes(100_000));
+      const view = new Uint8Array(big.buffer, 1000, 5000);
+      expect(patched([view])).toBe(reference([big.slice(1000, 6000)]));
+    });
   });
 
   it('patch 11: the per-node checks that Check on Drive walks with still exist in the SDK', () => {

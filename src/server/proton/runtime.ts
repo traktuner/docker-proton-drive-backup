@@ -303,6 +303,8 @@ export { CryptoProxy };
 /** For the build-patch test (PATCHES.md #10): the classes the patched peak check uses. */
 export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
 export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
+/** For the build-patch test (PATCHES.md #12): the SDK's upload digest class. */
+export { UploadDigests as UploadDigestsForTests } from '@protontech/drive-sdk/dist/internal/upload/digests';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;

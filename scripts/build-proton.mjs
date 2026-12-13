@@ -43,6 +43,44 @@ const SDK_PATCHES = [
                 else downloader.onFinish?.();
             }`,
   },
+  // Patch 12 (PATCHES.md): the SDK hashes every uploaded byte with the pure-JS
+  // SHA-1 of @noble/hashes on the main thread (34 ms per 4 MiB block measured here;
+  // node:crypto: 7 ms). Same interface (update/digests), same lowercase-hex output.
+  {
+    file: /drive-sdk[\\/]dist[\\/]internal[\\/]upload[\\/]digests\.js$/,
+    from: `import { sha1 } from '@noble/hashes/legacy.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+export class UploadDigests {
+    digestSha1;
+    constructor(digestSha1 = sha1.create()){
+        this.digestSha1 = digestSha1;
+        this.digestSha1 = digestSha1;
+    }
+    update(data) {
+        this.digestSha1.update(data);
+    }
+    digests() {
+        return {
+            sha1: bytesToHex(this.digestSha1.digest())
+        };
+    }
+}`,
+    to: `import { createHash as pdbCreateHash } from 'node:crypto';
+export class UploadDigests {
+    digestSha1;
+    constructor(digestSha1 = pdbCreateHash('sha1')){
+        this.digestSha1 = digestSha1;
+    }
+    update(data) {
+        this.digestSha1.update(data);
+    }
+    digests() {
+        return {
+            sha1: this.digestSha1.digest('hex')
+        };
+    }
+}`,
+  },
 ];
 const applied = new Set();
 const sdkPatches = {

@@ -487,6 +487,67 @@ The app runs it and stores its repository on Proton Drive through the same
 Proton session as everything else. A Versioned set is a standard restic
 repository.
 
+### How a Versioned backup works
+
+A Versioned backup is a **block backup**, not a file copy. The other modes (Add
+new, Backup, Mirror) upload every file as a file, under its own name, so you can
+open it in Proton Drive. A Versioned set never does that.
+
+1. **Cut into blocks.** The engine reads each file and cuts it into pieces of about
+   1 MiB on average. The cut points depend on the content, not on fixed offsets.
+   If you insert a line at the start of a large file, only the pieces around the
+   change are new; everything after it is cut the same way as before.
+2. **Identical pieces are stored once.** Each piece is identified by its hash. A piece
+   that is already in the repository is not uploaded again, wherever it came from:
+   the same file in another folder, an unchanged part of a changed file, a copy,
+   a renamed or moved file, or a file from an earlier version. Ten copies of a VM
+   image or a daily database dump that changes a little cost far less than ten
+   times the space and upload time.
+3. **Pieces are bundled and encrypted.** Many pieces are collected into data blocks
+   of about 32 MiB, encrypted with a key that comes from your recovery key, and
+   uploaded as one file each. A folder of 100,000 small files becomes a few
+   hundred uploads instead of 100,000, which is also kinder to Proton's request
+   limits.
+4. **A version is a small list.** At the end of a run the engine saves a snapshot: the
+   list of folders, files and the pieces each file is made of. A new version
+   costs only that list plus the new pieces. A run without changes saves no
+   version.
+5. **Restore reads only what it needs.** To restore one file, the app reads the
+   list, finds the data blocks that hold its pieces, downloads those, and puts the
+   file together. You do not download the whole backup.
+
+What this means for you:
+
+| | Add new / Backup / Mirror | Versioned |
+|---|---|---|
+| On Drive | Your files and folders, by name | A folder of encrypted data blocks whose names are hashes |
+| Browse and open in Proton Drive | Yes | No: use **Versions** in this app |
+| Earlier versions | Only Drive's revisions of a file (Backup, Mirror) | Every version, with your retention rule |
+| Same data twice | Uploaded and stored twice | Stored once |
+| Changed large file | The whole file again | The changed pieces |
+| Moved or renamed file | Moved or copied on Drive | Nothing (no new pieces) |
+| Many small files | One upload per file | Bundled into few uploads |
+| Restore | Download from Drive, or any Proton client | This app, rescue mode, or restic with the recovery key |
+| Without the recovery key | Files stay readable on Drive | Nobody can read the backup |
+| Space on Drive | Size of the files (plus Mirror's trash) | Size of the unique data, plus the extra protection if on |
+
+Good to know:
+
+- **The first run uploads everything** (compressed and deduplicated, but still all
+  of it). It is the longest run by far. Later runs upload only new pieces.
+  **Stop** keeps what was uploaded, and the next run continues from there.
+- **Deleting a version does not free space at once.** **Clean up** (weekly) removes
+  versions that your rule no longer keeps and frees the data blocks that no
+  remaining version uses. A block that is only partly used is rewritten when more
+  than 10 % of the repository is unused; one run rewrites at most 4 GB.
+- **Drive's own sharing, preview and search do not work** on the data blocks, and the
+  Proton web app does not show your files or any version of them. Proton also
+  encrypts what you upload, so the data is encrypted twice.
+- **Do not edit, rename or delete anything** in the set's folder on Drive, not even
+  single data blocks. The repository checks them (**Verify**), and **Extra
+  protection** can rebuild a few lost blocks, but it is no reason to experiment.
+- **The recovery key is the backup.** The blocks are useless without it.
+
 **Create a set.** Pick the **Versioned** tile, choose sources and a Drive folder as
 usual, then:
 

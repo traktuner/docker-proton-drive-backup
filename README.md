@@ -800,22 +800,27 @@ Three settings decide how much happens at once: **Parallel uploads** (files, 1 t
 5), `PDB_SDK_BUFFERED_BLOCKS` (blocks of one file) and **Skip thumbnails** (per
 set).
 
-**`PDB_SDK_BUFFERED_BLOCKS` is the number of 4 MiB blocks of one file that are
-uploaded at the same time.** The SDK has its own limit of 5 uploading blocks, but it
-checks it only before it asks for the next upload tokens, and it sends every
-block that is ready in one request. With the buffer patch (see
-[PATCHES.md](src/server/proton/PATCHES.md), patch 7) the buffer size is therefore
-the number of parallel blocks: measured with the SDK's uploader against a fake
-network, 1, 2, 3, 4, 6, 8 and 15 give exactly that many blocks in flight
-(`test/bench/perf/block-parallelism.mjs`). Each block ready costs memory (the
-production measurement behind patch 7 was about 400 MB for 15 blocks of one file).
-The SDK also starts a new file only while the files already running add up to less
-than 40 MiB, so a big file is uploaded alone: for big files this setting is the
-only parallelism you have.
+**`PDB_SDK_BUFFERED_BLOCKS` sets how many 4 MiB blocks of one file are ready to
+upload, and through that how many upload at the same time.** The SDK allows 5 blocks
+uploading per file, but it checks that limit only before it asks for the next
+upload tokens, and then it starts every block that is ready in one go. So a file has
+up to 4 + `PDB_SDK_BUFFERED_BLOCKS` blocks uploading: the setting adds to the SDK's 5
+and cannot lower it below 5. Measured with the SDK's own uploader against a fake
+network that takes 400 ms per block (`test/bench/perf/block-parallelism.mjs`):
+
+| `PDB_SDK_BUFFERED_BLOCKS` | 1 | 2 | 3 | 6 (default) | 15 (upstream) |
+|---|---|---|---|---|---|
+| Blocks uploading at once, peak | 5 | 6 | 7 | 10 | 19 |
+
+Memory per file grows with the setting: about 2 × setting + 5 blocks are held at
+the peak (the production measurement behind patch 7 was about 400 MB for one file
+at 15). The SDK starts a new file only while the files already running add up to
+less than 40 MiB, so a big file is uploaded alone: for big files this setting is the
+only parallelism you have. For many small files, **Parallel uploads** is.
 
 | Connection | Recommendation | Basis |
 |---|---|---|
-| About 10 Mbit/s up | `PDB_SDK_BUFFERED_BLOCKS=3`, **Parallel uploads** 1 or 2, **Skip thumbnails** on for photo sets | Estimate, not measured: one 4 MiB block takes about 3.4 s at 1.25 MB/s, so 2 to 3 blocks in flight already keep the line full and more only hold memory. Skipping thumbnails saves up to 1.1 MB per photo (the size limits in the code are 64 KiB and 1 MiB) and one upload request per thumbnail, but Proton's apps then show no preview |
+| About 10 Mbit/s up | `PDB_SDK_BUFFERED_BLOCKS=2`, **Parallel uploads** 1 or 2, **Skip thumbnails** on for photo sets | Estimate, not measured: one 4 MiB block takes about 3.4 s at 1.25 MB/s, so a few blocks in flight already keep the line full and more only hold memory. The setting cannot go below 5 blocks uploading (see above). Skipping thumbnails saves up to 1.1 MB per photo (the size limits in the code are 64 KiB and 1 MiB) and, for files above the 128 KiB small-file limit, one upload request per thumbnail; Proton's apps then show no preview |
 | About 1 Gbit/s up | Keep the default `6`; **Parallel uploads** 3 to 5 for many files; leave thumbnails on | Measured on this project's test machine (8 cores, Xeon Gold 6252, no SHA-NI) with an emulation of the SDK's per-block work (read, SHA-1, encrypt, sign, verify; no network, `test/bench/perf/upload-pipeline.mjs`): about 50 to 60 MB/s (400 to 480 Mbit/s), using about 2 cores. That is below 1 Gbit/s, so the CPU limits first and more blocks in flight do not help. What Proton's servers accept per account is not measured here |
 
 Faster CPUs and more cores move the CPU limit up; the numbers are for that one
@@ -824,7 +829,8 @@ machine. The upload speed limit in **Settings** works at any speed.
 The scan reads file metadata one file after the other on a local disk and many at
 once on a network share (NFS, SMB). It measures the first files and measures again
 every 4096 files, so a walk that crosses from a local folder into a slow mount
-switches. The current choice is in `/api/diagnostics` (`statParallel`,
+switches. Each measurement takes 16 single stats on a share, so on a very
+slow share it costs a little (about 1 %, estimate). The current choice is in `/api/diagnostics` (`statParallel`,
 `statSwitches`, `statProbeUs`) and in the run log.
 
 ## Environment variables
@@ -842,7 +848,7 @@ switches. The current choice is in `/api/diagnostics` (`statParallel`,
 | `GITHUB_REPO` | `traktuner/docker-proton-drive-backup` | Repository for the update check; change it if you run a fork |
 | `PROTON_DRIVE_BASE_URL` | SDK default | Proton API host. Do not change |
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
-| `PDB_SDK_BUFFERED_BLOCKS` | `6` | 4 MiB blocks of one file uploaded at the same time, and encrypted blocks kept ready (upstream 15). Lower uses less memory. See [Tuning for your connection](#tuning-for-your-connection) |
+| `PDB_SDK_BUFFERED_BLOCKS` | `6` | Encrypted 4 MiB blocks kept ready per file (upstream 15); up to 4 more than this upload at once. Lower uses less memory. See [Tuning for your connection](#tuning-for-your-connection) |
 | `PDB_ENTITY_CACHE` / `PDB_CRYPTO_CACHE` | `5000` / `200` | Entries in the SDK's node and key caches |
 | `PDB_DIR_BACKLOG_CAP` | `100000` | Empty folders queued for creation before the scan waits (about 10 MiB per 100,000) |
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |

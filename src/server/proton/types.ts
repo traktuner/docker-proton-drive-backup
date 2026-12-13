@@ -51,6 +51,8 @@ export type DriveErrorCode =
   | 'INVALID_NAME'
   | 'CANCELLED'
   | 'SERVER'
+  /** A broken assumption inside the app/SDK boundary (e.g. an SDK patch that no longer covers a path). Never retried. */
+  | 'INTERNAL'
   | 'UNKNOWN';
 
 export class DriveError extends Error {

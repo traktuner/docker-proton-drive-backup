@@ -1,16 +1,17 @@
 // F12: how many 4 MiB blocks of ONE file are in flight at the same time, for each value
 // of PDB_SDK_BUFFERED_BLOCKS. Runs the real (patched) SDK StreamUploader from the
-// bundle with a fake network: every block upload takes 40 ms, encryption is instant
-// (the fast-CPU case), the file is 60 blocks. No Proton request is made.
-// Usage: node scripts/build-proton.mjs && node test/bench/perf/block-parallelism.mjs [checkout]
+// bundle with a fake network: every block upload takes BLOCK_MS (default 400; the SDK
+// polls its limits every 50 ms, so a value below 50 hides the effect), encryption is
+// instant (the fast-CPU case), the file is 40 blocks. No Proton request is made.
+// Usage: node scripts/build-proton.mjs && [BLOCK_MS=400] node test/bench/perf/block-parallelism.mjs [checkout]
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(process.argv[2] === 'child' ? process.argv[3] : (process.argv[2] ?? '.'));
 if (process.argv[2] !== 'child') {
-  console.log('PDB_SDK_BUFFERED_BLOCKS → peak block uploads in flight for one file (the SDK constant is 5), peak blocks waiting');
-  for (const n of ['1', '2', '3', '4', '6', '8', '15']) {
+  console.log('PDB_SDK_BUFFERED_BLOCKS → peak block uploads in flight for one file (SDK limit: 5), peak blocks waiting');
+  for (const n of ['1', '2', '3', '6', '15']) {
     const r = spawnSync(process.execPath, [process.argv[1], 'child', root], { env: { ...process.env, PDB_SDK_BUFFERED_BLOCKS: n }, encoding: 'utf8' });
     console.log(`${n.padStart(2)} → ${r.stdout.trim() || r.stderr.trim()}`);
   }
@@ -19,7 +20,8 @@ if (process.argv[2] !== 'child') {
 
 const { StreamUploaderForTests: StreamUploader } = await import(pathToFileURL(path.join(root, 'dist-proton/runtime.mjs')).href);
 const BLOCK = 4 << 20;
-const BLOCKS = 60;
+const BLOCKS = 40;
+const BLOCK_MS = Number(process.env.BLOCK_MS || 400);
 let inFlight = 0;
 let peakFlight = 0;
 let peakWaiting = 0;
@@ -32,7 +34,7 @@ const apiService = {
   }),
   uploadBlock: async (_u, _t, _data, onProgress) => {
     peakFlight = Math.max(peakFlight, ++inFlight);
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, BLOCK_MS));
     inFlight--;
     onProgress(BLOCK);
   },

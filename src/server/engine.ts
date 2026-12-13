@@ -1628,7 +1628,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
     for await (const file of walkSourceStream(abs, relBase, {
       includeHidden: spec.includeHidden,
       onStatMode: (m) => {
-        if (m.parallel !== (statMode?.parallel ?? false)) log(`  Scan: file metadata read ${m.parallel ? 'in parallel (slow source, ' + m.probeUs + ' µs per stat)' : 'one by one (fast source, ' + m.probeUs + ' µs per stat)'}`);
+        if (m.windows > 0 && m.parallel !== (statMode?.parallel ?? false)) log(`  Scan: file metadata read ${m.parallel ? 'in parallel (slow source, ' + m.probeUs + ' µs per stat)' : 'one by one (fast source, ' + m.probeUs + ' µs per stat)'}`);
         statMode = m;
       },
       onSkip: (rel, reason) => {

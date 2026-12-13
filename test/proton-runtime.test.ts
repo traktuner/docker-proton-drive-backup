@@ -27,7 +27,7 @@ let LISTING_BATCH: number;
 let thumbnailConcurrencyFor: (cores: number) => number;
 let gatedThumbnails: (n: number, make: (abs: string, mediaType: string) => Promise<unknown[]>) => (abs: string, mediaType: string) => Promise<unknown[]>;
 let THUMBNAIL_CAP: number;
-let uploadedSha1: (reported: string | undefined, expected: string | undefined) => string;
+let uploadedSha1: (reported: string | undefined) => string;
 let StreamUploaderForTests: new (...a: unknown[]) => { start(stream: ReadableStream<Uint8Array>, thumbnails: unknown[], onProgress?: (n: number) => void): Promise<unknown> };
 let SmallFileUploaderForTests: { prototype: { readStreamContent(this: unknown, stream: ReadableStream<Uint8Array>): Promise<{ sha1: string; data: Uint8Array }> } };
 let SDK_NODE_BATCH: number;
@@ -242,11 +242,16 @@ describe('build patches', () => {
       expect(content.sha1).toBe(reported[0]);
     });
 
-    it('uploadedSha1: the SDK value; the pin when the SDK reported nothing (it verified them equal); otherwise an error', () => {
-      expect(uploadedSha1('aa', undefined)).toBe('aa');
-      expect(uploadedSha1('aa', 'bb')).toBe('aa');
-      expect(uploadedSha1(undefined, 'bb')).toBe('bb');
-      expect(() => uploadedSha1(undefined, undefined)).toThrow(/no digest/);
+    it('uploadedSha1: the SDK value, nothing else; no value is a permanent error (not retried as a new revision)', () => {
+      expect(uploadedSha1('aa')).toBe('aa');
+      for (const none of [undefined, '']) {
+        expect(() => uploadedSha1(none)).toThrow(/without reporting/);
+        try {
+          uploadedSha1(none);
+        } catch (e) {
+          expect(mapError(e).code).toBe('INTERNAL');
+        }
+      }
     });
   });
 

@@ -142,20 +142,21 @@ const reason = (e) => (e && e.code) || 'unreadable';
 // Adaptive stat strategy: local disks answer a stat in ~8 µs, so one synchronous
 // stat after the other is fastest; on a network share every stat is a round trip, so
 // many at once win. The first PROBES stats of the walk are timed (serial), then again
-// every REPROBE files, because a walk can cross mounts and a share's speed changes
+// every REPROBE files (a shorter window of PROBES_PAR on a share, where every probing stat
+// is a full round trip), because a walk can cross mounts and a share's speed changes
 // (cold cache, a busy NAS). Hysteresis: serial -> parallel above SLOW_NS, back only
 // below FAST_NS in two windows in a row, so a source near the threshold does not
 // flip-flop.
-const PROBES = T.probeWindow || 64, REPROBE = T.probeEvery || 4096, SLOW_NS = (T.slowUs || 150) * 1000, FAST_NS = (T.fastUs || 75) * 1000, PARALLEL = 32;
+const PROBES = T.probeWindow || 64, PROBES_PAR = Math.min(PROBES, 16), REPROBE = Math.max((T.probeEvery || 4096), PROBES + 1), SLOW_NS = (T.slowUs || 150) * 1000, FAST_NS = (T.fastUs || 75) * 1000, PARALLEL = 32;
 const forced = T.mode === 'serial' || T.mode === 'parallel' || !!workerData.forceParallel;
 let parallel = T.mode === 'parallel' || !!workerData.forceParallel;
-let fastRun = 0, probeLeft = forced ? 0 : PROBES, probeNs = 0, statted = 0, nextProbe = REPROBE, windows = 0, switches = 0, probeUs = 0;
+let fastRun = 0, probeWin = PROBES, probeLeft = forced ? 0 : PROBES, probeNs = 0, statted = 0, nextProbe = REPROBE, windows = 0, switches = 0, probeUs = 0;
 const delays = T.delayUs && T.delayUs.length ? T.delayUs : null;
 const delayAt = (i) => { let d = 0; for (const [from, us] of delays) if (i >= from) d = us; return d; };
 const gate = new Int32Array(new SharedArrayBuffer(4));
 const modeItem = () => ['m', parallel, switches, windows, probeUs, statted];
 const decide = () => {
-  const mean = probeNs / PROBES;
+  const mean = probeNs / probeWin;
   windows++;
   probeUs = Math.round(mean / 1000);
   // Going parallel needs one slow window (a slow share must not wait); going back
@@ -203,7 +204,7 @@ async function recur(dir, rel) {
       results = await Promise.all(chunk.map(([abs], k) => (delays ? new Promise((r) => setTimeout(r, delayAt(base + k) / 1000)) : Promise.resolve()).then(() => fs.promises.stat(abs)).catch((err) => err)));
     }
     statted += n;
-    if (!forced && probeLeft === 0 && statted >= nextProbe) { probeLeft = PROBES; probeNs = 0; nextProbe = statted + REPROBE; }
+    if (!forced && probeLeft === 0 && statted >= nextProbe) { probeWin = parallel ? PROBES_PAR : PROBES; probeLeft = probeWin; probeNs = 0; nextProbe = statted + REPROBE; }
     for (let k = 0; k < chunk.length; k++) {
       const s = results[k];
       const [abs, r] = chunk[k];

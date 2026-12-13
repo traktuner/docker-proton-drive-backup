@@ -243,14 +243,13 @@ export function fileStream(abs: string, opts: UploadOptions, hash?: Hash): { str
 
 /**
  * The SHA-1 to record for a finished upload: what the SDK reported for the bytes it
- * sent. When the upload was pinned with expectedSha1 the SDK has verified that the
- * digest equals it, so a finished upload proves the two are the same. Without either
- * there is nothing trustworthy to record: fail rather than store a guess.
+ * sent (patch 13). Nothing else is recorded: if the SDK did not report one (an
+ * upload path the patch does not cover), the upload fails with a permanent error —
+ * not a guessed value, and not 'UNKNOWN', which the engine would retry as a new revision.
  */
-export function uploadedSha1(reported: string | undefined, expected: string | undefined): string {
-  const sha1 = reported ?? expected;
-  if (!sha1) throw new DriveError('UNKNOWN', 'The upload finished but the SDK reported no digest of the content');
-  return sha1;
+export function uploadedSha1(reported: string | undefined): string {
+  if (!reported) throw new DriveError('INTERNAL', 'The SDK finished an upload without reporting its content digest (SDK patch 13 does not cover this upload path)');
+  return reported;
 }
 
 /**
@@ -1084,7 +1083,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       const uploader = await getUploader(meta, local.signal);
       const ctrl = await uploader.uploadFromStream(stream, thumbs);
       const done = await ctrl.completion();
-      const sha1 = uploadedSha1(sdkSha1, o.expectedSha1);
+      const sha1 = uploadedSha1(sdkSha1);
       return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1 };
     } finally {
       local.dispose();

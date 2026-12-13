@@ -116,7 +116,10 @@ check "old image signed in (CLI session file written)" test -s "$W/data/proton/a
 api -X POST -H 'content-type: application/json' -d '{"parentPath":"/","name":"Backups"}' "$API/drive/folder" >/dev/null
 mk() { api -X POST -H 'content-type: application/json' -d "$1" "$API/backup-sets" | jq -r .backupSet.id; }
 mk '{"name":"Photos","sourcePaths":["/photos"],"targetPath":"/Backups","mode":"mirror","schedule":"daily","scheduleHour":2,"scheduleMinute":0,"excludes":["*.tmp","Thumbs.db"]}' >/dev/null
-mk '{"name":"Docs","sourcePaths":["/docs"],"targetPath":"/Backups","mode":"backup","schedule":"hourly","scheduleMinute":15}' >/dev/null
+# Docs' hourly slot is 20 min after the current minute: its last slot is within the 2 h made due below,
+# and the next one is at least 20 min away (also in zones offset by :30 or :45), so the "runs once" check cannot cross it.
+DOCS_MINUTE=$(( (10#$(date -u +%M) + 20) % 60 ))
+mk '{"name":"Docs","sourcePaths":["/docs"],"targetPath":"/Backups","mode":"backup","schedule":"hourly","scheduleMinute":'"$DOCS_MINUTE"'}' >/dev/null
 mk '{"name":"Archive","sourcePaths":["/archive"],"targetPath":"/","mode":"add","schedule":"weekly","scheduleDow":0,"scheduleHour":4}' >/dev/null
 api -X POST -H 'content-type: application/json' -d '{"concurrency":3}' "$API/settings/uploads" >/dev/null
 for s in Photos Docs Archive; do check "old: first run of $s succeeds" eq "$(run_set $s)" success; done

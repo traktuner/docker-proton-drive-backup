@@ -701,9 +701,11 @@ The check runs **in the background on the server**:
   next check. A folder a run sends to the trash is never checked in the trash; a
   folder created again under the same name is checked from the start. Its items
   then count twice in "n of N", and problems found in the replaced copy stay in
-  the result (check again to clear them). When Proton asks the
+  the result (check again to clear them). Changes made on Drive outside the app
+  while a check runs (in Proton's own apps or in the app's Drive browser) are not
+  followed: check again afterwards. When Proton asks the
   app to slow down (429 or server errors), the check pauses and then checks one
-  item at a time for a while. While Proton cannot be reached at all, the check
+  item at a time for a while (folder listings go on, up to three at a time). While Proton cannot be reached at all, the check
   waits and tries again (for about 2 hours) instead of reporting
   the items as unreachable.
 - **Sign-in:** a check starts only while the app is signed in to Proton. After a

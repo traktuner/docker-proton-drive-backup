@@ -2387,6 +2387,63 @@ describe('Check on Drive: the background job', () => {
         expect(r).toMatchObject({ ok: false, counts: { unreachable: 1 }, samples: { unreachable: ['par'] } });
       });
     });
+
+    describe('final review', () => {
+      /** Chk plus folder X on Drive that the record does not know yet (X/x1.txt). */
+      const setWithUnknownFolder = () => {
+        const s = makeSet(3);
+        tree.children!.push({ uid: 'X', name: 'X', folder: true, children: [{ uid: 'x1', name: 'x1.txt', folder: false, size: 7, sha1: 'd'.repeat(40) }] });
+        index(tree);
+        return s;
+      };
+      /** A run of the set adds X to the record: x1 with another SHA-1 than on Drive, and x2 (not on Drive). */
+      const runAddsX = (s: { id: string }) => {
+        claimRun(s.id);
+        const t = Date.now();
+        catalog.upsertDir(s.id, 'Chk/X', t, 'X');
+        catalog.upsertFile(s.id, 'Chk/X/x1.txt', 7, t, 'e'.repeat(40), t, 'x1');
+        catalog.upsertFile(s.id, 'Chk/X/x2.txt', 3, t, 'f'.repeat(40), t, 'x2');
+        releaseBackupSet(s.id);
+      };
+
+      it('a folder a run adds to the record while its walk waits in a pause is compared with the record', async () => {
+        const s = setWithUnknownFolder();
+        onVerify = (uid) => {
+          if (uid === 'root') {
+            onVerify = null;
+            claimBackupSet('another-set'); // the check pauses with the walk of X already taken from the table
+          }
+        };
+        startCheck(s.id, 'quick');
+        await until(() => checkProgress(s.id)?.paused === 'backup');
+        await until(() => !!getDb().prepare("SELECT 1 FROM drive_check_folders WHERE rel = 'X'").get());
+        for (let i = 0; i < 20; i++) await tick();
+        expect(getDb().prepare("SELECT expected FROM drive_check_folders WHERE rel = 'X'").get()).toEqual({ expected: 0 });
+        runAddsX(s);
+        releaseBackupSet('another-set');
+        await finished();
+        expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1, differ: 1 } });
+      });
+
+      it('a folder a run adds to the record while it waits in the table (its parent is through) is compared with the record', async () => {
+        const s = setWithUnknownFolder();
+        const gates: (() => void)[] = [];
+        for (const n of ['A1', 'A2', 'A3']) {
+          tree.children!.push({ uid: n, name: n, folder: true, children: [{ uid: `${n}f`, name: 'f', folder: false, size: 1 }] });
+          catalog.upsertDir(s.id, `Chk/${n}`, Date.now(), n);
+          catalog.upsertFile(s.id, `Chk/${n}/f`, 1, Date.now(), null, Date.now(), `${n}f`);
+          waitFor[`${n}f`] = new Promise<void>((r) => gates.push(r));
+        }
+        index(tree);
+        startCheck(s.id, 'quick');
+        await until(() => ['A1f', 'A2f', 'A3f'].every((u) => verifies.includes(u)));
+        expect(getDb().prepare("SELECT state, expected FROM drive_check_folders WHERE rel = 'X'").get()).toEqual({ state: 'pending', expected: 0 });
+        runAddsX(s);
+        for (const g of gates) g();
+        await finished();
+        expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1, differ: 1 } });
+      });
+    });
   });
 
   it('describes every category', () => {

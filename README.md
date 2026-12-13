@@ -401,7 +401,9 @@ uploaded, with the Proton Drive SDK's own checks:
 
 - **Quick check**: every file and folder on Drive is compared with the backup
   record (name, size, SHA-1), signatures and metadata are checked, and the first
-  block of every file is decrypted. Few downloads.
+  block of every file (up to 4 MiB) is downloaded and decrypted. For files
+  smaller than 4 MiB that is the whole file: on a set of photos or documents a
+  quick check downloads nearly as much as a full one. The dialog shows how much.
 - **Full check**: the same, and every byte is downloaded and verified.
 
 The result is a short list in plain words ("12 files differ from the backup

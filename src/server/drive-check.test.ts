@@ -412,6 +412,20 @@ describe('Check on Drive: what the catalog expects', () => {
     expect(e.fullSec).toBeGreaterThanOrEqual(e.quickSec);
     expect(e.confirmAbove).toBe(10_000);
   });
+
+  it('a quick check counts the first block (up to 4 MiB) of every file it downloads: small files whole, big ones 4 MiB', () => {
+    const s = makeSet(6);
+    const small = checkEstimate(s.id)!;
+    expect(small.quickBytes).toBe(small.bytes); // every file is below 4 MiB: a quick check downloads all of it
+    const t = Date.now();
+    catalog.upsertFile(s.id, 'Chk/big.mkv', 10 * 1024 * 1024 * 1024, t, null, t, 'big');
+    getDb().prepare("DELETE FROM app_meta WHERE key = 'driveCheckRate'").run();
+    const e = checkEstimate(s.id, true)!;
+    expect(e.quickBytes).toBe(small.bytes + 4 * 1024 * 1024);
+    // The time follows the bytes too (default 4 MB/s): 4 MiB more is about a second more, not the 2,500 s of the whole file.
+    expect(e.quickSec - small.quickSec).toBeLessThan(5);
+    expect(e.fullSec - small.fullSec).toBeGreaterThan(2_000);
+  });
 });
 
 describe('Check on Drive: the background job', () => {

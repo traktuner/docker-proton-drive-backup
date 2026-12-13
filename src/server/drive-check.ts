@@ -238,9 +238,11 @@ export function checkView(setId: string) {
 /* ---------------- estimate ---------------- */
 
 interface Rates {
-  quick: number; // seconds per item
+  quick: number; // seconds per item (without its download)
   fullBps: number; // bytes per second of content beyond the per-item cost
 }
+/** A Quick check downloads the first block of each file (the SDK reads 1 KiB of a seekable stream, which fetches the whole block). */
+export const QUICK_BLOCK = 4 * 1024 * 1024;
 // Defaults from the live measurement with NODE_PARALLEL nodes at a time; replaced
 // by what this installation measures.
 const DEFAULT_RATES: Rates = { quick: 0.2, fullBps: 4_000_000 };
@@ -253,31 +255,35 @@ function rates(): Rates {
   }
 }
 
-function subtree(setId: string): { items: number; bytes: number } | null {
+function subtree(setId: string): { items: number; bytes: number; quickBytes: number } | null {
   const set = backupSets.get(setId);
   if (!set) return null;
   const sub = set.targetSubfolder;
   const r = getDb()
-    .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN kind = 'file' AND size > 0 THEN size ELSE 0 END), 0) AS b FROM backup_catalog WHERE set_id = ? AND rel >= ? AND rel < ?")
-    .get(setId, `${sub}/`, `${sub}0`) as { n: number; b: number };
-  return { items: r.n + 1, bytes: r.b };
+    .prepare(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN kind = 'file' AND size > 0 THEN size ELSE 0 END), 0) AS b, COALESCE(SUM(CASE WHEN kind = 'file' AND size > 0 THEN MIN(size, ?) ELSE 0 END), 0) AS q FROM backup_catalog WHERE set_id = ? AND rel >= ? AND rel < ?",
+    )
+    .get(QUICK_BLOCK, setId, `${sub}/`, `${sub}0`) as { n: number; b: number; q: number };
+  return { items: r.n + 1, bytes: r.b, quickBytes: r.q };
 }
 
-const estimates = new Map<string, { at: number; v: { items: number; bytes: number } | null }>();
+const estimates = new Map<string, { at: number; v: { items: number; bytes: number; quickBytes: number } | null }>();
 
 /** The duration estimate for the dialog (the catalog count is cached for a minute). */
-export function checkEstimate(setId: string) {
+export function checkEstimate(setId: string, fresh = false) {
   let e = estimates.get(setId);
-  if (!e || Date.now() - e.at > 60_000) estimates.set(setId, (e = { at: Date.now(), v: subtree(setId) }));
+  if (!e || fresh || Date.now() - e.at > 60_000) estimates.set(setId, (e = { at: Date.now(), v: subtree(setId) }));
   const t = e.v;
   if (!t) return null;
   const r = rates();
-  const quick = Math.round(t.items * r.quick);
+  const perItem = t.items * r.quick;
   return {
     items: t.items,
     bytes: t.bytes,
-    quickSec: quick,
-    fullSec: Math.round(quick + t.bytes / r.fullBps),
+    /** What a Quick check downloads: up to the first 4 MiB of every file (most of a set of small files). */
+    quickBytes: t.quickBytes,
+    quickSec: Math.round(perItem + t.quickBytes / r.fullBps),
+    fullSec: Math.round(perItem + t.bytes / r.fullBps),
     confirmAbove: 10_000,
   };
 }
@@ -286,10 +292,12 @@ function learnRate(job: Job) {
   const secs = job.activeMs / 1000;
   if (job.checked < 200 || secs <= 0) return;
   const r = rates();
+  const t = subtree(job.setId);
   if (job.level === 'quick') {
-    r.quick = +(0.5 * r.quick + 0.5 * (secs / job.checked)).toFixed(4);
+    // The time per item without the first-block downloads (those are estimated from the bytes).
+    const own = Math.max(0.02, (secs - (t?.quickBytes ?? 0) / r.fullBps) / job.checked);
+    r.quick = +(0.5 * r.quick + 0.5 * own).toFixed(4);
   } else {
-    const t = subtree(job.setId);
     const content = secs - job.checked * r.quick;
     if (t && t.bytes > 50_000_000 && content > 0) r.fullBps = Math.round(0.5 * r.fullBps + 0.5 * Math.min(100e6, Math.max(250e3, t.bytes / content)));
   }

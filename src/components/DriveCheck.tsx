@@ -35,6 +35,7 @@ export interface CheckProgress {
 interface Estimate {
   items: number;
   bytes: number;
+  quickBytes?: number;
   quickSec: number;
   fullSec: number;
   confirmAbove: number;
@@ -111,6 +112,8 @@ export default function DriveCheck({
 
   const est = state?.estimate;
   const secs = (level: Level) => (est ? (level === 'full' ? est.fullSec : est.quickSec) : 0);
+  // Quick downloads the first block (up to 4 MiB) of every file: for small files that is nearly all of them.
+  const dl = (level: Level) => (est ? (level === 'full' ? est.bytes : (est.quickBytes ?? 0)) : 0);
   const start = async (level: Level, confirmed = false) => {
     if (!confirmed && est && est.items > est.confirmAbove) return setConfirm(level);
     setConfirm(null);
@@ -132,7 +135,7 @@ export default function DriveCheck({
   const p = state?.progress;
   const last = state?.last;
   const about = (level: Level) =>
-    est ? `About ${formatDuration(secs(level))} for ${est.items.toLocaleString('en')} items${level === 'full' && est.bytes ? ` (${formatBytes(est.bytes)})` : ''}.` : '';
+    est ? `About ${formatDuration(secs(level))} for ${est.items.toLocaleString('en')} items${dl(level) ? ` (${formatBytes(dl(level))} to download)` : ''}.` : '';
   return (
     <Modal
       open={open}
@@ -181,7 +184,7 @@ export default function DriveCheck({
             </p>
             <p className="text-[0.8125rem] text-[color:var(--muted)]">
               “{name}” has {est.items.toLocaleString('en')} items
-              {confirm === 'full' && est.bytes ? ` (${formatBytes(est.bytes)} to download)` : ''}. The check runs in the background, pauses while backups run, continues after a
+              {dl(confirm) ? ` (${formatBytes(dl(confirm))} to download)` : ''}. The check runs in the background, pauses while backups run, continues after a
               restart, and you can stop it at any time. Only one set is checked at a time.
             </p>
             <div className="flex gap-2">

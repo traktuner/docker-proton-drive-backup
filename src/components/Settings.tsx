@@ -311,8 +311,9 @@ export default function Settings() {
                   />
                   <p className="mt-1 text-xs leading-relaxed text-[color:var(--muted)]">
                     How many files upload at the same time (at most 5 — the Proton SDK&apos;s own limit, which
-                    also caps the data in flight at 40 MiB). Small files profit most from more. Takes effect
-                    during a running backup.
+                    also caps the data in flight at 40 MiB; default 5). Small files profit most from more. When
+                    Proton limits the request rate, a backup uses fewer for a while, then returns to this number.
+                    A value saved before 2.0.0 is kept. Takes effect during a running backup.
                   </p>
                 </div>
 

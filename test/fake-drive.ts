@@ -20,6 +20,7 @@ interface FNode {
 export type Op =
   | 'root'
   | 'getNode'
+  | 'getNodes'
   | 'children'
   | 'createFolder'
   | 'uploadNew'
@@ -40,6 +41,7 @@ export class FakeDrive implements DriveService {
   calls: Record<Op, number> = {
     root: 0,
     getNode: 0,
+    getNodes: 0,
     children: 0,
     createFolder: 0,
     uploadNew: 0,
@@ -108,6 +110,23 @@ export class FakeDrive implements DriveService {
   last429At = 0;
   rateLimitedAt() {
     return this.last429At;
+  }
+
+  /** Simulated network outage start (the runtime's requests wait meanwhile); 0 = online. */
+  offlineAt = 0;
+  offlineSince() {
+    return this.offlineAt;
+  }
+
+  /** Uploads running right now, and the most at once since the last resetInflight(). */
+  uploadsInFlight = 0;
+  maxUploadsInFlight = 0;
+  /** Called when an upload starts (after the count went up): tests simulate 429s etc. here. */
+  onUploadStart?: (inFlight: number) => void;
+  private uploadStarted() {
+    this.uploadsInFlight++;
+    this.maxUploadsInFlight = Math.max(this.maxUploadsInFlight, this.uploadsInFlight);
+    this.onUploadStart?.(this.uploadsInFlight);
   }
 
   private fault(op: Op, name = '', afterCommit = false) {
@@ -209,6 +228,24 @@ export class FakeDrive implements DriveService {
     return n ? this.view(n) : null;
   }
 
+  /** Batched read (the runtime reads 30 per request): uid → node, null = Drive says it does not exist. */
+  async getNodes(uids: string[]) {
+    this.calls.getNodes++;
+    this.fault('getNodes');
+    const out = new Map<string, RemoteNode | null>();
+    for (const uid of uids) {
+      if (this.hideFromGetNodes.has(uid)) continue; // neither node nor "missing": unknown
+      const n = this.nodes.get(uid);
+      out.set(uid, n ? this.view(n) : null);
+    }
+    this.afterGetNodes?.(uids);
+    return out;
+  }
+  /** uids getNodes answers neither with a node nor as missing. */
+  hideFromGetNodes = new Set<string>();
+  /** Runs after each getNodes (tests change Drive between the read and the trash here). */
+  afterGetNodes?: (uids: string[]) => void;
+
   async *children(folderUid: string) {
     this.calls.children++;
     this.fault('children');
@@ -225,11 +262,11 @@ export class FakeDrive implements DriveService {
     if (!p || p.trashed) throw new DriveError('NOT_FOUND', 'parent not found');
     const ex = this.childNamed(parentUid, name);
     if (ex) {
-      if (ex.kind === 'folder') return this.view(ex);
+      if (ex.kind === 'folder') return { ...this.view(ex), created: false };
       throw new DriveError('NAME_CONFLICT', 'exists', { existingUid: ex.uid });
     }
     this.full(parentUid);
-    return this.view(this.add(parentUid, name, 'folder'));
+    return { ...this.view(this.add(parentUid, name, 'folder')), created: true };
   }
 
   private async read(file: LocalFile, o: UploadOptions) {
@@ -252,14 +289,19 @@ export class FakeDrive implements DriveService {
     if (ex) throw new DriveError('NAME_CONFLICT', 'exists', { existingUid: ex.uid });
     this.full(parentUid);
     const buf = await this.read(file, o);
-    if (this.uploadDelayMs) {
-      await new Promise<void>((resolve, reject) => {
-        const t = setTimeout(resolve, this.uploadDelayMs);
-        o.signal?.addEventListener('abort', () => {
-          clearTimeout(t);
-          reject(new DriveError('CANCELLED', 'aborted'));
+    this.uploadStarted();
+    try {
+      if (this.uploadDelayMs) {
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, this.uploadDelayMs);
+          o.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            reject(new DriveError('CANCELLED', 'aborted'));
+          });
         });
-      });
+      }
+    } finally {
+      this.uploadsInFlight--;
     }
     if (o.signal?.aborted) throw new DriveError('CANCELLED', 'aborted');
     if (this.usedBytes + buf.length > this.quotaBytes) throw new DriveError('QUOTA', 'Storage full');

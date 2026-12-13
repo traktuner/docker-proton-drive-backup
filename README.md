@@ -628,8 +628,11 @@ shown, when any of these is true:
   below it, so a vanished nested share or a moved top-level folder counts as most
   of the set, not as one entry.
 
-Before trashing an item, the app reads it again from Drive. It must still be the
-node this backup uploaded, in the same place and under the same name. A folder
+Before trashing an item, the app reads it again from Drive, 90 items at a time,
+right before they go to the trash. It must still be the node this backup
+uploaded, in the same place and under the same name. If more than 30 seconds pass
+between that read and the trash request, the items are read again first. An item
+Drive does not return is kept and checked again on the next run. A folder
 that also holds anything this backup did not upload is kept; only the backup's
 own files inside it are trashed. **Preview** runs the same scan with the same
 rules and shows what the next run would upload and delete, without changing
@@ -768,8 +771,20 @@ backup*).
 ## Settings
 
 **Backup → Uploads → Parallel uploads** sets how many files upload at once:
-1 to 5, default 2. Five is the SDK's own limit, which also caps file data in
-flight at 40 MiB. A change applies to a running backup.
+1 to 5, default 5. Five is the SDK's own limit, which also caps file data in
+flight at 40 MiB, so large files use less of it; more parallel uploads help most
+with many small files. A change applies to a running backup.
+
+The setting is the upper limit. When Proton answers "too many requests" (HTTP
+429), a backup halves the number of parallel uploads, down to 1, and adds one
+again after each minute without such an answer, up to the setting. The run log
+records each change, and `/api/diagnostics` shows the current number.
+
+Before 2.0.0 the default was 2. A value that was saved before 2.0.0 is kept, also a
+saved 2, because it may have been chosen on purpose (for example to use less
+memory); older releases also saved it when only the speed limit was changed. If you
+never changed the upload settings, the new default 5 applies. To use it after an
+upgrade, move the slider to 5.
 
 **Backup → Uploads → Limit upload speed** caps how fast backups read files for
 upload, in KB/s, shared by all parallel uploads. The minimum is 50 KB/s. The app
@@ -846,6 +861,25 @@ switches. Each measurement takes 16 single stats on a share, so on a very
 slow share it costs a little (about 1 %, estimate). The current choice is in `/api/diagnostics` (`statParallel`,
 `statSwitches`, `statProbeUs`) and in the run log.
 
+## Network outages
+
+When Proton cannot be reached (router restart, DNS down, no route), a running
+backup waits for the network instead of failing. The run shows *waiting for the
+network*, and each upload continues where it stopped: the blocks already uploaded
+are kept, and the file does not start over. The wait ends when the network is
+back, when you cancel the run, when you sign out, or after 30 minutes without a
+connection to that Proton server (`PDB_OFFLINE_WAIT_MINUTES`). After that,
+requests fail as before, and the files that could not be uploaded are retried on
+the next run.
+
+Only failures to connect are waited out. TLS and certificate errors, error answers
+from Proton and connections that break after the request was sent are handled as
+before. Only backup runs wait: the Drive browser in the web UI, Versioned sets and
+Check on Drive fail as before. The Mirror steps that rely on a check made just
+before (moving items to the Drive trash, moves and renames of moved files) and
+server-side copies never wait: they fail, nothing is moved or deleted, and the
+next run tries again.
+
 ## Environment variables
 
 | Variable | Default | Purpose |
@@ -863,6 +897,7 @@ slow share it costs a little (about 1 %, estimate). The current choice is in `/a
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
 | `PDB_SDK_BUFFERED_BLOCKS` | `6` | Encrypted 4 MiB blocks kept ready per file (upstream 15); up to 4 more than this upload at once. Lower uses less memory. See [Tuning for your connection](#tuning-for-your-connection) |
 | `PDB_ENTITY_CACHE` / `PDB_CRYPTO_CACHE` | `5000` / `200` | Entries in the SDK's node and key caches |
+| `PDB_OFFLINE_WAIT_MINUTES` | `30` | How long a backup waits for the network during an outage before requests fail. `0` turns the wait off. See [Network outages](#network-outages) |
 | `PDB_DIR_BACKLOG_CAP` | `100000` | Empty folders queued for creation before the scan waits (about 10 MiB per 100,000) |
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |
 | `PDB_DEBUG` | unset | `1` logs SDK requests and debug messages |

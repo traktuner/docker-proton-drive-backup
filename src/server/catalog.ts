@@ -75,6 +75,7 @@ const SQL = {
   partsSummary: 'SELECT rel, max(part) AS parts FROM drive_parts WHERE set_id = ? GROUP BY rel ORDER BY rel LIMIT 50',
   isListed: 'SELECT 1 FROM listed_dirs WHERE set_id = ? AND rel = ?',
   markListed: 'INSERT OR REPLACE INTO listed_dirs (set_id, rel, listed_at) VALUES (?, ?, ?)',
+  unmarkListed: 'DELETE FROM listed_dirs WHERE set_id = ? AND rel = ?',
   removeListedTree: 'DELETE FROM listed_dirs WHERE set_id = ? AND (rel = ? OR (rel > ? AND rel < ?))',
   clearListed: 'DELETE FROM listed_dirs WHERE set_id = ?',
   listedSummary: `SELECT set_id AS setId, count(*) AS count, max(listed_at) AS lastAt,
@@ -325,6 +326,12 @@ export const catalog = {
   markListed(setId: string, rel: string): void {
     ensure();
     stmt(SQL.markListed).run(setId, rel, Date.now());
+  },
+
+  /** This folder (only) is no longer fully known: the next lookup lists it again. */
+  unmarkListed(setId: string, rel: string): void {
+    ensure();
+    stmt(SQL.unmarkListed).run(setId, rel);
   },
 
   /**

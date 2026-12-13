@@ -1154,6 +1154,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
 
   const drive: DriveService = {
     rateLimitedAt: () => last429At,
+    offlineSince: () => httpClient.offlineSince(),
     root: () => guard(async () => toRemote(await sdk.getMyFilesRootFolder())),
     async getNode(uid) {
       return guard(async () => {
@@ -1162,6 +1163,25 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
           return toRemote(n as NodeEntity);
         }
         return null;
+      });
+    },
+    /**
+     * Many nodes at once, read from Drive (30 per request), each as getNode would
+     * return it. Callers check identity on the result (Mirror trash and moves), so the
+     * entity cache is bypassed: it is only marked stale by the event poll, which runs
+     * every 30 s at best. A uid Drive reports as missing maps to null; a uid that came
+     * back neither way is absent from the map (unknown).
+     */
+    async getNodes(uids) {
+      return guard(async () => {
+        const out = new Map<string, RemoteNode | null>();
+        if (!uids.length) return out;
+        await entitiesCache.removeEntities(uids.map((u) => `node-${u}`)).catch(() => {});
+        for await (const n of sdk.iterateNodes(uids)) {
+          if ('missingUid' in n) out.set(n.missingUid, null);
+          else out.set(n.uid, toRemote(n as NodeEntity));
+        }
+        return out;
       });
     },
     async *children(folderUid, signal) {
@@ -1175,14 +1195,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     createFolder: (parentUid, name) =>
       guard(async () => {
         try {
-          return toRemote(await sdk.createFolder(parentUid, name));
+          return { ...toRemote(await sdk.createFolder(parentUid, name)), created: true };
         } catch (e) {
           const m = mapError(e);
           if (m.code !== 'NAME_CONFLICT' || !m.existingUid || m.existingIsDraft) throw m;
           await entitiesCache.removeEntities([`node-${m.existingUid}`]).catch(() => {});
           const ex = toRemote(await sdk.getNode(m.existingUid));
           if (ex.kind !== 'folder' || ex.parentUid !== parentUid || ex.trashed || ex.name !== name) throw m;
-          return ex;
+          return { ...ex, created: false };
         }
       }),
     uploadNew: (parentUid, name, file, o) =>

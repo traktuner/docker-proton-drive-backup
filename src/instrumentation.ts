@@ -36,6 +36,16 @@ export async function register() {
       console.error('[heal] source-path recovery failed:', e);
     }
 
+    // Web access: read the configuration once at boot, so a configuration error or
+    // the "not protected" warning is in the log right away, not only at the first
+    // request.
+    try {
+      const { authConfig } = await import('./server/auth-config');
+      authConfig();
+    } catch (e) {
+      console.error('[web-auth] could not read the web access configuration at start:', e);
+    }
+
     // Opens (and, on the first start of this release, migrates) the DB, then
     // records whether an existing CLI-era session is being taken over.
     try {

@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useToast } from './Toast';
 import { useAuth } from './AuthProvider';
-import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
+import { formatBytes, sanitizeSegment, sourcesLabel, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER, pad } from '@/lib/schedule';
 import VersionedRow from './versioned/VersionedRow';
 import DriveCheck, { checkProgressLine, type CheckProgress } from './DriveCheck';
@@ -756,7 +756,7 @@ export default function BackupSets({
                     className="clip mt-1 text-[0.8125rem] text-[color:var(--muted)]"
                     title={`${s.sourcePaths.join('\n')}\n→ ${targetLabel(s.targetPath)}/${s.targetSubfolder}`}
                   >
-                    {s.sourcePaths.length} source{s.sourcePaths.length > 1 ? 's' : ''} →{' '}
+                    {sourcesLabel(s.sourcePaths)} →{' '}
                     <span className="text-[color:var(--accent-2)]">
                       {targetLabel(s.targetPath)}/{s.targetSubfolder}
                     </span>

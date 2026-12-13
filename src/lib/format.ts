@@ -25,6 +25,17 @@ export function targetLabel(p: string): string {
 }
 
 /**
+ * The local side of a set's row, written like the Local files breadcrumb:
+ * "sources/nas/photos", or "sources/nas/photos + 2 more" for several sources.
+ */
+export function sourcesLabel(paths: string[]): string {
+  const show = (p: string) => p.replace(/\/+/g, '/').replace(/^\/|\/$/g, '') || '/';
+  if (paths.length === 0) return 'no source';
+  const first = show(paths[0]);
+  return paths.length === 1 ? first : `${first} + ${paths.length - 1} more`;
+}
+
+/**
  * One safe Drive folder name from a user-chosen name: path separators and control
  * characters become "-", leading/trailing dots and spaces go. The server stores
  * exactly this; the UI uses it to preview the folder name.

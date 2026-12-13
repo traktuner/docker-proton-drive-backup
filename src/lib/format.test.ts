@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatBytes, formatDuration } from '@/lib/format';
+import { formatBytes, formatDuration, sourcesLabel } from '@/lib/format';
 
 describe('formatBytes', () => {
   it('compact (default): 1 decimal below 10 with a unit, else 0', () => {
@@ -32,5 +32,19 @@ describe('formatDuration', () => {
     expect(formatDuration(394_000 * 0.18)).toBe('19 h 40 min');
     expect(formatDuration(4.4 * 86400)).toBe('4.5 days');
     expect(formatDuration(15.2 * 86400)).toBe('15 days');
+  });
+});
+
+describe('sourcesLabel', () => {
+  it('shows the source path like the Local files breadcrumb', () => {
+    expect(sourcesLabel(['/sources/tom-truenas/thomas/Fotos'])).toBe('sources/tom-truenas/thomas/Fotos');
+    expect(sourcesLabel(['/sources//nas/photos/'])).toBe('sources/nas/photos');
+  });
+  it('names the first source and counts the others', () => {
+    expect(sourcesLabel(['/sources/a', '/sources/b', '/sources/c'])).toBe('sources/a + 2 more');
+  });
+  it('handles the root and an empty list', () => {
+    expect(sourcesLabel(['/'])).toBe('/');
+    expect(sourcesLabel([])).toBe('no source');
   });
 });

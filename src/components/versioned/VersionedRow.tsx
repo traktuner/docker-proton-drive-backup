@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useToast } from '../Toast';
-import { targetLabel } from '@/lib/format';
+import { sourcesLabel, targetLabel } from '@/lib/format';
 import { DOW, pad } from '@/lib/schedule';
 import { PHASE_LABEL, fmtBytes, fmtEta, stateChip, figures, type VersionedSet } from './types';
 import EditVersioned from './EditVersioned';
@@ -130,7 +130,7 @@ export default function VersionedRow({ s, reload }: { s: VersionedSet; reload: (
         </div>
       </div>
       <p className="clip mt-1 text-[0.8125rem] text-[color:var(--muted)]" title={`${s.sourcePaths.join('\n')}\n→ ${targetLabel(s.targetPath)}/${s.folderName}`}>
-        {s.sourcePaths.length} source{s.sourcePaths.length === 1 ? '' : 's'} → <span className="text-[color:var(--accent-2)]">{targetLabel(s.targetPath)}/{s.folderName}</span>
+        {sourcesLabel(s.sourcePaths)} →<span className="text-[color:var(--accent-2)]">{targetLabel(s.targetPath)}/{s.folderName}</span>
       </p>
       <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
         Versioned · {scheduleLabel(s)}

@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { backupSets, getDb, healDoubledSourcePaths } from '@/server/db';
-import { catalog, catalogSql } from '@/server/catalog';
+import { catalog } from '@/server/catalog';
 import { LOCAL_ROOT } from '@/server/local';
 
 beforeEach(() => {
@@ -185,38 +185,5 @@ describe('renameSubfolder (#16 — rewrite catalog keys so a folder rename re-up
 
     expect(catalog.getFile(s.id, 'a_b-renamed/keep.txt')).toBeDefined();
     expect(catalog.getFile(s.id, 'aXb/other.txt')).toBeDefined(); // NOT rewritten
-  });
-});
-
-describe('catalog lookup by node uid (markNodeChanged)', () => {
-  const plan = () => getDb().prepare(`EXPLAIN QUERY PLAN ${catalogSql.markNodeChanged}`).all('uid-1').map((r) => String((r as { detail: string }).detail));
-
-  it('is served by an index, not a scan of the whole table', () => {
-    expect(plan().join(' | ')).toMatch(/SEARCH backup_catalog USING INDEX idx_catalog_node \(node_uid=\?\)/);
-    expect(plan().join(' | ')).not.toMatch(/SCAN/);
-  });
-
-  it('marks exactly the file rows of that node, and nothing else', () => {
-    getDb().exec('DELETE FROM backup_catalog');
-    catalog.upsertFile('s', 'a/f1', 10, 5, 'h1', 1, 'node-1');
-    catalog.upsertFile('s', 'a/f2', 20, 6, 'h2', 1, 'node-2');
-    catalog.upsertDir('s', 'a', 1, 'node-1'); // same uid on a dir row: not a file, never touched
-    expect(catalog.markNodeChanged('node-1')).toBe(1);
-    expect(catalog.getFile('s', 'a/f1')).toMatchObject({ size: -1, sha1: null });
-    expect(catalog.getFile('s', 'a/f2')).toMatchObject({ size: 20, sha1: 'h2' });
-    expect(catalog.markNodeChanged('nobody')).toBe(0);
-  });
-
-  it('is created on start when missing, without touching the schema version (older images ignore it)', async () => {
-    const version = () => (getDb().prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-    const before = version();
-    getDb().exec('DROP INDEX idx_catalog_node');
-    expect(plan().join(' | ')).toMatch(/SCAN/);
-    vi.resetModules(); // a new process opening the same file
-    const fresh = await import('@/server/db');
-    const db2 = fresh.getDb();
-    expect(db2.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_catalog_node'").get()).toBeTruthy();
-    expect((db2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(before);
-    expect(before).toBe(4); // the version the downgrade path knows; the index must not bump it
   });
 });

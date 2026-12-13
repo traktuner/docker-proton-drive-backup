@@ -84,11 +84,7 @@ const SQL = {
   sampleFiles: `SELECT rel, size, mtime_ms, sha1, node_uid FROM backup_catalog
        WHERE set_id = ? AND kind = 'file' AND node_uid IS NOT NULL AND size <= ? ORDER BY random() LIMIT ?`,
   countBelow: 'SELECT COUNT(*) AS n FROM backup_catalog WHERE set_id = ? AND rel > ? AND rel < ?',
-  // by node_uid alone: served by idx_catalog_node (db.ts ensureIndexes)
-  markNodeChanged: "UPDATE backup_catalog SET size = -1, sha1 = NULL WHERE node_uid = ? AND kind = 'file'",
 } as const;
-/** For the test that pins the query plan of the lookups by node uid. */
-export const catalogSql = SQL;
 
 // The catalog table is part of the base schema (db.ts); make sure it exists.
 const ensure = () => getDb();
@@ -186,7 +182,7 @@ export const catalog = {
    * again. An impossible size makes it "changed"; the run then adopts or uploads.
    */
   markNodeChanged(nodeUid: string): number {
-    return Number(stmt(SQL.markNodeChanged).run(nodeUid).changes);
+    return Number(stmt("UPDATE backup_catalog SET size = -1, sha1 = NULL WHERE node_uid = ? AND kind = 'file'").run(nodeUid).changes);
   },
 
   touchMany(setId: string, rels: string[], seenAt: number): void {

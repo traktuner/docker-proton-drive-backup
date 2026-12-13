@@ -247,11 +247,6 @@ function ensureIndexes(db: DatabaseSync) {
   // "Moved or renamed locally": files by size and modification time (partial: files only).
   db.exec(`CREATE INDEX IF NOT EXISTS idx_catalog_shape ON backup_catalog (set_id, size, mtime_ms) WHERE kind = 'file'`);
   db.exec('DROP INDEX IF EXISTS idx_catalog_size'); // its predecessor in development builds
-  // "Restore an earlier revision" finds the catalog row of a Drive node by its uid
-  // (catalog.markNodeChanged): a full scan without this (130 ms at 400k rows). Files
-  // only, as that query is. An extra index is ignored by older images, which keep it
-  // up to date unknowingly; user_version does not change. Costs ~190 bytes per file.
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_catalog_node ON backup_catalog (node_uid) WHERE kind = 'file'`);
   // "Check on Drive" as a background job: the folders of a running check and how
   // far each got (checkpoints, so a restart continues). Older images ignore it.
   db.exec(`CREATE TABLE IF NOT EXISTS drive_check_folders (

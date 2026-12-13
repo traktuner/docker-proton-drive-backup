@@ -1,15 +1,20 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import PasswordField from './PasswordField';
 import { useToast } from './Toast';
 import { WEB_AUTH_CHANGED } from './WebSignOut';
 
-interface State {
+export interface WebPasswordProps {
+  /** A UI password is set. */
   enabled: boolean;
-  managedByEnv: boolean;
+  /** Single sign-on is on too (the password is then the fallback). */
+  ssoOn: boolean;
   minLength: number;
-  sessionDays: number;
+  /** e.g. "24h idle, 7d at most". */
+  sessionNote: string;
+  /** After a change; `staged` when turning the password off needs a test sign-in first. */
+  onChanged: (staged?: { id: string }) => void;
 }
 type Mode = 'view' | 'set' | 'change' | 'off';
 
@@ -53,30 +58,22 @@ function Strength({ pw, minLength }: { pw: string; minLength: number }) {
   );
 }
 
-async function send(method: 'POST' | 'DELETE', body: unknown) {
+async function send(method: 'POST' | 'DELETE', body: unknown): Promise<{ staged?: { id: string } }> {
   const res = await fetch('/api/web-auth/password', { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const d = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(d.error || 'Could not save the password.');
+  return d;
 }
 
-/** Settings → Security: the optional password for the web interface. */
-export default function WebPassword() {
+/** Settings → Security → Web access: the optional password (only while env does not manage web access). */
+export default function WebPassword({ enabled, ssoOn, minLength, sessionNote, onChanged }: WebPasswordProps) {
   const { toast } = useToast();
-  const [state, setState] = useState<State | null>(null);
   const [mode, setMode] = useState<Mode>('view');
   const [current, setCurrent] = useState('');
   const [pw, setPw] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const load = useCallback(() => {
-    fetch('/api/web-auth')
-      .then((r) => r.json())
-      .then(setState)
-      .catch(() => {});
-  }, []);
-  useEffect(load, [load]);
 
   const open = (m: Mode) => {
     setMode(m);
@@ -86,9 +83,7 @@ export default function WebPassword() {
     setError(null);
   };
 
-  if (!state) return <p className="animate-pulse text-sm text-[color:var(--muted)]">Loading…</p>;
-
-  const min = state.minLength;
+  const min = minLength;
   const needsNew = mode === 'set' || mode === 'change';
   const needsCurrent = mode === 'change' || mode === 'off';
   const mismatch = needsNew && confirm.length > 0 && confirm !== pw;
@@ -101,14 +96,17 @@ export default function WebPassword() {
     setBusy(true);
     setError(null);
     try {
-      if (mode === 'off') await send('DELETE', { current });
-      else await send('POST', { password: pw, current: mode === 'change' ? current : undefined });
-      toast(
-        mode === 'set' ? 'Password protection is on' : mode === 'change' ? 'Password changed. Other browsers must sign in again.' : 'Password protection is off',
-        'success',
-      );
+      const r = mode === 'off' ? await send('DELETE', { current }) : await send('POST', { password: pw, current: mode === 'change' ? current : undefined });
+      if (r.staged) {
+        toast('Confirm with a test sign-in to use single sign-on alone', 'info');
+      } else {
+        toast(
+          mode === 'set' ? 'Password is on' : mode === 'change' ? 'Password changed. Other browsers must sign in again.' : 'Password is off',
+          'success',
+        );
+      }
       open('view');
-      load();
+      onChanged(r.staged);
       window.dispatchEvent(new Event(WEB_AUTH_CHANGED));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -117,7 +115,7 @@ export default function WebPassword() {
     }
   };
 
-  const on = state.enabled;
+  const on = enabled;
 
   return (
     <div className="space-y-3">
@@ -134,17 +132,14 @@ export default function WebPassword() {
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="text-sm font-semibold">{on ? 'Password protection is on' : 'Password protection is off'}</span>
-            {state.managedByEnv && (
-              <span className="rounded-full bg-white/[0.08] px-2 py-0.5 font-mono text-[0.6875rem] text-[color:var(--muted)]">WEB_PASSWORD</span>
-            )}
+            <span className="text-sm font-semibold">{on ? 'Password sign-in is on' : 'No password set'}</span>
           </div>
           <p className="mt-1 text-[0.8125rem] leading-relaxed text-[color:var(--muted)]">
             {!on
-              ? 'Anyone who can open this page can browse your files, run or delete backups and sign out your Proton account. Set a password if other people or devices can reach it.'
-              : state.managedByEnv
-                ? 'The password comes from the container configuration. Change or remove it there and restart the container.'
-                : `Browsers stay signed in for ${state.sessionDays} days and renew while in use. Sign out with the button next to the settings gear. Scripts can use HTTP Basic auth with any user name.`}
+              ? ssoOn
+                ? 'Single sign-on protects the app. A password is an optional fallback for when the identity provider is down.'
+                : 'Anyone who can open this page can browse your files, run or delete backups and sign out your Proton account. Set a password or single sign-on if other people or devices can reach it.'
+              : `Browsers stay signed in for ${sessionNote}. Sign out with the button next to the settings gear. Scripts can use HTTP Basic auth with any user name.`}
           </p>
         </div>
       </div>
@@ -157,12 +152,12 @@ export default function WebPassword() {
               Set a password
             </button>
           )}
-          {on && !state.managedByEnv && (
+          {on && (
             <button onClick={() => open('change')} className="pbtn bg-[color:var(--panel-2)] px-4 py-2 text-sm hover:bg-[color:var(--background-strong)]">
               Change password
             </button>
           )}
-          {on && !state.managedByEnv && (
+          {on && (
             <button onClick={() => open('off')} className="pbtn pbtn--danger ml-auto px-3 py-2 text-sm">
               Turn off
             </button>
@@ -175,7 +170,7 @@ export default function WebPassword() {
           <input type="text" name="username" autoComplete="username" value="Proton Drive Backup" readOnly hidden />
           {needsCurrent && (
             <label className="block">
-              <span className="mb-1.5 block text-[0.8125rem] text-[color:var(--muted)]">{mode === 'off' ? 'Enter your password to turn protection off' : 'Current password'}</span>
+              <span className="mb-1.5 block text-[0.8125rem] text-[color:var(--muted)]">{mode === 'off' ? 'Enter your password to turn it off' : 'Current password'}</span>
               <PasswordField autoFocus autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} disabled={busy} />
             </label>
           )}
@@ -200,6 +195,11 @@ export default function WebPassword() {
             </p>
           )}
           {mode === 'change' && <p className="text-xs leading-relaxed text-[color:var(--muted)]">Other browsers and devices must sign in again.</p>}
+          {mode === 'off' && ssoOn && (
+            <p className="text-xs leading-relaxed text-[color:var(--muted)]">
+              Single sign-on will then be the only way in. You confirm this with a test sign-in, so you cannot lock yourself out.
+            </p>
+          )}
           {error && (
             <p role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-[0.8125rem] text-red-200">
               {error}
@@ -214,7 +214,7 @@ export default function WebPassword() {
               disabled={!canSubmit}
               className={`pbtn px-4 py-2 text-sm ${mode === 'off' ? 'bg-[color:var(--signal-danger)] text-white hover:brightness-110' : 'pbtn--solid'}`}
             >
-              {busy ? 'Saving…' : mode === 'set' ? 'Turn on protection' : mode === 'change' ? 'Change password' : 'Turn off protection'}
+              {busy ? 'Saving…' : mode === 'set' ? 'Set password' : mode === 'change' ? 'Change password' : 'Turn off password'}
             </button>
           </div>
         </form>

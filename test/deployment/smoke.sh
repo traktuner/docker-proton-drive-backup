@@ -96,7 +96,7 @@ run_mode() {
   CURRENT_CTR="$ctr"
 
   # (1) wait for the server to answer /api/health
-  local base="http://localhost:$HOST_PORT" healthy=0 i
+  local base="http://127.0.0.1:$HOST_PORT" healthy=0 i
   for ((i = 0; i < WAIT_SECS; i++)); do
     if ! docker ps --format '{{.Names}}' | grep -qx "$ctr"; then
       echo "----- docker logs ($name) -----" >&2; docker logs "$ctr" >&2 || true

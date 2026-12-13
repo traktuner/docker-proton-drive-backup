@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, Hash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -20,6 +20,16 @@ let createRuntime: (o: unknown) => Promise<ProtonRuntime>;
 let mapError: (e: unknown) => { code: string };
 let scopedSignal: (p?: AbortSignal) => { signal: AbortSignal; dispose(): void };
 let fileStream: (abs: string, o: object, h: import('node:crypto').Hash) => { stream: ReadableStream<Uint8Array>; close(): void };
+let DiagnosticBaseForTests: new (client: unknown, options: unknown) => { verifyContentPeak(node: unknown): AsyncGenerator<{ type: string }> };
+let SeekableStreamForTests: new (source: object) => ReadableStream<Uint8Array>;
+let listChildren: (sdk: unknown, folderUid: string, signal?: AbortSignal) => AsyncGenerator<{ uid: string; name: string | null }>;
+let LISTING_BATCH: number;
+let thumbnailConcurrencyFor: (cores: number) => number;
+let gatedThumbnails: (n: number, make: (abs: string, mediaType: string) => Promise<unknown[]>) => (abs: string, mediaType: string) => Promise<unknown[]>;
+let THUMBNAIL_CAP: number;
+let IntegrityStreamForTests: new () => WritableStream<Uint8Array> & { sha1Hash: unknown; computedSha1: string | undefined; computedSizeInBytes: number | undefined };
+let SDK_NODE_BATCH: number;
+let UploadDigestsForTests: new () => { digestSha1: unknown; update(d: Uint8Array): void; digests(): { sha1: string } };
 let LruCache: new <T>(max: number) => {
   setEntity(k: string, v: T, tags?: string[]): Promise<void>;
   getEntity(k: string): Promise<T>;
@@ -31,7 +41,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH, thumbnailConcurrencyFor, gatedThumbnails, THUMBNAIL_CAP, IntegrityStreamForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -122,6 +132,188 @@ describe('build patches', () => {
     const bundle = fs.readFileSync(path.join(ROOT, 'dist-proton/runtime.mjs'), 'utf8');
     expect(bundle).toContain('PDB_SDK_BUFFERED_BLOCKS');
     expect(bundle).not.toMatch(/MAX_BUFFERED_BLOCKS\s*=\s*15/);
+  });
+
+  describe('patch 12: the SDK upload digest uses node:crypto SHA-1', () => {
+    const BLOCK = 4 << 20;
+    const reference = (parts: Uint8Array[]) => {
+      const h = createHash('sha1');
+      for (const p of parts) h.update(p);
+      return h.digest('hex');
+    };
+    const patched = (parts: Uint8Array[]) => {
+      const d = new UploadDigestsForTests();
+      for (const p of parts) d.update(p);
+      return d.digests().sha1;
+    };
+
+    it('is node:crypto, not the pure-JS hash of @noble/hashes (fails when the patch is removed)', () => {
+      expect(new UploadDigestsForTests().digestSha1).toBeInstanceOf(Hash);
+    });
+
+    it('empty input gives the SHA-1 of nothing, as lowercase hex', () => {
+      expect(patched([])).toBe('da39a3ee5e6b4b0d3255bfef95601890afd80709');
+      expect(patched([new Uint8Array(0)])).toBe('da39a3ee5e6b4b0d3255bfef95601890afd80709');
+    });
+
+    it('matches a reference on random data, however the stream is cut (block boundaries included)', () => {
+      const data = new Uint8Array(randomBytes(2 * BLOCK + 12345));
+      const want = reference([data]);
+      expect(patched([data])).toBe(want);
+      for (const cut of [1, 63, 64, 65, BLOCK - 1, BLOCK, BLOCK + 1, data.length - 1]) {
+        expect(patched([data.subarray(0, cut), data.subarray(cut)])).toBe(want);
+      }
+      // what the uploader really does: consecutive 4 MiB blocks, the last one short
+      const blocks: Uint8Array[] = [];
+      for (let o = 0; o < data.length; o += BLOCK) blocks.push(data.subarray(o, o + BLOCK));
+      expect(blocks.length).toBe(3);
+      expect(patched(blocks)).toBe(want);
+    });
+
+    it("Check on Drive's integrity stream (full content check) hashes with node:crypto and gives the same SHA-1 and size", async () => {
+      const BLOCK = 4 << 20;
+      const data = new Uint8Array(randomBytes(2 * BLOCK + 4321));
+      const run = async (parts: Uint8Array[]) => {
+        const s = new IntegrityStreamForTests();
+        expect(s.sha1Hash).toBeInstanceOf(Hash); // fails without the patch (noble's _SHA1)
+        const w = s.getWriter();
+        for (const p of parts) await w.write(p);
+        await w.close();
+        return { sha1: s.computedSha1, size: s.computedSizeInBytes };
+      };
+      const want = reference([data]);
+      expect(await run([data])).toEqual({ sha1: want, size: data.length });
+      for (const cut of [1, 63, 64, 65, BLOCK - 1, BLOCK, BLOCK + 1, data.length - 1]) {
+        expect(await run([data.subarray(0, cut), data.subarray(cut)])).toEqual({ sha1: want, size: data.length });
+      }
+      expect(await run([])).toEqual({ sha1: 'da39a3ee5e6b4b0d3255bfef95601890afd80709', size: 0 });
+      // aborted stream: no digest (unchanged behaviour)
+      const aborted = new IntegrityStreamForTests();
+      await aborted.getWriter().abort();
+      expect(aborted.computedSha1).toBeUndefined();
+    });
+
+    it('accepts a plain Uint8Array view with an offset (the SDK passes slices of a larger buffer)', () => {
+      const big = new Uint8Array(randomBytes(100_000));
+      const view = new Uint8Array(big.buffer, 1000, 5000);
+      expect(patched([view])).toBe(reference([big.slice(1000, 6000)]));
+    });
+  });
+
+  it('patch 11: the per-node checks that Check on Drive walks with still exist in the SDK', () => {
+    const proto = DiagnosticBaseForTests.prototype as unknown as Record<string, unknown>;
+    expect(typeof proto.verifyNode).toBe('function');
+    expect(typeof proto.verifyContentPeak).toBe('function');
+  });
+
+  it('patch 10: the Quick check gives every download slot back (12 files through 5 slots)', async () => {
+    // Same contract as the SDK's download queue: 5 slots per client; a slot comes
+    // back when the seekable stream ends, is cancelled, or via onFinish.
+    let inUse = 0;
+    let most = 0;
+    const waiting: (() => void)[] = [];
+    const release = () => {
+      inUse--;
+      waiting.shift()?.();
+    };
+    const client = {
+      getFileDownloader: async (node: { uid: string }) => {
+        while (inUse >= 5) await new Promise<void>((r) => waiting.push(r));
+        most = Math.max(most, ++inUse);
+        let done = false;
+        const finish = () => {
+          if (!done) (done = true), release();
+        };
+        return {
+          onFinish: finish,
+          getSeekableStream: () => {
+            // An old revision without claimed block sizes: the SDK throws here.
+            if (node.uid.endsWith('-old')) throw new Error('Revision does not have defined claimed block sizes');
+            return new SeekableStreamForTests({ pull: (c: ReadableStreamDefaultController<Uint8Array>) => c.enqueue(new Uint8Array(4096).fill(1)), cancel: finish, seek: async () => {} });
+          },
+        };
+      },
+    };
+    const diag = new DiagnosticBaseForTests(client, { verifyContent: 'peakOnly' });
+    const findings: string[] = [];
+    const all = (async () => {
+      for (let i = 0; i < 12; i++) {
+        const node = { uid: `f${i}${i % 4 === 3 ? '-old' : ''}`, type: 'file', name: { ok: true, value: `f${i}` }, mediaType: 'image/jpeg' };
+        for await (const r of diag.verifyContentPeak(node)) findings.push(r.type);
+      }
+    })();
+    const hung = new Promise((_, rej) => setTimeout(() => rej(new Error(`hung with ${inUse} slots in use`)), 5000));
+    await Promise.race([all, hung]);
+    expect(inUse).toBe(0);
+    expect(most).toBe(1);
+    expect(findings).toEqual(['content_download_error', 'content_download_error', 'content_download_error']); // the 3 old revisions
+  });
+});
+
+describe('folder listing batches (F10)', () => {
+  const sdkBatch = () => {
+    const src = fs.readFileSync(path.join(ROOT, 'node_modules/@protontech/drive-sdk/dist/internal/nodes/nodesAccess.js'), 'utf8');
+    return Number(/const BATCH_LOADING_SIZE = (\d+);/.exec(src)?.[1]);
+  };
+
+  it("the app's batch is a multiple of the SDK's own node batch (re-check when the SDK changes it)", () => {
+    expect(SDK_NODE_BATCH).toBe(sdkBatch());
+    expect(LISTING_BATCH % sdkBatch()).toBe(0);
+    expect(LISTING_BATCH).toBeGreaterThanOrEqual(sdkBatch());
+  });
+
+  it('asks for node metadata in batches that the SDK splits without a part-empty request', async () => {
+    const calls: number[] = [];
+    const total = 2 * LISTING_BATCH + 20;
+    const sdk = {
+      async *iterateFolderChildrenNodeUids() {
+        for (let i = 0; i < total; i++) yield `v~n${i}`;
+      },
+      async *iterateNodes(uids: string[]) {
+        calls.push(uids.length);
+        for (const uid of uids) yield uid.endsWith('7') ? { missingUid: uid } : { uid, parentUid: 'v~p', type: 'file', name: { ok: true, value: uid }, trashTime: undefined, activeRevision: undefined };
+      },
+    };
+    const seen: string[] = [];
+    for await (const n of listChildren(sdk, 'v~p')) seen.push(n.uid);
+    expect(calls).toEqual([LISTING_BATCH, LISTING_BATCH, 20]);
+    expect(calls.slice(0, -1).every((n) => n % sdkBatch() === 0)).toBe(true);
+    // 100 uids would have cost 30+30+30+10 = 4 SDK requests; the app's batch costs LISTING_BATCH / 30 = 3
+    expect(Math.ceil(LISTING_BATCH / sdkBatch())).toBe(LISTING_BATCH / sdkBatch());
+    expect(seen).toHaveLength(total - Math.ceil(total / 10)); // the uids ending in 7 were removed meanwhile and are skipped
+    expect(new Set(seen).size).toBe(seen.length);
+  });
+});
+
+describe('thumbnail concurrency (F3)', () => {
+  it('one decode per core but one, at least 1, at most the cap', () => {
+    expect(THUMBNAIL_CAP).toBe(4);
+    expect([1, 2, 3, 4, 5, 8, 64].map(thumbnailConcurrencyFor)).toEqual([1, 1, 2, 3, 4, 4, 4]);
+  });
+
+  it('decodes in parallel up to the gate, never more (memory bound)', async () => {
+    for (const n of [1, 3]) {
+      let live = 0;
+      let most = 0;
+      const make = async () => {
+        most = Math.max(most, ++live);
+        await new Promise((r) => setTimeout(r, 15));
+        live--;
+        return [];
+      };
+      const gated = gatedThumbnails(n, make);
+      await Promise.all(Array.from({ length: 10 }, (_, i) => gated(`f${i}`, 'image/jpeg')));
+      expect(most).toBe(n);
+    }
+  });
+
+  it('a decode that throws gives its slot back', async () => {
+    const gated = gatedThumbnails(1, async (abs) => {
+      if (abs === 'bad') throw new Error('corrupt');
+      return [];
+    });
+    await expect(gated('bad', 'image/jpeg')).rejects.toThrow('corrupt');
+    await expect(gated('ok', 'image/jpeg')).resolves.toEqual([]);
   });
 });
 

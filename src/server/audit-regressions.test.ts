@@ -184,6 +184,36 @@ describe('Drive changed behind our back', () => {
     expect(drive.at(remote(spec, 'x/inside.txt'))).toBeDefined();
     expect(named('gone.txt')?.trashed).toBe(true);
   });
+
+  it('Mirror: the file a folder replaces is read again before it is trashed; renamed on Drive meanwhile, it is kept', async () => {
+    write('x', 'i am a file');
+    for (let i = 0; i < 10; i++) write(`keep/k${i}.txt`, `k${i}`);
+    const spec = makeSet('mirror');
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    const node = drive.at(remote(spec, 'x'))!;
+    fs.rmSync(path.join(src, 'x'));
+    write('x/inside.txt', 'now a folder');
+    const orig = drive.getNode.bind(drive);
+    let reads = 0;
+    let hit = 0;
+    drive.getNode = async (uid: string) => {
+      // resolveDir reads the file twice: once to decide what is in the way (the name is still
+      // taken), once right before the trash call. Someone renames it between those two.
+      if (uid === node.uid && ++reads === 2) {
+        hit++;
+        node.name = 'renamed-by-someone-else';
+      }
+      return orig(uid);
+    };
+    try {
+      await runSet(drive, spec);
+    } finally {
+      drive.getNode = orig;
+    }
+    expect(hit).toBeGreaterThan(0);
+    expect(node.trashed).toBeFalsy();
+    expect(node.name).toBe('renamed-by-someone-else');
+  });
 });
 
 describe('cancel', () => {

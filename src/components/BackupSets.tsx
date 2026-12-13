@@ -4,21 +4,44 @@ import type { BackupSet as StoredSet } from '@/server/db';
 import type { Progress } from '@/server/progress';
 import type { RunRow } from '@/server/runs';
 import type { PreviewResult as EnginePreview } from '@/server/engine';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useToast } from './Toast';
 import { useAuth } from './AuthProvider';
-import { formatBytes, sanitizeSegment, targetLabel } from '@/lib/format';
+import { formatBytes, sanitizeSegment, sourcesLabel, targetLabel } from '@/lib/format';
 import { DOW, DOW_ORDER, pad } from '@/lib/schedule';
+import VersionedRow from './versioned/VersionedRow';
+import DriveCheck, { checkProgressLine, type CheckProgress } from './DriveCheck';
+import type { VersionedSet } from './versioned/types';
 
 /** A set as GET /api/backup-sets returns it: the stored set plus live status. */
-interface BackupSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
+interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   nextRunAt?: number | null;
   recentRuns?: RunRow[];
   lastSuccessAt?: number | null;
   /** Local folders continued in "<name> · part N" on Drive (parts = highest part number). */
   splitFolders?: { rel: string; parts: number }[];
   progress?: Progress | null;
+  /** Proton's size of the set's folder (cached, trashed items included). */
+  driveSize?: { size: number; descendants: number; at: number } | null;
+  /** "Check on Drive" (background job on the server): progress, or the last result. */
+  check?: {
+    progress: CheckProgress | null;
+    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; failed?: boolean; changed?: boolean; problems: number; checkedNodes: number; total: number | null } | null;
+  };
+}
+
+/** The list also holds Versioned sets (mode 'versioned', own table); they render in VersionedRow. */
+type BackupSet = FileSet;
+type ListedSet = FileSet | VersionedSet;
+const isVersioned = (s: ListedSet): s is VersionedSet => s.mode === 'versioned';
+
+/** “Server” saved a new version: 1.2 GB new, 98 % unchanged · “Server”: no changes, no new version */
+function versionedToast(n: VersionedSet): string {
+  if (n.lastMessage === 'No changes, no new version') return `“${n.name}”: no changes, no new version`;
+  const m = /^Saved a new version(.*)$/.exec(n.lastMessage ?? '');
+  if (m) return `“${n.name}” saved a new version${m[1]}`;
+  return `“${n.name}” finished — ${n.lastMessage ?? 'done'}`;
 }
 
 type PreviewResult = Omit<EnginePreview, 'ok' | 'newCount' | 'changedCount'>;
@@ -127,7 +150,13 @@ export default function BackupSets({
 }) {
   const { toast } = useToast();
   const { reportAuthError } = useAuth();
-  const [sets, setSets] = useState<BackupSet[]>([]);
+  const [allSets, setAllSets] = useState<ListedSet[]>([]);
+  const sets = allSets.filter((x): x is FileSet => !isVersioned(x));
+  const setSets = (fn: (prev: FileSet[]) => FileSet[]) => setAllSets((prev) => {
+    const files = fn(prev.filter((x): x is FileSet => !isVersioned(x)));
+    const byId = new Map(files.map((f) => [f.id, f]));
+    return prev.map((x) => (isVersioned(x) ? x : byId.get(x.id) ?? x));
+  });
   const [loading, setLoading] = useState(true);
   const [editId, setEditId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Partial<BackupSet>>({});
@@ -144,24 +173,44 @@ export default function BackupSets({
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const [addingSources, setAddingSources] = useState(false);
 
-  const load = () =>
-    fetch('/api/backup-sets')
+  // Only the newest answer counts: a slower, older answer (a poll started before a delete or a
+  // run) must not bring back a set that is gone or hide one that just started.
+  const loadSeq = useRef(0);
+  // After an action (run, delete, create) the list is polled for a while even when nothing
+  // shows "running" yet: the server marks a run a moment after the request came back.
+  const [burstUntil, setBurstUntil] = useState(0);
+  const [, endTick] = useState(0);
+  const burst = () => setBurstUntil(Date.now() + 20_000);
+
+  const load = () => {
+    const seq = ++loadSeq.current;
+    return fetch('/api/backup-sets')
       .then((r) => r.json())
       .then((d) => {
-        const next: BackupSet[] = d.backupSets ?? [];
+        if (seq !== loadSeq.current) return;
+        const next: ListedSet[] = d.backupSets ?? [];
         // Toast when a run finishes (running → terminal).
         for (const n of next) {
-          const prev = sets.find((s) => s.id === n.id);
+          const prev = allSets.find((s) => s.id === n.id);
+          // "Check on Drive" finished (progress → result).
+          if (prev && !isVersioned(prev) && !isVersioned(n) && prev.check?.progress && !n.check?.progress && n.check?.last) {
+            const l = n.check.last;
+            if (l.ok) toast(`“${n.name}” checked on Drive: everything matches`, 'success');
+            else if (l.cancelled) toast(`Check of “${n.name}” stopped`, 'info');
+            else if (l.failed) toast(`Check of “${n.name}” could not run. Open Check on Drive for details.`, 'error');
+            else if (l.changed) toast(`Drive changed during the check of “${n.name}”. Check again.`, 'info');
+            else toast(`Check of “${n.name}” found problems. Open Check on Drive for details.`, 'error');
+          }
           if (prev?.lastStatus === 'running' && n.lastStatus !== 'running') {
-            if (n.lastStatus === 'success') toast(`“${n.name}” finished — ${n.lastMessage ?? 'done'}`, 'success');
+            if (n.lastStatus === 'success') toast(isVersioned(n) ? versionedToast(n) : `“${n.name}” finished — ${n.lastMessage ?? 'done'}`, 'success');
             else if (n.lastStatus === 'error') {
               toast(`“${n.name}” failed — ${n.lastMessage ?? 'error'}`, 'error');
               reportAuthError(n.lastMessage ?? undefined); // raise the banner if it was a session expiry
-            } else if (n.lastStatus === 'cancelled') toast(`“${n.name}” cancelled`, 'info');
+            } else if (n.lastStatus === 'cancelled') toast(isVersioned(n) ? `“${n.name}” stopped` : `“${n.name}” cancelled`, 'info');
             else if (n.lastStatus === 'paused') toast(`“${n.name}” paused`, 'info');
           }
         }
-        setSets(next);
+        setAllSets(next);
         // Drop the cancelling/pausing flags once a set is no longer running.
         const stillRunning = (id: string) => next.find((s) => s.id === id)?.lastStatus === 'running';
         const prune = (prev: Set<string>) => {
@@ -173,18 +222,27 @@ export default function BackupSets({
         setPausing(prune);
       })
       .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
+    burst(); // a new set or an import (refreshKey) may start running right away
     load();
   }, [refreshKey]);
 
   useEffect(() => {
-    if (!sets.some((s) => s.lastStatus === 'running')) return;
+    const busy = allSets.some((s) => s.lastStatus === 'running' || (isVersioned(s) && s.state === 'preparing') || (!isVersioned(s) && s.check?.progress));
+    const bursting = Date.now() < burstUntil;
+    if (!busy && !bursting) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') load();
     }, 1500);
-    return () => clearInterval(t);
-  }, [sets]);
+    // End the burst by itself: render again when it is over so the interval can stop.
+    const end = bursting ? setTimeout(() => endTick((n) => n + 1), Math.max(0, burstUntil - Date.now()) + 50) : undefined;
+    return () => {
+      clearInterval(t);
+      if (end) clearTimeout(end);
+    };
+  }, [allSets, burstUntil]);
 
   const run = async (id: string) => {
     const cur = sets.find((s) => s.id === id);
@@ -193,7 +251,9 @@ export default function BackupSets({
     closePreview(id); // a fresh run makes any open preview stale
     toast(`${verb}${cur?.name ? ` “${cur.name}”` : ''}…`, 'info');
     await fetch(`/api/backup-sets/${id}/run`, { method: 'POST' });
-    load();
+    // The server marks the run "running" a moment after this answer; an immediate reload would
+    // still say "idle" and undo the optimistic state. The burst polls until it shows.
+    burst();
   };
   const cancel = async (id: string) => {
     setCancelling((prev) => new Set(prev).add(id)); // immediate feedback
@@ -232,12 +292,18 @@ export default function BackupSets({
   };
   // Restore test: download a sample of backed-up files and compare them with the originals.
   const [restoring, setRestoring] = useState<Set<string>>(new Set());
+  const [checking, setChecking] = useState<{ id: string; name: string } | null>(null);
+  const stopCheck = async (id: string) => {
+    await fetch(`/api/backup-sets/${id}/drive-check`, { method: 'DELETE' });
+    load();
+  };
+
   const testRestore = async (id: string) => {
     const name = sets.find((s) => s.id === id)?.name;
     setRestoring((prev) => new Set(prev).add(id));
-    toast(`Restore test${name ? ` for “${name}”` : ''}: downloading 20 random files from Drive…`, 'info');
+    toast(`Restore test${name ? ` for “${name}”` : ''}: downloading 5 random files from Drive…`, 'info');
     try {
-      const res = await fetch(`/api/backup-sets/${id}/restore-test?files=20`, { method: 'POST' });
+      const res = await fetch(`/api/backup-sets/${id}/restore-test?files=5`, { method: 'POST' });
       const d = await res.json();
       if (d.error) throw new Error(d.error);
       toast(d.message, d.ok ? 'success' : d.tested === 0 ? 'info' : 'error');
@@ -289,6 +355,8 @@ export default function BackupSets({
       return;
     }
     toast(`Backup set${name ? ` “${name}”` : ''} deleted`, 'info');
+    setAllSets((prev) => prev.filter((s) => s.id !== id)); // gone at once, whatever an older answer says
+    burst();
     load();
   };
   const startEdit = (s: BackupSet) => {
@@ -354,7 +422,7 @@ export default function BackupSets({
   };
 
   if (loading) return <p className="text-sm text-[color:var(--muted)]">Loading backup sets…</p>;
-  if (sets.length === 0)
+  if (allSets.length === 0)
     return (
       <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[color:var(--border)] px-6 py-10 text-center">
         <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[color:var(--panel-2)]">
@@ -373,8 +441,19 @@ export default function BackupSets({
     );
 
   return (
+    <>
+    {checking && <DriveCheck setId={checking.id} name={checking.name} onClose={() => {
+          setChecking(null);
+          load(); // a check started in the dialog shows its progress in the row
+        }} onTestRestore={() => testRestore(checking.id)} />}
     <ul className="grid grid-cols-1 items-start gap-2 xl:grid-cols-2">
-      {sets.map((s) => {
+      {allSets.map((s) => {
+        if (isVersioned(s))
+          return (
+            <li key={s.id} className="min-w-0 rounded-xl border border-[color:var(--border)] bg-[color:var(--panel-2)]/40 p-3 transition hover:border-[color:var(--border-strong)]">
+              <VersionedRow s={s} reload={() => { burst(); return load(); }} />
+            </li>
+          );
         const editing = editId === s.id;
         return (
           <li
@@ -668,12 +747,12 @@ export default function BackupSets({
                         {verifying.has(s.id) ? 'Verifying…' : 'Verify'}
                       </button>
                       <button
-                        onClick={() => testRestore(s.id)}
+                        onClick={() => setChecking({ id: s.id, name: s.name })}
                         disabled={restoring.has(s.id)}
                         className="pbtn pbtn--ghost px-2.5 py-1.5 text-[0.8125rem]"
-                        title="Restore test — download 20 random backed-up files from Drive and compare them byte for byte with the originals. Changes nothing; works during a backup."
+                        title="Check this backup on Drive (quick or full), or run a test restore of 5 random files. Changes nothing; works during a backup."
                       >
-                        {restoring.has(s.id) ? 'Testing…' : 'Test restore'}
+                        {restoring.has(s.id) ? 'Testing…' : 'Check on Drive'}
                       </button>
                       {s.mode === 'mirror' && s.lastStatus === 'error' && /confirm (the deletion )?in the set's row/.test(s.lastMessage ?? '') && (
                         <button
@@ -702,13 +781,19 @@ export default function BackupSets({
                     className="clip mt-1 text-[0.8125rem] text-[color:var(--muted)]"
                     title={`${s.sourcePaths.join('\n')}\n→ ${targetLabel(s.targetPath)}/${s.targetSubfolder}`}
                   >
-                    {s.sourcePaths.length} source{s.sourcePaths.length > 1 ? 's' : ''} →{' '}
+                    {sourcesLabel(s.sourcePaths)} →{' '}
                     <span className="text-[color:var(--accent-2)]">
                       {targetLabel(s.targetPath)}/{s.targetSubfolder}
                     </span>
                   </p>
                   <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">
                     {MODE_LABEL[s.mode]} · {scheduleLabel(s)}
+                    {s.driveSize && (
+                      <span title={`Size of the set's folder as Proton Drive counts it, including items in the Drive trash. Updated ${new Date(s.driveSize.at).toLocaleString()}.`}>
+                        {' '}
+                        · on Drive: {formatBytes(s.driveSize.size)}
+                      </span>
+                    )}
                     {s.schedule !== 'off' &&
                       s.nextRunAt &&
                       s.lastStatus !== 'running' &&
@@ -772,6 +857,47 @@ export default function BackupSets({
                     s.lastMessage && (
                       <p className="clip mt-1 text-[0.8125rem] text-[color:var(--muted)]" title={s.lastMessage}>
                         {s.lastMessage}
+                      </p>
+                    )
+                  )}
+
+                  {/* "Check on Drive": a background job on the server; shown like a run. */}
+                  {s.check?.progress ? (
+                    <div className="mt-1.5" role="status">
+                      <div className="relative h-1 w-full overflow-hidden rounded-full bg-[color:var(--panel-2)]">
+                        <div
+                          className="h-full rounded-full bg-[color:var(--signal-info)] transition-all"
+                          style={{ width: `${Math.min(100, (s.check.progress.checked / Math.max(1, s.check.progress.total)) * 100)}%`, opacity: s.check.progress.paused || s.check.progress.waiting ? 0.5 : 1 }}
+                        />
+                      </div>
+                      <p className="tnum mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[color:var(--muted)]">
+                        <button type="button" className="hover:underline" onClick={() => setChecking({ id: s.id, name: s.name })}>
+                          {checkProgressLine(s.check.progress)}
+                        </button>
+                        <button type="button" className="hover:underline" style={{ color: 'var(--signal-danger)' }} onClick={() => stopCheck(s.id)}>
+                          Stop check
+                        </button>
+                      </p>
+                    </div>
+                  ) : (
+                    s.check?.last && (
+                      <p className="mt-1 text-xs">
+                        <button
+                          type="button"
+                          className="hover:underline"
+                          style={{ color: s.check.last.ok || s.check.last.cancelled || s.check.last.changed ? 'var(--muted)' : 'var(--signal-danger)' }}
+                          onClick={() => setChecking({ id: s.id, name: s.name })}
+                        >
+                          {s.check.last.ok
+                            ? `Checked on Drive ${relTime(s.check.last.at)}: everything matches`
+                            : s.check.last.cancelled
+                              ? `Check on Drive stopped ${relTime(s.check.last.at)} after ${s.check.last.checkedNodes.toLocaleString('en')} of ${(s.check.last.total ?? s.check.last.checkedNodes).toLocaleString('en')} items`
+                              : s.check.last.failed
+                                ? `Check on Drive ${relTime(s.check.last.at)} could not run. Show details`
+                                : s.check.last.changed
+                                  ? `Drive changed during the check ${relTime(s.check.last.at)}. Check again`
+                                  : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
+                        </button>
                       </p>
                     )
                   )}
@@ -918,5 +1044,6 @@ export default function BackupSets({
         );
       })}
     </ul>
+    </>
   );
 }

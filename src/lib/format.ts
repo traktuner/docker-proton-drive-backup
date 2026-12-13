@@ -25,6 +25,17 @@ export function targetLabel(p: string): string {
 }
 
 /**
+ * The local side of a set's row, written like the Local files breadcrumb:
+ * "sources/nas/photos", or "sources/nas/photos + 2 more" for several sources.
+ */
+export function sourcesLabel(paths: string[]): string {
+  const show = (p: string) => p.replace(/\/+/g, '/').replace(/^\/|\/$/g, '') || '/';
+  if (paths.length === 0) return 'no source';
+  const first = show(paths[0]);
+  return paths.length === 1 ? first : `${first} + ${paths.length - 1} more`;
+}
+
+/**
  * One safe Drive folder name from a user-chosen name: path separators and control
  * characters become "-", leading/trailing dots and spaces go. The server stores
  * exactly this; the UI uses it to preview the folder name.
@@ -33,4 +44,19 @@ export function sanitizeSegment(name: string): string {
   // eslint-disable-next-line no-control-regex
   const seg = (name || '').replace(/[/\\\x00-\x1f]+/g, '-').replace(/^[.\s]+|[.\s]+$/g, '');
   return seg || 'set';
+}
+
+/** A rough duration in words: "2 min", "5 h 20 min", "4.5 days". */
+export function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 60) return 'under a minute';
+  const min = Math.round(sec / 60);
+  if (min < 90) return `${min} min`;
+  const h = sec / 3600;
+  if (h < 48) {
+    const whole = Math.floor(h);
+    const rest = Math.round((h - whole) * 6) * 10;
+    return rest === 60 ? `${whole + 1} h` : rest ? `${whole} h ${rest} min` : `${whole} h`;
+  }
+  const d = h / 24;
+  return `${d < 10 ? (Math.round(d * 2) / 2).toString() : Math.round(d)} days`;
 }

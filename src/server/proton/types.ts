@@ -91,6 +91,11 @@ export interface UploadOptions {
   throttle?: (bytes: number) => Promise<void>;
   /** Replace an unfinished upload (draft) another client left under this name. */
   overrideDraft?: boolean;
+  /**
+   * SHA-1 the content must have (hex). The SDK checks what it uploaded and fails
+   * with INTEGRITY on a mismatch: the file changed between hashing and upload.
+   */
+  expectedSha1?: string;
 }
 
 export interface UploadResult {
@@ -104,14 +109,25 @@ export interface UploadResult {
 export interface DriveService {
   /** When Proton last answered 429 (rate limit), epoch ms; 0 = never. */
   rateLimitedAt?(): number;
+  /** Since when Proton has been unreachable (network outage, requests are waiting), epoch ms; 0 = reachable. */
+  offlineSince?(): number;
   /** The "My files" root folder. */
   root(): Promise<RemoteNode>;
   /** Fresh node metadata, or null if Drive confirms the node does not exist. */
   getNode(uid: string): Promise<RemoteNode | null>;
+  /**
+   * getNode for many uids in few requests: uid → node, or null where Drive confirms
+   * it does not exist. A uid missing from the map is unknown (never "gone").
+   */
+  getNodes?(uids: string[]): Promise<Map<string, RemoteNode | null>>;
   /** Children of a folder (not trashed), streamed page by page. */
   children(folderUid: string, signal?: AbortSignal): AsyncIterable<RemoteNode>;
-  /** Create a folder; if a FOLDER with that name already exists, return it. */
-  createFolder(parentUid: string, name: string): Promise<RemoteNode>;
+  /**
+   * Create a folder; if a FOLDER with that name already exists, return it.
+   * `created`: true only if this call made a new (empty) folder, false if it returned
+   * an existing one; absent if the implementation cannot tell (treated as unknown).
+   */
+  createFolder(parentUid: string, name: string): Promise<RemoteNode & { created?: boolean }>;
   /** Upload a new file. Throws DriveError NAME_CONFLICT (with existingUid) if the name is taken. */
   uploadNew(parentUid: string, name: string, file: LocalFile, opts: UploadOptions): Promise<UploadResult>;
   /** Upload a new revision of an existing file node. */
@@ -123,6 +139,38 @@ export interface DriveService {
   revisions?(uid: string): Promise<{ uid: string; active: boolean; size: number | null; sha1: string | null; created: number }[]>;
   /** Download one revision to a local file, verified by the SDK. Returns bytes written. */
   download?(revisionUid: string, destPath: string): Promise<number>;
+  /** One revision, verified by the SDK, chunk by chunk (no temp file). Returns bytes. */
+  downloadRevision?(revisionUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+  /** Make an earlier revision the current one again (a new revision is not uploaded). */
+  restoreRevision?(revisionUid: string): Promise<void>;
+
+  /* ---- Used by Versioned sets (src/server/archive). Optional so older fakes still type-check. ---- */
+
+  /** Delete trashed nodes permanently (they must be in the trash already). */
+  deleteNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Bring trashed nodes back to where they were. */
+  restoreNodes?(uids: string[]): Promise<NodeOpResult[]>;
+  /** Move nodes into another folder. */
+  moveNodes?(uids: string[], parentUid: string): Promise<NodeOpResult[]>;
+  /** Copy nodes into a folder, optionally under a new name; done on the server (no upload). */
+  copyNodes?(items: { uid: string; name?: string }[], parentUid: string): Promise<(NodeOpResult & { newUid?: string })[]>;
+  /**
+   * The bytes [offset, offset + length) of the active revision of a file, through
+   * the SDK's seekable stream (not verified against the manifest signature; the
+   * caller verifies). Shorter only at the end of the file.
+   */
+  readRange?(nodeUid: string, offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Size of everything below a folder, computed by Proton (one request; includes trashed items). */
+  folderSize?(uid: string, signal?: AbortSignal): Promise<{ size: number; descendants: number }>;
+  /** The whole active revision, verified by the SDK (block hashes, manifest), chunk by chunk. Returns bytes. */
+  downloadNode?(nodeUid: string, write: (chunk: Uint8Array) => Promise<void>, signal?: AbortSignal): Promise<number>;
+}
+
+export interface NodeOpResult {
+  uid: string;
+  ok: boolean;
+  error?: string;
+  code?: DriveErrorCode;
 }
 
 export interface AccountInfo {
@@ -187,13 +235,28 @@ export interface ProtonRuntime {
   pauseEvents(): Promise<void>;
   /** keys: OpenPGP keys held by the crypto endpoint (stays near the cache sizes; growth = a key leak). */
   cacheStats(): { entities: number; entitiesBytes?: number; crypto: number; keys?: number; events: boolean };
-  /** Called by the runtime when Drive reports changes under a folder (cache invalidation). */
-  onFolderChanged(cb: (folderUid: string) => void): void;
+  /**
+   * Called by the runtime when Drive reports changes under a folder (cache invalidation):
+   * with the folder, and with the changed node itself; `change` is the event ('*': a gap,
+   * anything may have changed).
+   */
+  onFolderChanged(cb: (folderUid: string, change?: DriveChange) => void): void;
+  /** Drive's change feed of the app (one cursor per scope; see event-feed.ts). */
+  events?: import('./event-feed').EventFeed;
+  /** Read the change feed of My files up to now (before a run reads from the cache). */
+  drainEvents?(): Promise<void>;
   /** Called whenever the runtime concludes the session is gone (refresh rejected). */
   onSessionLost(cb: () => void): void;
   notices(): UpdateNotice[];
   /** Proton API requests since start, by method + endpoint (ids masked). */
   requestStats(): { total: number; byEndpoint: Record<string, number>; byStatus?: Record<string, number> };
+  /** The SDK's telemetry metrics, aggregated (uploads, downloads, crypto, errors). */
+  sdkMetrics?(): Record<string, unknown>;
+  /**
+   * "Check on Drive" as single steps (the SDK diagnostic's per-node checks), so the
+   * app walks the tree itself: checkpoints, pauses, several nodes at a time.
+   */
+  openCheck?(o: { content: 'peakOnly' | true; signal?: AbortSignal }): CheckSession;
   dispose(): Promise<void>;
 }
 
@@ -212,4 +275,63 @@ export interface RuntimeOptions {
   entityCacheSize?: number;
   cryptoCacheSize?: number;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+/** The tree a check expects (SDK diagnostic ExpectedTreeNode). */
+export interface ExpectedNode {
+  name: string;
+  expectedSha1?: string;
+  expectedSizeInBytes?: number;
+  children?: ExpectedNode[];
+}
+
+/** A node seen by a check session (the SDK node stays inside the runtime). */
+export interface CheckNode {
+  uid: string;
+  /** null when the name cannot be decrypted. */
+  name: string | null;
+  folder: boolean;
+  /** In the Drive trash (getNode also returns trashed nodes). */
+  trashed?: boolean;
+  parentUid?: string | null;
+  /** The node's change feed (the SDK's treeEventScopeId). */
+  scope?: string;
+}
+
+/** One entry of Drive's change feed (the SDK's iterateEvents), reduced to what the check needs. */
+export type CheckEvent =
+  | { kind: 'node'; id: string; uid: string; parentUid?: string; trashed?: boolean; deleted?: boolean }
+  /** The feed moves on without a node change (FastForward). */
+  | { kind: 'skip'; id: string }
+  /** The changes cannot be told one by one (TreeRefresh, TreeRemove, a kind this build does not know). */
+  | { kind: 'gap'; id: string };
+
+/** A node change from Drive's change feed, as the folder callbacks get it. */
+export interface DriveChange {
+  uid: string;
+  parentUid?: string;
+  trashed?: boolean;
+  deleted?: boolean;
+}
+
+/** One fresh SDK client without an entity cache: every node comes from the server. */
+export interface CheckSession {
+  node(uid: string, signal?: AbortSignal): Promise<CheckNode>;
+  children(folder: CheckNode, signal?: AbortSignal): Promise<CheckNode[]>;
+  /** Signatures, metadata, expected name/size/SHA-1 and content (first block or all). */
+  verify(node: CheckNode, expected?: ExpectedNode, signal?: AbortSignal): Promise<VerifyTreeResult[]>;
+  /** The walk is done with these nodes (memory). Each node()/children() result is released once. */
+  release(nodes: CheckNode[]): void;
+  dispose(): void;
+}
+
+/** One finding of the SDK diagnostic, reduced to safe fields. */
+export interface VerifyTreeResult {
+  type: string;
+  nodeUid?: string;
+  parentUid?: string;
+  name?: string;
+  expected?: { sha1?: string; size?: number };
+  claimed?: { sha1?: string; size?: number };
+  detail?: string;
 }

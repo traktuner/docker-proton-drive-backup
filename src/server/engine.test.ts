@@ -258,6 +258,22 @@ describe('an existing Drive folder is listed once, ever', () => {
   });
 });
 
+describe('scan diagnostics', () => {
+  it('/api/diagnostics shows how the scan reads file metadata (serial on a local disk)', async () => {
+    for (let i = 0; i < 5; i++) write(`diag/f${i}.txt`, `file ${i}`);
+    const spec = makeSet('backup');
+    let seen: { statParallel?: number; statSwitches?: number; statProbeUs?: number; filesChecked?: number } | undefined;
+    const origUp = drive.uploadNew.bind(drive);
+    drive.uploadNew = (async (...a: Parameters<FakeDrive['uploadNew']>) => {
+      await new Promise((r) => setTimeout(r, 100)); // uploads hold the walk back; the last one is read after it ended
+      seen = engineActivity().find((x) => x.setId === spec.setId) as typeof seen;
+      return origUp(...a);
+    }) as FakeDrive['uploadNew'];
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    expect(seen).toMatchObject({ filesChecked: 5, statParallel: 0, statSwitches: 0 });
+  });
+});
+
 describe('many empty folders (a photo library\'s internals) do not stall the scan', () => {
   it('creates them in parallel, each exactly once, reports progress, and an unchanged re-run creates none', async () => {
     for (let i = 0; i < 60; i++) fs.mkdirSync(path.join(src, `lib/private/c${i % 6}/e${i}`), { recursive: true });

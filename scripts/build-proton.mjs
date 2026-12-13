@@ -23,6 +23,73 @@ const SDK_PATCHES = [
     from: 'const MAX_BUFFERED_BLOCKS = 15;',
     to: 'const MAX_BUFFERED_BLOCKS = Math.max(1, Number(process.env.PDB_SDK_BUFFERED_BLOCKS) || 6);',
   },
+  // Patch 10 (PATCHES.md): "Check on Drive" Quick reads the first KiB of each
+  // file through a seekable stream and drops it. The download slot (5 per client)
+  // comes back only when that stream ends, is cancelled or aborted, so the check
+  // hung for good after 5 files. Cancel the stream after the read; if the stream
+  // cannot even be created (no claimed block sizes), give the slot back directly.
+  {
+    file: /drive-sdk[\\/]dist[\\/]diagnostic[\\/]sdkDiagnosticBase\.js$/,
+    from: `            const stream = downloader.getSeekableStream();
+            const peak = await stream.read(1024);`,
+    to: `            let stream;
+            let peak;
+            try {
+                stream = downloader.getSeekableStream();
+                peak = await stream.read(1024);
+            } finally {
+                /* PDB patch 10: give the download slot back */
+                if (stream) await stream.reader?.cancel('peak read done').catch(()=>{});
+                else downloader.onFinish?.();
+            }`,
+  },
+  // Patch 12 (PATCHES.md): the SDK hashes every uploaded byte with the pure-JS
+  // SHA-1 of @noble/hashes on the main thread (34 ms per 4 MiB block measured here;
+  // node:crypto: 7 ms). Same interface (update/digests), same lowercase-hex output.
+  {
+    file: /drive-sdk[\\/]dist[\\/]internal[\\/]upload[\\/]digests\.js$/,
+    from: `import { sha1 } from '@noble/hashes/legacy.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+export class UploadDigests {
+    digestSha1;
+    constructor(digestSha1 = sha1.create()){
+        this.digestSha1 = digestSha1;
+        this.digestSha1 = digestSha1;
+    }
+    update(data) {
+        this.digestSha1.update(data);
+    }
+    digests() {
+        return {
+            sha1: bytesToHex(this.digestSha1.digest())
+        };
+    }
+}`,
+    to: `import { createHash as pdbCreateHash } from 'node:crypto';
+export class UploadDigests {
+    digestSha1;
+    constructor(digestSha1 = pdbCreateHash('sha1')){
+        this.digestSha1 = digestSha1;
+    }
+    update(data) {
+        this.digestSha1.update(data);
+    }
+    digests() {
+        return {
+            sha1: this.digestSha1.digest('hex')
+        };
+    }
+}`,
+  },
+  // Patch 12, second place: "Check on Drive" (full content check) hashes every
+  // downloaded byte with the same pure-JS SHA-1. The stream only calls
+  // create().update(chunk) and .digest().toHex(); a node:crypto Hash does the same
+  // (its Buffer result has toHex(); lowercase hex, same value).
+  {
+    file: /drive-sdk[\\/]dist[\\/]diagnostic[\\/]integrityVerificationStream\.js$/,
+    from: "import { sha1 } from '@noble/hashes/legacy.js';",
+    to: "import { createHash as pdbCreateHash } from 'node:crypto';\nconst sha1 = { create: () => pdbCreateHash('sha1') };",
+  },
 ];
 const applied = new Set();
 const sdkPatches = {

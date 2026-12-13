@@ -1,6 +1,11 @@
 import { backupSets, type BackupSet } from './db';
 import { runBackupSet } from './runner';
-import { writeGate } from './drive';
+import { writeGate, drive, uploadsBusy } from './drive';
+import { refreshFolderSize, folderSizeDue } from './folder-size';
+import { archiveSets } from './archive/sets';
+import { archiveTick, archiveAnythingDue, reconcileArchiveInterrupted } from './archive/schedule';
+import { yieldMaintenance } from './archive/runner';
+import { resumeChecks } from './drive-check';
 
 /**
  * Minimal in-process scheduler. Ticks once a minute and runs any backup set
@@ -15,6 +20,11 @@ export function startScheduler() {
   reconcileInterrupted(); // resume runs killed mid-flight by the previous shutdown
   setInterval(tick, 60_000);
   setTimeout(tick, 10_000); // first check shortly after boot (catches up missed runs)
+  // "Check on Drive": continue a check that a restart or a sign-out interrupted.
+  // Its own timer: a tick can run a backup for hours (the check waits for it anyway).
+  const resume = () => void resumeChecks().catch((e) => console.error('[scheduler] drive check resume', e));
+  setInterval(resume, 60_000);
+  setTimeout(resume, 15_000);
   console.log('[scheduler] started (tz=%s)', process.env.TZ || 'UTC');
 }
 
@@ -31,19 +41,49 @@ function reconcileInterrupted() {
       backupSets.markInterrupted(s.id);
     }
   }
+  reconcileArchiveInterrupted(); // Versioned sets: own table (src/server/archive)
 }
 
 let ticking = false;
+
+/**
+ * "On Drive: X": refresh sizes that are due (folder-size.ts), a few sets at a time,
+ * never during runs. In the background: a slow answer from Proton on a huge tree
+ * must never delay the scheduled runs of this tick.
+ */
+let sizing = false;
+async function refreshStaleSizes() {
+  if (sizing || uploadsBusy()) return;
+  const stale = [
+    ...backupSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+    ...archiveSets.all().map((s) => ({ id: s.id, uid: s.folderUid })),
+  ].filter((x) => x.uid && folderSizeDue(x.id));
+  if (!stale.length || (await writeGate())) return;
+  sizing = true;
+  try {
+    const d = await drive();
+    for (const x of stale.slice(0, 3)) {
+      if (uploadsBusy()) break;
+      await refreshFolderSize(d, x.id, x.uid);
+    }
+  } finally {
+    sizing = false;
+  }
+}
 
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    void refreshStaleSizes().catch(() => {});
     const now = new Date();
     const due = backupSets
       .all()
       .filter((s) => s.schedule !== 'off' && s.lastStatus !== 'running' && isDue(s, now));
-    if (due.length === 0) return;
+    if (due.length === 0) {
+      if (archiveAnythingDue(now) && !(await writeGate())) await archiveTick(now);
+      return;
+    }
 
     const blocked = await writeGate();
     if (blocked) {
@@ -58,6 +98,8 @@ async function tick() {
       }
       return;
     }
+    // File-set backups come first too: a running Versioned maintenance yields.
+    yieldMaintenance();
     for (const s0 of due) {
       // Re-read: an earlier run of this tick can take hours; the user may have
       // switched the schedule off, paused, or already run this set meanwhile.
@@ -66,6 +108,7 @@ async function tick() {
       console.log('[scheduler] running backup set %s (%s)', s.name, s.id);
       await runBackupSet(s.id); // runs one after the other (runner queue)
     }
+    await archiveTick(new Date());
   } catch (e) {
     console.error('[scheduler] tick error', e);
   } finally {

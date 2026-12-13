@@ -4,6 +4,7 @@ import { nanoid } from 'nanoid';
 import path from 'node:path';
 import fs from 'node:fs';
 import { sanitizeSegment, LOCAL_ROOT } from './local';
+import { createArchiveSchema } from './archive/schema';
 
 const DB_PATH = process.env.DB_PATH || '/data/backup.db';
 
@@ -85,8 +86,11 @@ let _db: DatabaseSync | null = null;
  *     (an existing Drive folder is never re-listed just to find already-uploaded files). Purely ADDITIVE, so a CLI-era image can still open
  *     the same file after a rollback (it ignores columns and tables it does not
  *     know, and every one of its statements names its columns explicitly).
+ *  4  archive_* tables for Versioned sets (src/server/archive/schema.ts). Only new
+ *     tables: Versioned sets never enter backup_sets, so an older image, which
+ *     reads an unknown mode as "Add new", can neither see nor run them.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /** Path of the one-time pre-migration snapshot next to the DB. */
 function preMigrationBackupPath(): string {
@@ -113,6 +117,7 @@ export function getDb(): DatabaseSync {
   `);
   createBaseSchema(db);
   migrate(db);
+  ensureIndexes(db);
   _db = db;
   return db;
 }
@@ -219,6 +224,9 @@ function migrate(db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS listed_dirs (
       set_id TEXT NOT NULL, rel TEXT NOT NULL, listed_at INTEGER NOT NULL, PRIMARY KEY (set_id, rel)
     )`);
+    // v4: Versioned sets.
+    createArchiveSchema(db);
+
     // Remember that this DB came from a CLI-era release (decides session takeover).
     if (v === 0 && hasData) db.prepare('INSERT OR IGNORE INTO app_meta (key, value) VALUES (?, ?)').run('upgrade.fromCli', String(Date.now()));
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -228,6 +236,50 @@ function migrate(db: DatabaseSync) {
     throw e;
   }
   console.log(`[db] schema migrated ${v} -> ${SCHEMA_VERSION}`);
+}
+
+/**
+ * Indexes that only speed things up, created at every start (outside the version
+ * gate, so a database that is already at the current version gets them too).
+ * Older images open the file and maintain them unknowingly.
+ */
+function ensureIndexes(db: DatabaseSync) {
+  // "Moved or renamed locally": files by size and modification time (partial: files only).
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_catalog_shape ON backup_catalog (set_id, size, mtime_ms) WHERE kind = 'file'`);
+  db.exec('DROP INDEX IF EXISTS idx_catalog_size'); // its predecessor in development builds
+  // "Check on Drive" as a background job: the folders of a running check and how
+  // far each got (checkpoints, so a restart continues). Older images ignore it.
+  db.exec(`CREATE TABLE IF NOT EXISTS drive_check_folders (
+    set_id   TEXT    NOT NULL,
+    rel      TEXT    NOT NULL,
+    node_uid TEXT    NOT NULL,
+    state    TEXT    NOT NULL,       -- 'pending' | 'listed' | 'done'
+    after    TEXT,                   -- children up to this sort key are checked
+    expected INTEGER NOT NULL,       -- 1: the catalog knows this folder
+    split    INTEGER NOT NULL,       -- 1: continued in "<name> · part N" folders
+    PRIMARY KEY (set_id, rel)
+  )`);
+  // The folders still to do, without reading past the done ones on a huge set.
+  db.exec(`CREATE INDEX IF NOT EXISTS drive_check_open ON drive_check_folders (set_id, rel) WHERE state != 'done'`);
+  // gen: bumped when a change on Drive sends the row back (a walk in flight then loses it);
+  // found: the row's own findings (JSON); parts: its "· part N" folders (JSON uids).
+  const cols = new Set((db.prepare('PRAGMA table_info(drive_check_folders)').all() as { name: string }[]).map((c) => c.name));
+  if (!cols.has('gen')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN gen INTEGER NOT NULL DEFAULT 0');
+  if (!cols.has('found')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN found TEXT');
+  if (!cols.has('parts')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN parts TEXT');
+  // Every node a check listed: which folder row listed it (parent) and which row it is
+  // (holds: a folder or one of its parts), whether it is checked (done) and its findings.
+  // Drive's change feed names nodes by uid; this maps them back to the folders to walk again.
+  db.exec(`CREATE TABLE IF NOT EXISTS drive_check_nodes (
+    set_id TEXT    NOT NULL,
+    uid    TEXT    NOT NULL,
+    parent TEXT,                     -- rel of the folder row that listed it (NULL: the set's folder)
+    holds  TEXT,                     -- rel of the folder row it is (a folder, or a part of one)
+    done   INTEGER NOT NULL DEFAULT 0,
+    found  TEXT,
+    PRIMARY KEY (set_id, uid)
+  )`);
+  db.exec('CREATE INDEX IF NOT EXISTS drive_check_nodes_parent ON drive_check_nodes (set_id, parent)');
 }
 
 function snapshotOnce(db: DatabaseSync) {

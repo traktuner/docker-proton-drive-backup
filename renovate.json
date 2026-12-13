@@ -12,6 +12,26 @@
         "ky"
       ],
       "enabled": false
+    },
+    {
+      "description": "restic needs hand-updated checksums: never automerge.",
+      "matchDepNames": [
+        "restic/restic"
+      ],
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "restic (backup engine of Versioned sets): version and both checksums (amd64, arm64) in the Dockerfile. Renovate updates only the version: update RESTIC_SHA256 and RESTIC_SHA256_ARM64 from the release's SHA256SUMS in the same PR; the build fails on a mismatch.",
+      "managerFilePatterns": [
+        "/(^|/)Dockerfile$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\nARG RESTIC_VERSION=(?<currentValue>\\S+)"
+      ],
+      "extractVersionTemplate": "^v?(?<version>.*)$"
     }
   ]
 }

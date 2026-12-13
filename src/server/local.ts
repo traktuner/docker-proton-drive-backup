@@ -69,6 +69,41 @@ export interface WalkOptions {
   onDir?: (rel: string, subdirs: string[] | null) => void;
   /** Called for a directory that has no (non-hidden) entries at all. */
   onEmptyDir?: (rel: string) => void;
+  /**
+   * The stat strategy the walk chose (see SCAN_WORKER): called after each probe
+   * window and once at the end. For run diagnostics.
+   */
+  onStatMode?: (info: StatModeInfo) => void;
+  /** Tuning and test hooks of the stat strategy; the defaults are right for the app. */
+  stat?: StatTuning;
+}
+
+/** What the scanner knows about how it reads file metadata. */
+export interface StatModeInfo {
+  /** true = many stats at once (a network share), false = one after the other (a local disk). */
+  parallel: boolean;
+  /** How often the mode changed during this walk. */
+  switches: number;
+  /** Completed probe windows. */
+  windows: number;
+  /** Mean latency of the last probe window, µs (0 before the first). */
+  probeUs: number;
+  /** Files whose metadata was read so far. */
+  files: number;
+}
+
+export interface StatTuning {
+  /** 'auto' (default): probe and decide; 'serial'/'parallel': fixed (tests, diagnosis). */
+  mode?: 'auto' | 'serial' | 'parallel';
+  /** Serial stats timed per probe window (default 64). */
+  probeWindow?: number;
+  /** Files between probe windows (default 4096). */
+  probeEvery?: number;
+  /** Mean stat latency above which a share counts as slow, µs (default 150), and below which, in two windows in a row, a local disk again (default 75). */
+  slowUs?: number;
+  fastUs?: number;
+  /** TEST HOOK: artificial stat latency, [from file index (0-based), µs]; the last entry whose index has been reached applies. */
+  delayUs?: [number, number][];
 }
 
 /** The errno code of a filesystem error (EACCES/EPERM/EIO…), for a readable reason. */
@@ -92,6 +127,7 @@ const { parentPort, workerData } = require('node:worker_threads');
 const fs = require('node:fs');
 const path = require('node:path');
 const { root, relBase, includeHidden } = workerData;
+const T = workerData.stat || {};
 const BATCH = 512;
 let batch = [];
 let wake = null;
@@ -103,9 +139,33 @@ const flush = async () => {
   await new Promise((r) => (wake = r));
 };
 const reason = (e) => (e && e.code) || 'unreadable';
-// Adaptive stat strategy (see recur): probe the first PROBES stats synchronously.
-const PROBES = 64, SLOW_NS = 150000, PARALLEL = 32;
-let slow = workerData.forceParallel ? true : null, probes = 0, probeNs = 0;
+// Adaptive stat strategy: local disks answer a stat in ~8 µs, so one synchronous
+// stat after the other is fastest; on a network share every stat is a round trip, so
+// many at once win. The first PROBES stats of the walk are timed (serial), then again
+// every REPROBE files (a shorter window of PROBES_PAR on a share, where every probing stat
+// is a full round trip), because a walk can cross mounts and a share's speed changes
+// (cold cache, a busy NAS). Hysteresis: serial -> parallel above SLOW_NS, back only
+// below FAST_NS in two windows in a row, so a source near the threshold does not
+// flip-flop.
+const PROBES = T.probeWindow || 64, PROBES_PAR = Math.min(PROBES, 16), REPROBE = Math.max((T.probeEvery || 4096), PROBES + 1), SLOW_NS = (T.slowUs || 150) * 1000, FAST_NS = (T.fastUs || 75) * 1000, PARALLEL = 32;
+const forced = T.mode === 'serial' || T.mode === 'parallel' || !!workerData.forceParallel;
+let parallel = T.mode === 'parallel' || !!workerData.forceParallel;
+let fastRun = 0, probeWin = PROBES, probeLeft = forced ? 0 : PROBES, probeNs = 0, statted = 0, nextProbe = REPROBE, windows = 0, switches = 0, probeUs = 0;
+const delays = T.delayUs && T.delayUs.length ? T.delayUs : null;
+const delayAt = (i) => { let d = 0; for (const [from, us] of delays) if (i >= from) d = us; return d; };
+const gate = new Int32Array(new SharedArrayBuffer(4));
+const modeItem = () => ['m', parallel, switches, windows, probeUs, statted];
+const decide = () => {
+  const mean = probeNs / probeWin;
+  windows++;
+  probeUs = Math.round(mean / 1000);
+  // Going parallel needs one slow window (a slow share must not wait); going back
+  // needs two fast ones in a row, so a single lucky window does not undo it.
+  if (!parallel && mean > SLOW_NS) { parallel = true; switches++; fastRun = 0; }
+  else if (parallel && mean < FAST_NS) { if (++fastRun >= 2) { parallel = false; switches++; fastRun = 0; } }
+  else fastRun = 0;
+  batch.push(modeItem());
+};
 async function recur(dir, rel) {
   let ents;
   try { ents = fs.readdirSync(dir, { withFileTypes: true }); }
@@ -124,23 +184,27 @@ async function recur(dir, rel) {
     else if (e.isFile()) files.push([abs, r]);
     else if (e.isSymbolicLink()) batch.push(['l', r]); // never followed: reported, not lost silently
   }
-  // Local disks: synchronous stat (~8 µs). Network mounts (NFS/SMB): each stat is a
-  // round trip, so issue many at once. Decided by measuring the first stats.
+  // See the strategy above: the probe window runs serially whatever the mode.
   for (let i = 0; i < files.length; ) {
-    const n = slow ? Math.min(PARALLEL, files.length - i) : 1;
+    const probing = probeLeft > 0;
+    const n = parallel && !probing ? Math.min(PARALLEL, files.length - i) : 1;
     const chunk = files.slice(i, i + n);
     i += n;
     let results;
     if (n === 1) {
       const t0 = process.hrtime.bigint();
+      if (delays) { const us = delayAt(statted); if (us > 0) Atomics.wait(gate, 0, 0, us / 1000); }
       try { results = [fs.statSync(chunk[0][0])]; } catch (err) { results = [err]; }
-      if (slow === null && ++probes <= PROBES) {
+      if (probing) {
         probeNs += Number(process.hrtime.bigint() - t0);
-        if (probes === PROBES) slow = probeNs / PROBES > SLOW_NS;
+        if (--probeLeft === 0) decide();
       }
     } else {
-      results = await Promise.all(chunk.map(([abs]) => fs.promises.stat(abs).catch((err) => err)));
+      const base = statted;
+      results = await Promise.all(chunk.map(([abs], k) => (delays ? new Promise((r) => setTimeout(r, delayAt(base + k) / 1000)) : Promise.resolve()).then(() => fs.promises.stat(abs)).catch((err) => err)));
     }
+    statted += n;
+    if (!forced && probeLeft === 0 && statted >= nextProbe) { probeWin = parallel ? PROBES_PAR : PROBES; probeLeft = probeWin; probeNs = 0; nextProbe = statted + REPROBE; }
     for (let k = 0; k < chunk.length; k++) {
       const s = results[k];
       const [abs, r] = chunk[k];
@@ -152,7 +216,7 @@ async function recur(dir, rel) {
   for (const [abs, r] of subdirs) await recur(abs, r);
   if (batch.length >= BATCH) await flush();
 }
-(async () => { await recur(root, relBase); await flush(); parentPort.postMessage(null); })();
+(async () => { await recur(root, relBase); batch.push(modeItem()); await flush(); parentPort.postMessage(null); })();
 `;
 
 /**
@@ -170,7 +234,7 @@ export async function* walkSourceStream(
   relBase: string = path.basename(absPath),
   opts: WalkOptions = {},
 ): AsyncGenerator<WalkedFile> {
-  const { includeHidden = false, onSkip, onDir, onEmptyDir, onSymlink } = opts;
+  const { includeHidden = false, onSkip, onDir, onEmptyDir, onSymlink, onStatMode, stat } = opts;
   let st;
   try {
     st = await fs.stat(absPath);
@@ -185,7 +249,7 @@ export async function* walkSourceStream(
   }
   if (!st.isDirectory()) return;
 
-  const worker = new Worker(SCAN_WORKER, { eval: true, workerData: { root: absPath, relBase, includeHidden, forceParallel: process.env.PDB_SCAN_FORCE_PARALLEL === '1' } });
+  const worker = new Worker(SCAN_WORKER, { eval: true, workerData: { root: absPath, relBase, includeHidden, stat, forceParallel: process.env.PDB_SCAN_FORCE_PARALLEL === '1' } });
   const queue: (unknown[][] | null)[] = [];
   let waiting: (() => void) | null = null;
   let failure: Error | null = null;
@@ -221,6 +285,9 @@ export async function* walkSourceStream(
             break;
           case 'l':
             onSymlink?.(it[1] as string);
+            break;
+          case 'm':
+            onStatMode?.({ parallel: it[1] as boolean, switches: it[2] as number, windows: it[3] as number, probeUs: it[4] as number, files: it[5] as number });
             break;
         }
       }

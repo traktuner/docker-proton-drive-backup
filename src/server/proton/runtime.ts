@@ -17,30 +17,37 @@
  *     from its dist path.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash, type Hash } from 'node:crypto';
 import { CryptoProxy, updateServerTime } from '@protontech/crypto';
 import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
 import { computeKeyPassword, generateKeySalt, getRandomSrpVerifier, getSrp } from '@protontech/crypto/srp';
 import {
   NodeType,
-  NullFeatureFlagProvider,
   OpenPGPCryptoWithCryptoProxy,
   ProtonDriveClient,
   VERSION as SDK_VERSION,
   type NodeEntity,
   type Thumbnail,
   ThumbnailType,
-  type EventSubscription,
 } from '@protontech/drive-sdk';
 import { generateAdditionalNodeMetadata } from '@protontech/drive-sdk/dist/additionalNodeMetadata';
+// No exports map in the SDK (PATCHES.md): the diagnostic module by its dist path.
+import { SDKDiagnosticBase } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
+import { NullCache } from '@protontech/drive-sdk/dist/cache';
 import { Telemetry, LogFilter, LogLevel } from '@protontech/drive-sdk/dist/telemetry';
 import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } from './vendor/account/index';
 import UPSTREAM from './vendor/UPSTREAM.json';
 import { SessionFile } from './session-store';
 import { sdkHttpClient } from './http-client';
+import { createEventFeed } from './event-feed';
 import {
   DriveError,
   type AccountInfo,
+  type CheckEvent,
+  type CheckNode,
+  type CheckSession,
+  type DriveChange,
   type DriveErrorCode,
   type DriveService,
   type LocalFile,
@@ -50,6 +57,7 @@ import {
   type RuntimeOptions,
   type UpdateNotice,
   type UploadOptions,
+  type VerifyTreeResult,
   type UploadResult,
 } from './types';
 
@@ -150,6 +158,22 @@ class Credentials implements SessionCredentials {
 /* ------------------------------------------------------------------------ */
 /* Error mapping                                                             */
 /* ------------------------------------------------------------------------ */
+
+/** A Drive event as the check reads it; anything it cannot read one by one is a gap. */
+export function toCheckEvent(ev: Record<string, any>): CheckEvent {
+  const id = String(ev.eventId);
+  switch (ev.type) {
+    case 'node_created':
+    case 'node_updated':
+      return { kind: 'node', id, uid: ev.nodeUid, parentUid: ev.parentNodeUid ?? undefined, trashed: !!ev.isTrashed };
+    case 'node_deleted':
+      return { kind: 'node', id, uid: ev.nodeUid, parentUid: ev.parentNodeUid ?? undefined, deleted: true };
+    case 'fast_forward':
+      return { kind: 'skip', id };
+    default:
+      return { kind: 'gap', id };
+  }
+}
 
 export function mapError(e: unknown, fallback: DriveErrorCode = 'UNKNOWN'): DriveError {
   if ((e as { name?: string })?.name === 'DriveError') return e as DriveError;
@@ -293,8 +317,54 @@ export function cryptoKeyCount(): number {
   return endpoint?.keyCount ?? 0;
 }
 
+/**
+ * Node metadata is loaded in batches of 30 uids per request (the SDK's
+ * BATCH_LOADING_SIZE in nodes/nodesAccess.ts). iterateNodes() batches the uids it
+ * must fetch within ONE call, so a call with a size that is not a multiple of 30
+ * ends in a part-empty request (100 uids = 30+30+30+10 = 4 requests; 90 = 3).
+ * A multiple of 30 also costs one batch of node objects in memory (≈ 300 at most).
+ * test/proton-runtime.test.ts pins the constant against the SDK's.
+ */
+export const SDK_NODE_BATCH = 30;
+export const LISTING_BATCH = 3 * SDK_NODE_BATCH;
+
+/** The slice of the SDK client that listChildren needs (a fake in tests). */
+export interface ListingClient {
+  iterateFolderChildrenNodeUids(folderUid: string, filter: undefined, signal?: AbortSignal): AsyncIterable<string>;
+  iterateNodes(uids: string[], signal?: AbortSignal): AsyncIterable<unknown>;
+}
+
+/**
+ * Child uids page by page, node metadata in batches (served from the entity cache
+ * when fresh): memory stays bounded by one batch for huge folders.
+ */
+export async function* listChildren(sdk: ListingClient, folderUid: string, signal?: AbortSignal): AsyncGenerator<RemoteNode> {
+  let batch: string[] = [];
+  const flush = async function* () {
+    const uids = batch;
+    batch = [];
+    for await (const n of sdk.iterateNodes(uids, signal)) {
+      if (typeof n === 'object' && n !== null && 'missingUid' in n) continue; // removed between listing and loading
+      const r = toRemote(n as NodeEntity);
+      if (!r.trashed) yield r;
+    }
+  };
+  for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
+    batch.push(uid);
+    if (batch.length >= LISTING_BATCH) yield* flush();
+  }
+  if (batch.length) yield* flush();
+}
+
 /** For test/crypto-keystore.test.ts: drives the real endpoint the SDK uses. */
 export { CryptoProxy };
+/** For the build-patch test (PATCHES.md #10): the classes the patched peak check uses. */
+export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
+export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
+/** For the build-patch test (PATCHES.md #12): the SDK's upload digest class. */
+export { UploadDigests as UploadDigestsForTests } from '@protontech/drive-sdk/dist/internal/upload/digests';
+export { IntegrityVerificationStream as IntegrityStreamForTests } from '@protontech/drive-sdk/dist/diagnostic/integrityVerificationStream';
+export { StreamUploader as StreamUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/streamUploader';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;
@@ -314,7 +384,7 @@ async function headerBlob(abs: string, size: number, mtimeMs: number) {
 const THUMB_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/tiff', 'image/webp']);
 
 /** Same sizes/limits as the official CLI (cli/src/commands/fileSystem/generateThumbnails.ts). */
-async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
+export async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
   if (!THUMB_TYPES.has(mediaType)) return [];
   const sharp = (await import('sharp')).default;
   // No libvips operation cache: every image is decoded once and never reused, the
@@ -449,11 +519,209 @@ function semaphore(n: number) {
   };
 }
 
+/**
+ * Thumbnails decoded at the same time. Measured on 24 MP JPEGs (test/bench/perf/
+ * thumbnails.mjs, 8 cores): one decode is single-threaded (1.06 cores, ~0.9 s,
+ * ~35 MiB RSS); 2/4 at a time give 2.0×/3.5–4× the images per second, 6 give no
+ * more than 4. So: one decode per core except one left for the encryption and
+ * request work, at most THUMBNAIL_CAP. The uploads running at the same time are
+ * the only callers (one thumbnail each, before its upload starts), so the number of
+ * parallel uploads (1–5) bounds it from the other side without a second setting.
+ */
+export const THUMBNAIL_CAP = 4;
+export function thumbnailConcurrencyFor(cores: number): number {
+  return Math.min(THUMBNAIL_CAP, Math.max(1, Math.floor(cores) - 1));
+}
+
+/** makeThumbnails behind a gate of `n` concurrent decodes (memory bound). */
+export function gatedThumbnails(n: number, make: (abs: string, mediaType: string) => Promise<Thumbnail[]> = makeThumbnails) {
+  const gate = semaphore(Math.max(1, n));
+  return (abs: string, mediaType: string) => gate(() => make(abs, mediaType));
+}
+
+/* ------------------------------------------------------------------------ */
+/* SDK telemetry metrics (diagnostics)                                       */
+/* ------------------------------------------------------------------------ */
+
+type Counts = Record<string, number>;
+const bump = (c: Counts, k: string, n = 1) => {
+  // Bounded: categories come from the SDK's fixed enums; anything else is "other".
+  const key = Object.keys(c).length < 24 || k in c ? k : 'other';
+  c[key] = (c[key] ?? 0) + n;
+};
+
+/**
+ * The SDK's metric events, aggregated in fixed-size counters (no per-file data):
+ * uploads, downloads, content encryption/decryption throughput, decryption and
+ * verification errors, API retries. Shown in the diagnostics export.
+ */
+export class SdkMetrics {
+  since = Date.now();
+  upload = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  download = { count: 0, failed: 0, bytes: 0, errors: {} as Counts };
+  crypto = { encryption: { count: 0, bytes: 0, ms: 0 }, decryption: { count: 0, bytes: 0, ms: 0 } };
+  decryptionErrors: Counts = {};
+  verificationErrors: Counts = {};
+  blockVerification = { errors: 0, retryHelped: 0 };
+  apiRetries = { succeeded: 0, failedAttempts: 0 };
+  longWaits = 0;
+
+  onEvent(m: { event?: Record<string, unknown> }) {
+    const e = m?.event ?? {};
+    switch (e.eventName) {
+      case 'upload':
+        this.upload.count++;
+        this.upload.bytes += Number(e.uploadedSize ?? 0);
+        if (e.error) {
+          this.upload.failed++;
+          bump(this.upload.errors, String(e.error));
+        }
+        break;
+      case 'download':
+        this.download.count++;
+        this.download.bytes += Number(e.downloadedSize ?? 0);
+        if (e.error) {
+          this.download.failed++;
+          bump(this.download.errors, String(e.error));
+        }
+        break;
+      case 'performance': {
+        const t = e.type === 'content_encryption' ? this.crypto.encryption : this.crypto.decryption;
+        t.count++;
+        t.bytes += Number(e.bytesProcessed ?? 0);
+        t.ms += Number(e.milliseconds ?? 0);
+        break;
+      }
+      case 'decryptionError':
+        bump(this.decryptionErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'verificationError':
+        bump(this.verificationErrors, String(e.field ?? 'unknown'));
+        break;
+      case 'blockVerificationError':
+        this.blockVerification.errors++;
+        if (e.retryHelped) this.blockVerification.retryHelped++;
+        break;
+      case 'apiRetrySucceeded':
+        this.apiRetries.succeeded++;
+        this.apiRetries.failedAttempts += Number(e.failedAttempts ?? 0);
+        break;
+      case 'debounceLongWait':
+        this.longWaits++;
+        break;
+    }
+  }
+
+  snapshot() {
+    const mbps = (t: { bytes: number; ms: number }) => (t.ms > 0 ? Math.round((t.bytes / 1e6 / (t.ms / 1000)) * 10) / 10 : null);
+    return {
+      since: this.since,
+      upload: { ...this.upload, errors: { ...this.upload.errors } },
+      download: { ...this.download, errors: { ...this.download.errors } },
+      crypto: {
+        encryption: { ...this.crypto.encryption, MBps: mbps(this.crypto.encryption) },
+        decryption: { ...this.crypto.decryption, MBps: mbps(this.crypto.decryption) },
+      },
+      decryptionErrors: { ...this.decryptionErrors },
+      verificationErrors: { ...this.verificationErrors },
+      blockVerification: { ...this.blockVerification },
+      apiRetries: { ...this.apiRetries },
+      longWaits: this.longWaits,
+    };
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Feature flags: the SDK's small-file upload                               */
+/* ------------------------------------------------------------------------ */
+
+/** The SDK sends a file as one request when (size + thumbnails) × 1.1 < 128 KiB. */
+export const SMALL_UPLOAD_LIMIT = 128 * 1024;
+export const smallUploadEligible = (size: number) => size * 1.1 < SMALL_UPLOAD_LIMIT;
+
+/**
+ * Feature flags the app gives the SDK. Only DriveSmallFileUpload is on: a new
+ * file or revision under 128 KiB is one request (POST …/files/small) instead of
+ * draft → block URLs → block upload → commit. `PDB_SMALL_FILE_UPLOAD=0` turns it
+ * off; if Proton answers the small endpoint with "not available", it is switched
+ * off for the rest of the process.
+ */
+export class AppFeatureFlags {
+  smallFileUpload = process.env.PDB_SMALL_FILE_UPLOAD !== '0';
+  disabledReason: string | null = null;
+  async isEnabled(flagName: string): Promise<boolean> {
+    return flagName === 'DriveSmallFileUpload' && this.smallFileUpload;
+  }
+  disableSmallFileUpload(reason: string): boolean {
+    if (!this.smallFileUpload) return false;
+    this.smallFileUpload = false;
+    this.disabledReason = reason;
+    return true;
+  }
+}
+
+/**
+ * Does this error mean "the small-file endpoint is not available" (as opposed to
+ * a normal upload error such as a name conflict, quota or a missing folder)?
+ */
+export function smallUploadUnavailable(e: unknown): boolean {
+  const err = e as { statusCode?: number; code?: number; name?: string; message?: string } | null;
+  if (!err) return false;
+  if (err.name === 'NodeWithSameNameExistsValidationError') return false;
+  if (err.code === 2501 || err.code === 200300 || err.code === 200301 || err.code === 200001 || err.code === 200002 || err.code === 200003) return false;
+  if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) return true;
+  return /feature|not (available|enabled|supported|allowed)|unknown (route|endpoint)/i.test(String(err.message ?? ''));
+}
+
+/**
+ * Run an upload; when the small-file path was used and Proton says it is not
+ * available, turn the flag off and try once more through the normal path.
+ */
+export async function withSmallUploadFallback<T>(flags: AppFeatureFlags, size: number, fn: () => Promise<T>, log: (m: string) => void): Promise<T> {
+  const usedSmall = flags.smallFileUpload && smallUploadEligible(size);
+  try {
+    return await fn();
+  } catch (e) {
+    if (!usedSmall || !smallUploadUnavailable(e)) throw e;
+    if (flags.disableSmallFileUpload(String((e as Error)?.message ?? e).slice(0, 200))) log('Proton does not accept small-file uploads for this account; using the normal upload from now on');
+    return await fn();
+  }
+}
+
 /* ------------------------------------------------------------------------ */
 /* Runtime                                                                   */
 /* ------------------------------------------------------------------------ */
 
 let cryptoReady = false;
+
+/** An SDK diagnostic event reduced to safe fields (no keys, no content); null for log noise. */
+function toCheckResult(r: Record<string, any>): VerifyTreeResult | null {
+  const t = String(r.type);
+  if (t === 'metric' || t === 'log_warning' || t === 'log_error') return null;
+  const sensitive = r.sensitiveNodeDetails as { name?: { ok: boolean; value?: string }; parentUid?: string } | undefined;
+  const name = sensitive?.name?.ok ? sensitive.name.value : (r.expectedNode?.name as string | undefined);
+  const detail =
+    t === 'http_error'
+      ? `HTTP ${r.response?.status ?? '?'}`
+      : t === 'sdk_error'
+        ? String(r.call ?? '')
+        : t === 'fatal_error'
+          ? String(r.message ?? '').slice(0, 200)
+          : t === 'unverified_author'
+            ? String(r.authorType ?? '')
+            : t === 'content_integrity_error' || t === 'expected_structure_integrity_error'
+              ? [r.claimedSizeInBytes !== r.computedSizeInBytes && r.computedSizeInBytes != null ? 'size' : '', r.claimedSha1 && r.computedSha1 && r.claimedSha1 !== r.computedSha1 ? 'sha1' : ''].filter(Boolean).join(',')
+              : undefined;
+  return {
+    type: t,
+    nodeUid: r.safeNodeDetails?.nodeUid,
+    parentUid: r.parentNodeUid ?? sensitive?.parentUid ?? undefined,
+    name,
+    expected: r.expectedNode ? { sha1: r.expectedNode.expectedSha1, size: r.expectedNode.expectedSizeInBytes } : undefined,
+    claimed: t === 'expected_structure_integrity_error' ? { sha1: r.claimedSha1, size: r.claimedSizeInBytes } : undefined,
+    detail,
+  };
+}
 
 export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime> {
   const log = opts.log ?? (() => {});
@@ -546,6 +814,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   // The SDK's default telemetry prints every API request (INFO) and every metric to
   // the console: tens of thousands of lines per run. Route it through our logger
   // instead: warnings and errors always, the rest only with PDB_DEBUG.
+  const metrics = new SdkMetrics();
   const telemetry = new Telemetry({
     logFilter: new LogFilter({ globalLevel: process.env.PDB_DEBUG ? LogLevel.DEBUG : LogLevel.WARNING }),
     logHandlers: [
@@ -557,14 +826,21 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         },
       },
     ],
-    metricHandlers: [{ onEvent: (m: { event: { eventName?: string } }) => log('debug', `metric ${m.event?.eventName ?? ''}`) }],
+    metricHandlers: [
+      {
+        onEvent: (m: { event: Record<string, unknown> }) => {
+          metrics.onEvent(m);
+          log('debug', `metric ${String(m.event?.eventName ?? '')}`);
+        },
+      },
+    ],
   } as never);
 
-  const sdk = new ProtonDriveClient({
-    telemetry: telemetry as never,
+  const flags = new AppFeatureFlags();
+  // Everything the SDK client needs except caches and telemetry (shared with the
+  // diagnostic client of "Check on Drive", which brings its own).
+  const clientParams = {
     httpClient: httpClient as never,
-    entitiesCache: entitiesCache as never,
-    cryptoCache: cryptoCache as never,
     account: {
       getOwnPrimaryAddress: () => addresses.getOwnPrimaryAddress(),
       getOwnAddresses: () => addresses.getOwnAddresses(),
@@ -575,30 +851,169 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy as never),
     srpModule: { getSrp, computeKeyPassword, generateKeySalt, getRandomSrpVerifier } as never,
     config: { baseUrl, clientUid: opts.clientUid },
-    featureFlagProvider: new NullFeatureFlagProvider(),
+    featureFlagProvider: flags,
     latestEventIdProvider: { getLatestEventId: async () => latestEvent },
+  };
+  const sdk = new ProtonDriveClient({
+    ...clientParams,
+    telemetry: telemetry as never,
+    entitiesCache: entitiesCache as never,
+    cryptoCache: cryptoCache as never,
   } as never);
 
-  /* ---------------- events (cache coherence) ---------------- */
-  const folderChangedCbs = new Set<(uid: string) => void>();
-  let subscription: EventSubscription | null = null;
+  /**
+   * "Check on Drive" in single steps: a fresh client (no entity cache, a small
+   * bounded key cache) and the diagnostic module's per-node checks. The app walks
+   * the tree (drive-check.ts), so it can checkpoint, pause and run nodes side by side.
+   */
+  function openCheck(o: { content: 'peakOnly' | true; signal?: AbortSignal }): CheckSession {
+    if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
+    const keys = new LruCache<unknown>(500);
+    const client = new ProtonDriveClient({ ...clientParams, telemetry: telemetry as never, entitiesCache: new NullCache() as never, cryptoCache: keys as never } as never);
+    // The diagnostic asks for downloaders without a signal; give them the session's,
+    // so Stop and shutdown also end a download in flight (Full check of a big file).
+    if (o.signal) {
+      const own = client.getFileDownloader.bind(client);
+      (client as { getFileDownloader: typeof own }).getFileDownloader = (n, s) => own(n, s ?? o.signal);
+    }
+    // verifyNode is internal (TS private); PATCHES.md #11, the bundle test checks that it exists.
+    const diag = new SDKDiagnosticBase(client as never, { verifyContent: o.content, verifyThumbnails: false } as never) as unknown as {
+      verifyNode(node: unknown, expected: unknown): AsyncIterable<Record<string, any>>;
+    };
+    // CheckNode uid -> SDK node, counted: a folder is held by its parent's listing and
+    // by its own walk at the same time, and each lets go of it on its own.
+    const nodes = new Map<string, { n: unknown; refs: number }>();
+    const wrap = (n: any): CheckNode => {
+      const held = nodes.get(n.uid);
+      if (held) {
+        held.n = n;
+        held.refs++;
+      } else nodes.set(n.uid, { n, refs: 1 });
+      return {
+        uid: n.uid,
+        name: n.name?.ok ? n.name.value : null,
+        folder: n.type === 'folder',
+        trashed: !!n.trashTime,
+        parentUid: n.parentUid ?? null,
+        scope: n.treeEventScopeId,
+      };
+    };
+    const letGo = (list: CheckNode[]) => {
+      for (const c of list) {
+        const held = nodes.get(c.uid);
+        if (held && --held.refs <= 0) nodes.delete(c.uid);
+      }
+    };
+    const raw = (c: CheckNode) => {
+      const held = nodes.get(c.uid);
+      if (!held) throw new Error('check node no longer held');
+      return held.n as any;
+    };
+    const collect = async (it: AsyncIterable<Record<string, any>>) => {
+      const out: VerifyTreeResult[] = [];
+      for await (const r of it) {
+        const x = toCheckResult(r);
+        if (x) out.push(x);
+      }
+      return out;
+    };
+    return {
+      async node(uid, signal) {
+        signal?.throwIfAborted();
+        try {
+          return wrap(await client.getNode(uid));
+        } catch (e) {
+          throw mapError(e);
+        }
+      },
+      async children(folder, signal) {
+        const out: CheckNode[] = [];
+        try {
+          for await (const c of client.iterateFolderChildren(raw(folder), undefined, signal)) out.push(wrap(c));
+        } catch (e) {
+          letGo(out); // a listing that fails half-way holds nothing
+          throw mapError(e);
+        }
+        return out;
+      },
+      async verify(node, expected, signal) {
+        signal?.throwIfAborted();
+        return collect(diag.verifyNode(raw(node), expected));
+      },
+      release: letGo,
+      dispose() {
+        nodes.clear();
+        void keys.clear();
+      },
+    };
+  }
+
+  /* ---------------- events (cache coherence, one feed for the app) ---------------- */
+  // The app reads Drive's change feed itself (event-feed.ts) on the main client, so the SDK's
+  // cache listeners still see every event; the deprecated subscribeToTreeEvents kept polling
+  // every 30 s after dispose() (its EventManager is never stopped). The feed reads on its timer
+  // only while held by Drive activity (drive.ts starts and pauses it); runs drain it before they
+  // start, and a Check on Drive drains it on its own poll while it runs.
+  const folderChangedCbs = new Set<(uid: string, ev?: DriveChange) => void>();
+  const feed = createEventFeed(
+    {
+      async latest(scope, signal) {
+        try {
+          for await (const ev of sdk.iterateEvents(scope, undefined, signal)) if (ev.type === 'fast_forward') return ev.eventId;
+        } catch (e) {
+          throw mapError(e);
+        }
+        throw new DriveError('UNKNOWN', 'Drive gave no event cursor');
+      },
+      async *read(scope, cursor, signal) {
+        const it = sdk.iterateEvents(scope, cursor, signal)[Symbol.asyncIterator]();
+        for (;;) {
+          let r: IteratorResult<Record<string, any>>;
+          try {
+            r = await it.next();
+          } catch (e) {
+            throw mapError(e);
+          }
+          if (r.done) return;
+          yield toCheckEvent(r.value);
+        }
+      },
+    },
+    {
+      // A new cursor: what the entity cache holds may be older than it (or a gap was skipped).
+      reset: async (_scope, why) => {
+        await entitiesCache.clear();
+        if (why === 'gap') folderChangedCbs.forEach((cb) => cb('*'));
+      },
+      log: (m) => log('warn', m),
+    },
+  );
+  feed.listen((_scope, ev) => {
+    if (ev.kind !== 'node') return;
+    latestEvent = ev.id;
+    const change: DriveChange = { uid: ev.uid, parentUid: ev.parentUid, trashed: ev.trashed, deleted: ev.deleted };
+    if (ev.parentUid) folderChangedCbs.forEach((cb) => cb(ev.parentUid!, change));
+    folderChangedCbs.forEach((cb) => cb(ev.uid, change));
+  });
+  let myScope: string | null = null;
+  const filesScope = async () => (myScope ??= (await sdk.getMyFilesRootFolder()).treeEventScopeId);
+  /** Drive activity holds the feed (one hold; drive.ts pauses it after idle time). */
+  let activity: (() => void) | null = null;
   const startEvents = async () => {
-    if (subscription || !credentials.isLoggedIn()) return;
-    const root = await sdk.getMyFilesRootFolder();
-    subscription = await sdk.subscribeToTreeEvents(root.treeEventScopeId, async (ev) => {
-      latestEvent = ev.eventId ?? latestEvent;
-      const e = ev as unknown as { parentNodeUid?: string; nodeUid?: string };
-      if (e.parentNodeUid) folderChangedCbs.forEach((cb) => cb(e.parentNodeUid!));
-      if (e.nodeUid) folderChangedCbs.forEach((cb) => cb(e.nodeUid!));
-    });
+    if (activity || !credentials.isLoggedIn()) return;
+    const scope = await filesScope();
+    if (activity) return;
+    activity = feed.hold(scope);
+    await feed.drain(scope); // now, not 30 s later: the cache is current from the start
   };
   const stopEvents = () => {
-    try {
-      subscription?.dispose();
-    } catch {
-      /* ignore */
-    }
-    subscription = null;
+    activity?.();
+    activity = null;
+  };
+  /** Everything Drive changed up to now reaches the cache before a run reads from it. */
+  const drainEvents = async () => {
+    if (!credentials.isLoggedIn()) return;
+    await feed.drain(await filesScope());
   };
 
   /* ---------------- login (browser fork flow) ---------------- */
@@ -615,6 +1030,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     void (async () => {
       try {
         stopEvents();
+        feed.reset(); // another account may sign in
+        myScope = null;
+        folderChangedCbs.forEach((cb) => cb('*')); // what changed while signed out is not in any feed: compare everything again
         await Promise.allSettled([entitiesCache.clear(), cryptoCache.clear()]);
         await auth.authViaWeb((url) => {
           if (ctrl.signal.aborted) throw new Error('Cancelled');
@@ -665,7 +1083,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   };
 
   /* ---------------- drive service ---------------- */
-  const thumbGate = semaphore(Math.max(1, opts.thumbnailConcurrency ?? 1));
+  const thumbnails = gatedThumbnails(opts.thumbnailConcurrency ?? thumbnailConcurrencyFor(os.availableParallelism()));
   const guard = async <T>(fn: () => Promise<T>, fallback?: DriveErrorCode): Promise<T> => {
     if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
     try {
@@ -692,13 +1110,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       modificationTime: file.mtimeMs > 0 ? new Date(Math.round(file.mtimeMs)) : undefined,
       ...(additionalMetadata && { additionalMetadata }),
       ...(o.overrideDraft && { overrideExistingDraftByOtherClient: true }),
+      ...(o.expectedSha1 && { expectedSha1: o.expectedSha1 }),
     };
   };
 
   const thumbnailsFor = async (file: LocalFile, o: UploadOptions): Promise<Thumbnail[]> => {
     if (!o.thumbnails) return [];
     try {
-      return await thumbGate(() => makeThumbnails(file.abs, o.mediaType));
+      return await thumbnails(file.abs, o.mediaType);
     } catch (e) {
       log('debug', `thumbnail skipped for ${file.abs}: ${e instanceof Error ? e.message : e}`);
       return []; // a broken image still gets backed up, just without a preview
@@ -718,6 +1137,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     // (with its buffers) stayed reachable until the run ended — a live heap growing
     // ~4 MB/min in production. Unlinked here, each upload is collectable when done.
     const local = scopedSignal(o.signal);
+    // The app hashes the bytes it reads ITSELF, apart from the SDK's digest of the
+    // same bytes (PATCHES.md #12): see there why this second hash must stay.
     const hash = createHash('sha1');
     const { stream, close } = fileStream(file.abs, o, hash);
     try {
@@ -733,6 +1154,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
 
   const drive: DriveService = {
     rateLimitedAt: () => last429At,
+    offlineSince: () => httpClient.offlineSince(),
     root: () => guard(async () => toRemote(await sdk.getMyFilesRootFolder())),
     async getNode(uid) {
       return guard(async () => {
@@ -743,27 +1165,29 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         return null;
       });
     },
+    /**
+     * Many nodes at once, read from Drive (30 per request), each as getNode would
+     * return it. Callers check identity on the result (Mirror trash and moves), so the
+     * entity cache is bypassed: it is only marked stale by the event poll, which runs
+     * every 30 s at best. A uid Drive reports as missing maps to null; a uid that came
+     * back neither way is absent from the map (unknown).
+     */
+    async getNodes(uids) {
+      return guard(async () => {
+        const out = new Map<string, RemoteNode | null>();
+        if (!uids.length) return out;
+        await entitiesCache.removeEntities(uids.map((u) => `node-${u}`)).catch(() => {});
+        for await (const n of sdk.iterateNodes(uids)) {
+          if ('missingUid' in n) out.set(n.missingUid, null);
+          else out.set(n.uid, toRemote(n as NodeEntity));
+        }
+        return out;
+      });
+    },
     async *children(folderUid, signal) {
       if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
-      // Child uids page by page, node metadata in batches (served from the entity
-      // cache when fresh) — memory stays bounded by one batch for huge folders.
-      const BATCH = 100;
-      let batch: string[] = [];
-      const flush = async function* () {
-        const uids = batch;
-        batch = [];
-        for await (const n of sdk.iterateNodes(uids, signal)) {
-          if ('missingUid' in n) continue; // removed between listing and loading
-          const r = toRemote(n as NodeEntity);
-          if (!r.trashed) yield r;
-        }
-      };
       try {
-        for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
-          batch.push(uid);
-          if (batch.length >= BATCH) yield* flush();
-        }
-        if (batch.length) yield* flush();
+        yield* listChildren(sdk, folderUid, signal);
       } catch (e) {
         throw mapError(e);
       }
@@ -771,20 +1195,20 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     createFolder: (parentUid, name) =>
       guard(async () => {
         try {
-          return toRemote(await sdk.createFolder(parentUid, name));
+          return { ...toRemote(await sdk.createFolder(parentUid, name)), created: true };
         } catch (e) {
           const m = mapError(e);
           if (m.code !== 'NAME_CONFLICT' || !m.existingUid || m.existingIsDraft) throw m;
           await entitiesCache.removeEntities([`node-${m.existingUid}`]).catch(() => {});
           const ex = toRemote(await sdk.getNode(m.existingUid));
           if (ex.kind !== 'folder' || ex.parentUid !== parentUid || ex.trashed || ex.name !== name) throw m;
-          return ex;
+          return { ...ex, created: false };
         }
       }),
     uploadNew: (parentUid, name, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileUploader(parentUid, name, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     uploadRevision: (nodeUid, file, o) =>
-      guard(() => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o)),
+      guard(() => withSmallUploadFallback(flags, file.size, () => runUpload((meta, signal) => sdk.getFileRevisionUploader(nodeUid, meta, signal) as never, file, o), (m) => noticeOnce('unsupported-feature', m))),
     trash: (uids) =>
       guard(async () => {
         const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];
@@ -830,7 +1254,139 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         }
         return written;
       }),
+    downloadRevision: (revisionUid, write, parentSignal) =>
+      guard(async () => {
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
+        const dl = await sdk.getFileRevisionDownloader(revisionUid, signal);
+        let n = 0;
+        const sink = new WritableStream<Uint8Array>({
+          async write(chunk) {
+            await write(chunk);
+            n += chunk.byteLength;
+          },
+        });
+        await dl.downloadToStream(sink).completion();
+        return n;
+        } finally {
+          scoped.dispose();
+        }
+      }),
+    restoreRevision: (revisionUid) => guard(async () => sdk.restoreRevision(revisionUid)),
+    folderSize: (uid, signal) =>
+      guard(async () => {
+        const r = await sdk.getFolderSize(uid, signal);
+        return { size: r.size, descendants: r.numberOfDescendants };
+      }),
+    deleteNodes: (uids) => guard(async () => nodeResults(sdk.deleteNodes(uids))),
+    restoreNodes: (uids) => guard(async () => nodeResults(sdk.restoreNodes(uids))),
+    moveNodes: (uids, parentUid) => guard(async () => nodeResults(sdk.moveNodes(uids, parentUid))),
+    copyNodes: (items, parentUid) =>
+      guard(async () => {
+        const out: { uid: string; ok: boolean; newUid?: string; error?: string; code?: DriveErrorCode }[] = [];
+        for await (const r of sdk.copyNodes(items.map((x) => (x.name ? { uid: x.uid, name: x.name } : x.uid)), parentUid) as AsyncIterable<{ uid: string; ok: boolean; newUid?: string; error?: unknown }>) {
+          if (r.ok) out.push({ uid: r.uid, ok: true, newUid: r.newUid });
+          else {
+            const m = mapError(r.error);
+            out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+          }
+        }
+        return out;
+      }),
+    readRange: (nodeUid, offset, length, parentSignal) =>
+      guard(async () => {
+        // A child signal per read (PROJECT-TRAPS: the SDK adds an 'abort' listener it
+        // never removes), detached in finally.
+        const scoped = scopedSignal(parentSignal);
+        const signal = scoped.signal;
+        try {
+        // getFileDownloader takes one of the SDK's 5 download slots; it is given back
+        // only when the stream ends or is cancelled. Always cancel in finally.
+        const dl = await sdk.getFileDownloader(nodeUid, signal);
+        let stream: ReturnType<typeof dl.getSeekableStream>;
+        try {
+          stream = dl.getSeekableStream();
+        } catch (e) {
+          // No claimed block sizes (very old revision): read it whole, keep the range.
+          const out = new Uint8Array(length);
+          let pos = 0;
+          let got = 0;
+          const sink = new WritableStream<Uint8Array>({
+            write(chunk) {
+              const from = Math.max(offset - pos, 0);
+              const to = Math.min(chunk.byteLength, offset + length - pos);
+              if (to > from) {
+                out.set(chunk.subarray(from, to), got);
+                got += to - from;
+              }
+              pos += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          void e;
+          return out.subarray(0, got);
+        }
+        const reader = (stream as unknown as { reader?: ReadableStreamDefaultReader }).reader;
+        try {
+          await stream.seek(offset);
+          const parts: Uint8Array[] = [];
+          let got = 0;
+          while (got < length) {
+            const { value, done } = await stream.read(length - got);
+            if (value?.byteLength) {
+              parts.push(value);
+              got += value.byteLength;
+            }
+            if (done) break;
+          }
+          if (parts.length === 1) return parts[0];
+          const out = new Uint8Array(got);
+          let at = 0;
+          for (const p of parts) {
+            out.set(p, at);
+            at += p.byteLength;
+          }
+          return out;
+        } finally {
+          // The stream holds its own reader (locked), so cancel through it.
+          await (reader ? reader.cancel('done') : stream.cancel('done')).catch(() => {});
+        }
+        } finally {
+          scoped.dispose();
+        }
+      }),
+    downloadNode: (nodeUid, write, parentSignal) =>
+      guard(async () => {
+        const scoped = scopedSignal(parentSignal);
+        try {
+          const dl = await sdk.getFileDownloader(nodeUid, scoped.signal);
+          let n = 0;
+          const sink = new WritableStream<Uint8Array>({
+            async write(chunk) {
+              await write(chunk);
+              n += chunk.byteLength;
+            },
+          });
+          await dl.downloadToStream(sink).completion();
+          return n;
+        } finally {
+          scoped.dispose();
+        }
+      }),
   };
+
+  async function nodeResults(it: AsyncIterable<{ uid: string; ok: boolean; error?: unknown }>) {
+    const out: { uid: string; ok: boolean; error?: string; code?: DriveErrorCode }[] = [];
+    for await (const r of it) {
+      if (r.ok) out.push({ uid: r.uid, ok: true });
+      else {
+        const m = mapError(r.error);
+        out.push({ uid: r.uid, ok: false, error: m.message, code: m.code });
+      }
+    }
+    return out;
+  }
 
   return {
     versions: {
@@ -856,6 +1412,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     async logout() {
       loginAbort?.abort();
       stopEvents();
+      feed.reset();
+      myScope = null;
       accountCache = null;
       // Revoke the session server-side (best-effort), then forget it locally.
       try {
@@ -876,11 +1434,15 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       stopEvents();
       await entitiesCache.clear();
     },
-    cacheStats: () => ({ entities: entitiesCache.size, entitiesBytes: entitiesCache.bytes, crypto: cryptoCache.size, keys: cryptoKeyCount(), events: subscription !== null }),
+    cacheStats: () => ({ entities: entitiesCache.size, entitiesBytes: entitiesCache.bytes, crypto: cryptoCache.size, keys: cryptoKeyCount(), events: feed.stats().timers > 0 }),
+    events: feed,
+    drainEvents,
     onFolderChanged: (cb) => void folderChangedCbs.add(cb),
     onSessionLost: (cb) => void lostCbs.add(cb),
     notices: () => [...notices],
     requestStats: () => ({ total: stats.total, byEndpoint: { ...stats.byEndpoint }, byStatus: { ...stats.byStatus } }),
+    sdkMetrics: () => metrics.snapshot(),
+    openCheck,
     async dispose() {
       loginAbort?.abort();
       stopEvents();

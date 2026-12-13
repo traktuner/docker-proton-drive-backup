@@ -1,19 +1,34 @@
 import { backupSets } from './db';
-import { drive, setBackupRunning, writeGate, invalidateFolder } from './drive';
+import { drive, runtime, setBackupRunning, writeGate, invalidateFolder } from './drive';
 import { runSet, specFor } from './engine';
 import { progress } from './progress';
 import { control } from './control';
 import { runs } from './runs';
 import { claimBackupSet, releaseBackupSet } from './backup-lock';
+import { refreshFolderSize } from './folder-size';
 
 /**
  * Runs a backup set. Fire-and-forget — the UI polls status. One set runs at a
  * time (the engine parallelises inside a run); queued sets wait their turn.
  */
-let runChain: Promise<unknown> = Promise.resolve();
-
-const g = globalThis as unknown as { __pdAborts?: Map<string, AbortController> };
+const g = globalThis as unknown as { __pdAborts?: Map<string, AbortController>; __pdRunChain?: { p: Promise<unknown> } };
 const aborts = g.__pdAborts ?? (g.__pdAborts = new Map());
+// On globalThis: Next.js may load this module more than once per process, and
+// backup runs of every set (file modes and Versioned) share this one queue.
+const chain = g.__pdRunChain ?? (g.__pdRunChain = { p: Promise.resolve() });
+
+/** Run fn after every run queued before it (one run at a time, process-wide). */
+export async function enqueueRun<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = chain.p;
+  let release!: () => void;
+  chain.p = new Promise<void>((r) => (release = r));
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
 
 export interface RunRequest {
   /** One-shot confirmation of the sources' current state (emptied / remounted on purpose). */
@@ -23,14 +38,9 @@ export interface RunRequest {
 export async function runBackupSet(id: string, req: RunRequest = {}): Promise<void> {
   // Claim synchronously, before the first await: a queued set is not editable.
   if (!claimBackupSet(id)) return;
-  const prev = runChain;
-  let release!: () => void;
-  runChain = new Promise<void>((r) => (release = r));
-  await prev.catch(() => {});
   try {
-    await doRun(id, req);
+    await enqueueRun(() => doRun(id, req));
   } finally {
-    release();
     releaseBackupSet(id);
   }
 }
@@ -63,7 +73,12 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
 
   try {
     const spec = specFor(set, { confirmSources: req.confirmSources });
-    const result = await runSet(await drive(), spec, {
+    const d = await drive();
+    // What changed on Drive since the last read reaches the cache before the run reads from it.
+    await (await runtime())
+      .drainEvents?.()
+      .catch((e: unknown) => console.warn(`[run ${id}] Drive changes not read: ${e instanceof Error ? e.message : e}`));
+    const result = await runSet(d, spec, {
       log,
       onProgress: (p) => progress.set(id, p),
       shouldCancel: () => control.isCancelled(id),
@@ -95,13 +110,16 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
     aborts.delete(id);
     setBackupRunning(false);
     invalidateFolder(); // the browse cache may predate this run's folders
+    // "On Drive: X" (one request, after the run; failures keep the old value).
+    const folderUid = backupSets.get(id)?.folderUid ?? null;
+    if (folderUid) void drive().then((d) => refreshFolderSize(d, id, folderUid, true)).catch(() => {});
   }
 }
 
 function errorText(e: unknown): string {
   const code = (e as { code?: string })?.code;
   if (code === 'UNAUTHENTICATED') return 'Proton session expired — reconnect to Proton Drive to resume backups. Your backup set is unchanged.';
-  if (code === 'NETWORK') return 'Network error talking to Proton — the run stopped; nothing was deleted. It resumes on the next run.';
+  if (code === 'NETWORK') return 'Network error talking to Proton — the run stopped. What was already done stays done, and nothing more is deleted. It resumes on the next run.';
   if (code === 'RATE_LIMITED') return 'Proton is rate-limiting this account — the run stopped; it resumes on the next run.';
   return e instanceof Error ? e.message.split('\n')[0].slice(0, 300) : String(e);
 }

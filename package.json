@@ -1,6 +1,6 @@
 {
   "name": "proton-drive-backup",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "private": true,
   "license": "MIT",
   "scripts": {
@@ -13,6 +13,7 @@
     "test:watch": "vitest",
     "test:smoke": "test/deployment/smoke.sh",
     "test:upgrade": "test/upgrade/upgrade.sh",
+    "test:oidc": "test/oidc/keycloak.sh",
     "sdk:update": "node scripts/sdk-update.mjs",
     "sdk:check": "node scripts/sdk-check.mjs"
   },
@@ -23,6 +24,7 @@
     "ky": "2.2.0",
     "nanoid": "^6.0.0",
     "next": "^16.2.9",
+    "openid-client": "6.9.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "sharp": "0.35.6",

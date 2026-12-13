@@ -59,6 +59,7 @@ const server = http.createServer(async (req, res) => {
   const token = (req.headers.authorization ?? '').replace('Bearer ', '');
   hits.push({ method: req.method!, url: req.url!, token, body });
   lastHeaders = req.headers;
+  if (req.url!.startsWith('/drive/reset')) return void req.socket.destroy(); // connection reset, no response
   const send = (r: Reply) => setTimeout(() => res.writeHead(r.status, { 'content-type': 'application/json' }).end(r.body ?? `{"Code":${r.status}}`), r.delayMs ?? 0);
   if (req.url === '/auth/v4/refresh') return send({ status: 200, body: '{"Code":1000,"UID":"uid-1","AccessToken":"access-NEW","RefreshToken":"refresh-NEW"}' });
   if (token === 'access-OLD') return send({ status: 401 });
@@ -113,6 +114,17 @@ describe('SDK HTTP path: the request repeated after a token refresh', () => {
     expect(Date.now() - t0).toBeLessThan(1_400);
   });
 
+  it('gives the folder-size request a long timeout (Proton computes it on huge trees)', async () => {
+    replyAfterRefresh = { status: 200, delayMs: 700 };
+    process.env.PDB_FOLDER_SIZE_TIMEOUT_MS = '5000';
+    try {
+      const res = await client.fetchJson({ url: `${base}/drive/volumes/v/folders/f/calculate-descendents-size`, method: 'GET', headers: sdkHeaders(), timeoutMs: 300 });
+      expect(res.status).toBe(200);
+    } finally {
+      delete process.env.PDB_FOLDER_SIZE_TIMEOUT_MS;
+    }
+  });
+
   it('sends a block upload body (FormData) again on the repeat', async () => {
     replyAfterRefresh = { status: 200 };
     const form = new FormData();
@@ -138,5 +150,15 @@ describe('SDK HTTP path: the request repeated after a token refresh', () => {
     await creds.setSessionInfo({ uid: 'uid-1', accessToken: 'access-NEW', refreshToken: 'refresh-NEW' });
     await client.fetchJson({ url: `${base}/drive/h`, method: 'GET', headers: sdkHeaders(), timeoutMs: 30_000 });
     expect(lastHeaders).toMatchObject({ 'x-pm-uid': 'uid-1', authorization: 'Bearer access-NEW', 'x-pm-appversion': 'external-drive-test@1.0.0', 'x-pm-drive-sdk-version': 'js@0.24.0' });
+  });
+});
+
+describe('SDK HTTP path: retries belong to the SDK', () => {
+  it('sends a failed request once: no ky retry (and no request clone) under the SDK retry', async () => {
+    // ky retries network errors of GETs twice by default, and clones every request
+    // body for that, also 4 MiB blocks. The SDK already retries network errors itself.
+    await creds.setSessionInfo({ uid: 'uid-1', accessToken: 'access-NEW', refreshToken: 'refresh-NEW' });
+    await expect(client.fetchJson({ url: `${base}/drive/reset`, method: 'GET', headers: sdkHeaders(), timeoutMs: 30_000 })).rejects.toThrow();
+    expect(calls().filter((c) => c.startsWith('GET /drive/reset'))).toHaveLength(1);
   });
 });

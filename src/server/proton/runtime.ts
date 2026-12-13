@@ -298,6 +298,45 @@ export function cryptoKeyCount(): number {
   return endpoint?.keyCount ?? 0;
 }
 
+/**
+ * Node metadata is loaded in batches of 30 uids per request (the SDK's
+ * BATCH_LOADING_SIZE in nodes/nodesAccess.ts). iterateNodes() batches the uids it
+ * must fetch within ONE call, so a call with a size that is not a multiple of 30
+ * ends in a part-empty request (100 uids = 30+30+30+10 = 4 requests; 90 = 3).
+ * A multiple of 30 also costs one batch of node objects in memory (≈ 300 at most).
+ * test/proton-runtime.test.ts pins the constant against the SDK's.
+ */
+export const SDK_NODE_BATCH = 30;
+export const LISTING_BATCH = 3 * SDK_NODE_BATCH;
+
+/** The slice of the SDK client that listChildren needs (a fake in tests). */
+export interface ListingClient {
+  iterateFolderChildrenNodeUids(folderUid: string, filter: undefined, signal?: AbortSignal): AsyncIterable<string>;
+  iterateNodes(uids: string[], signal?: AbortSignal): AsyncIterable<unknown>;
+}
+
+/**
+ * Child uids page by page, node metadata in batches (served from the entity cache
+ * when fresh): memory stays bounded by one batch for huge folders.
+ */
+export async function* listChildren(sdk: ListingClient, folderUid: string, signal?: AbortSignal): AsyncGenerator<RemoteNode> {
+  let batch: string[] = [];
+  const flush = async function* () {
+    const uids = batch;
+    batch = [];
+    for await (const n of sdk.iterateNodes(uids, signal)) {
+      if (typeof n === 'object' && n !== null && 'missingUid' in n) continue; // removed between listing and loading
+      const r = toRemote(n as NodeEntity);
+      if (!r.trashed) yield r;
+    }
+  };
+  for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
+    batch.push(uid);
+    if (batch.length >= LISTING_BATCH) yield* flush();
+  }
+  if (batch.length) yield* flush();
+}
+
 /** For test/crypto-keystore.test.ts: drives the real endpoint the SDK uses. */
 export { CryptoProxy };
 /** For the build-patch test (PATCHES.md #10): the classes the patched peak check uses. */
@@ -1028,25 +1067,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     },
     async *children(folderUid, signal) {
       if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
-      // Child uids page by page, node metadata in batches (served from the entity
-      // cache when fresh) — memory stays bounded by one batch for huge folders.
-      const BATCH = 100;
-      let batch: string[] = [];
-      const flush = async function* () {
-        const uids = batch;
-        batch = [];
-        for await (const n of sdk.iterateNodes(uids, signal)) {
-          if ('missingUid' in n) continue; // removed between listing and loading
-          const r = toRemote(n as NodeEntity);
-          if (!r.trashed) yield r;
-        }
-      };
       try {
-        for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
-          batch.push(uid);
-          if (batch.length >= BATCH) yield* flush();
-        }
-        if (batch.length) yield* flush();
+        yield* listChildren(sdk, folderUid, signal);
       } catch (e) {
         throw mapError(e);
       }

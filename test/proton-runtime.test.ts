@@ -22,6 +22,9 @@ let scopedSignal: (p?: AbortSignal) => { signal: AbortSignal; dispose(): void };
 let fileStream: (abs: string, o: object, h: import('node:crypto').Hash) => { stream: ReadableStream<Uint8Array>; close(): void };
 let DiagnosticBaseForTests: new (client: unknown, options: unknown) => { verifyContentPeak(node: unknown): AsyncGenerator<{ type: string }> };
 let SeekableStreamForTests: new (source: object) => ReadableStream<Uint8Array>;
+let listChildren: (sdk: unknown, folderUid: string, signal?: AbortSignal) => AsyncGenerator<{ uid: string; name: string | null }>;
+let LISTING_BATCH: number;
+let SDK_NODE_BATCH: number;
 let UploadDigestsForTests: new () => { digestSha1: unknown; update(d: Uint8Array): void; digests(): { sha1: string } };
 let LruCache: new <T>(max: number) => {
   setEntity(k: string, v: T, tags?: string[]): Promise<void>;
@@ -34,7 +37,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -217,6 +220,41 @@ describe('build patches', () => {
     expect(inUse).toBe(0);
     expect(most).toBe(1);
     expect(findings).toEqual(['content_download_error', 'content_download_error', 'content_download_error']); // the 3 old revisions
+  });
+});
+
+describe('folder listing batches (F10)', () => {
+  const sdkBatch = () => {
+    const src = fs.readFileSync(path.join(ROOT, 'node_modules/@protontech/drive-sdk/dist/internal/nodes/nodesAccess.js'), 'utf8');
+    return Number(/const BATCH_LOADING_SIZE = (\d+);/.exec(src)?.[1]);
+  };
+
+  it("the app's batch is a multiple of the SDK's own node batch (re-check when the SDK changes it)", () => {
+    expect(SDK_NODE_BATCH).toBe(sdkBatch());
+    expect(LISTING_BATCH % sdkBatch()).toBe(0);
+    expect(LISTING_BATCH).toBeGreaterThanOrEqual(sdkBatch());
+  });
+
+  it('asks for node metadata in batches that the SDK splits without a part-empty request', async () => {
+    const calls: number[] = [];
+    const total = 2 * LISTING_BATCH + 20;
+    const sdk = {
+      async *iterateFolderChildrenNodeUids() {
+        for (let i = 0; i < total; i++) yield `v~n${i}`;
+      },
+      async *iterateNodes(uids: string[]) {
+        calls.push(uids.length);
+        for (const uid of uids) yield uid.endsWith('7') ? { missingUid: uid } : { uid, parentUid: 'v~p', type: 'file', name: { ok: true, value: uid }, trashTime: undefined, activeRevision: undefined };
+      },
+    };
+    const seen: string[] = [];
+    for await (const n of listChildren(sdk, 'v~p')) seen.push(n.uid);
+    expect(calls).toEqual([LISTING_BATCH, LISTING_BATCH, 20]);
+    expect(calls.slice(0, -1).every((n) => n % sdkBatch() === 0)).toBe(true);
+    // 100 uids would have cost 30+30+30+10 = 4 SDK requests; the app's batch costs LISTING_BATCH / 30 = 3
+    expect(Math.ceil(LISTING_BATCH / sdkBatch())).toBe(LISTING_BATCH / sdkBatch());
+    expect(seen).toHaveLength(total - Math.ceil(total / 10)); // the uids ending in 7 were removed meanwhile and are skipped
+    expect(new Set(seen).size).toBe(seen.length);
   });
 });
 

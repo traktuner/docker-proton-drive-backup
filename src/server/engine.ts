@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fsp } from 'node:fs';
-import { walkSourceStream, relToLocalRoot, sourceMark, LOCAL_ROOT } from './local';
+import { walkSourceStream, relToLocalRoot, sourceMark, LOCAL_ROOT, type StatModeInfo } from './local';
 import { catalog, diffFile, type CatalogEntry, type CatalogFile } from './catalog';
 import { backupSets, tx, type BackupSet, type SourceMark } from './db';
 import { normalizeProtonPath } from '../lib/proton-path';
@@ -1546,7 +1546,16 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
   // 4. Walk + diff. Mirror finds local removals per folder (no per-file writes).
   const removed = spec.mode === 'mirror' ? new RemovedCollector(spec.setId, !!spec.includeHidden) : null;
   let dirsWalked = 0;
-  ctx.info = () => ({ filesChecked: scanned, foldersWalked: dirsWalked, emptyFoldersQueued: pendingDirs.length, emptyFoldersCreated: emptyDirsMade });
+  // How the scan reads file metadata (local.ts: serial on a disk, parallel on a share;
+  // re-probed during the walk): in /api/diagnostics, and a log line on every change.
+  let statMode: StatModeInfo | null = null;
+  ctx.info = () => ({
+    filesChecked: scanned,
+    foldersWalked: dirsWalked,
+    emptyFoldersQueued: pendingDirs.length,
+    emptyFoldersCreated: emptyDirsMade,
+    ...(statMode && { statParallel: statMode.parallel ? 1 : 0, statSwitches: statMode.switches, statProbeUs: statMode.probeUs }),
+  });
   // Empty folders are created in their own background lane while the scan and the
   // uploads go on: thousands of them (a photo library's internals) take a while at
   // ~0.5 s per request, and nothing else depends on them. The scan only waits when
@@ -1618,6 +1627,10 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
     const relBase = relBaseFor(spec.subfolder, abs);
     for await (const file of walkSourceStream(abs, relBase, {
       includeHidden: spec.includeHidden,
+      onStatMode: (m) => {
+        if (m.parallel !== (statMode?.parallel ?? false)) log(`  Scan: file metadata read ${m.parallel ? 'in parallel (slow source, ' + m.probeUs + ' µs per stat)' : 'one by one (fast source, ' + m.probeUs + ' µs per stat)'}`);
+        statMode = m;
+      },
       onSkip: (rel, reason) => {
         removed?.unreadable(rel);
         noteFailed(rel, reason);

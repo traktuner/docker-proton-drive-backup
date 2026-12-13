@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -337,5 +337,80 @@ describe('walkSourceStream — parallel stat mode (network mounts)', () => {
       delete process.env.PDB_SCAN_FORCE_PARALLEL;
     }
     expect(sync.filter((l) => l.startsWith('F')).length).toBe(210);
+  });
+});
+
+describe('walkSourceStream — stat strategy is re-probed during the walk (network mounts)', () => {
+  // 20 folders of exactly 100 files, probe window 10 files, a window every 100 files:
+  // windows start at file 0, 100, 200 … in either mode (the folders end on every
+  // multiple of 100), so the artificial latency below lands on known windows.
+  const FOLDERS = 20;
+  const PER = 100;
+  let root = '';
+  const tuning = { probeWindow: 10, probeEvery: 100 };
+
+  beforeAll(async () => {
+    const fsn = await import('node:fs');
+    const pth = await import('node:path');
+    root = pth.join(ROOT, 'reprobe');
+    for (let d = 0; d < FOLDERS; d++) {
+      fsn.mkdirSync(pth.join(root, `d${String(d).padStart(2, '0')}`), { recursive: true });
+      for (let i = 0; i < PER; i++) fsn.writeFileSync(pth.join(root, `d${String(d).padStart(2, '0')}`, `f${i}`), 'x'.repeat(i + d));
+    }
+  });
+
+  /** Walk the tree; the mode the scanner reported after each probe window, and all events. */
+  const scan = async (stat: import('@/server/local').StatTuning) => {
+    const reports: import('@/server/local').StatModeInfo[] = [];
+    const events: string[] = [];
+    for await (const f of walkSourceStream(root, 'R', { stat: { ...tuning, ...stat }, onStatMode: (m) => reports.push(m), onDir: (r, sub) => events.push(`D ${r} ${sub?.join(',')}`) })) {
+      events.push(`F ${f.rel} ${f.size}`);
+    }
+    return { reports, events, windows: reports.slice(0, -1).map((r) => r.parallel) }; // the last report is the end-of-walk summary
+  };
+  const T = true;
+  const F = false;
+
+  it('a share that slows down mid-walk switches to parallel stats, and back after two fast windows', async () => {
+    // fast until file 150, 1 ms per stat until file 950, fast again
+    const r = await scan({ delayUs: [[0, 0], [150, 1000], [950, 0]] });
+    expect(r.windows).toEqual([F, F, T, T, T, T, T, T, T, T, T, F, F, F, F, F, F, F, F, F]);
+    const last = r.reports[r.reports.length - 1];
+    expect(last).toMatchObject({ parallel: false, switches: 2, windows: 20, files: FOLDERS * PER });
+    expect(last.probeUs).toBeLessThan(75);
+  });
+
+  it('one fast window in a slow stretch does not switch back (no flip-flop)', async () => {
+    // slow from file 150; fast only for files 1000-1099 (one window); slow again
+    const r = await scan({ delayUs: [[150, 1000], [1000, 0], [1100, 1000]] });
+    expect(r.windows).toEqual([F, F, ...Array(18).fill(T)]);
+    expect(r.reports[r.reports.length - 1]).toMatchObject({ parallel: true, switches: 1 });
+  });
+
+  it('a share that is slow from the first file starts parallel and stays there', async () => {
+    const r = await scan({ delayUs: [[0, 1000]] });
+    expect(r.windows).toEqual(Array(20).fill(T));
+    expect(r.reports[r.reports.length - 1].switches).toBe(1); // the first window decided: serial -> parallel
+  });
+
+  it('a local disk stays serial in every window', async () => {
+    const r = await scan({});
+    expect(r.windows).toEqual(Array(20).fill(F));
+    expect(r.reports[r.reports.length - 1]).toMatchObject({ parallel: false, switches: 0 });
+  });
+
+  it('gives exactly the same files, sizes and folder events in serial, parallel and the switching mode', async () => {
+    const serial = await scan({ mode: 'serial' });
+    const parallel = await scan({ mode: 'parallel' });
+    const switching = await scan({ delayUs: [[0, 0], [150, 1000], [950, 0]] });
+    expect(serial.reports[serial.reports.length - 1]).toMatchObject({ parallel: false, windows: 0 });
+    expect(parallel.reports[parallel.reports.length - 1]).toMatchObject({ parallel: true, windows: 0 });
+    const files = (e: string[]) => e.filter((l) => l.startsWith('F')).sort();
+    expect(files(serial.events)).toHaveLength(FOLDERS * PER);
+    expect(files(parallel.events)).toEqual(files(serial.events));
+    expect(files(switching.events)).toEqual(files(serial.events));
+    // folder events and the order of folders/files are the same too
+    expect(parallel.events.filter((l) => l.startsWith('D'))).toEqual(serial.events.filter((l) => l.startsWith('D')));
+    expect(switching.events.filter((l) => l.startsWith('D'))).toEqual(serial.events.filter((l) => l.startsWith('D')));
   });
 });

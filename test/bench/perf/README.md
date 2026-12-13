@@ -8,12 +8,11 @@ they create. Run with Node 26. Scripts that use the SDK bundle need
 | Script | What it measures |
 |---|---|
 | `digest.mjs [checkout]` | SDK upload digest: pure-JS SHA-1 against `node:crypto` (patch 12) |
-| `upload-pipeline.mjs <checkout>` | Emulated SDK per-block pipeline (read, SHA-1, encrypt, sign, verify), without and with patches 12 and 13 |
+| `upload-pipeline.mjs <checkout>` | Emulated SDK per-block pipeline (read, SHA-1, encrypt, sign, verify), with the old pure-JS SDK hash, with patch 12, and (for comparison only, NOT adopted: it would drop the app's independent hash, see PATCHES.md #12) without the app's own hash |
 | `listing-requests.mjs [checkout]` | Metadata requests per folder listing with the old batch of 100 and the new 90 |
 | `thumbnails.mjs <checkout> [images]` | Time, CPU and RSS of thumbnail generation for 1 to 6 decodes at once |
 | `block-parallelism.mjs <checkout>` | Blocks of one file in flight for each `PDB_SDK_BUFFERED_BLOCKS` |
 | `scan-reprobe.mjs` | A walk from a fast mount into a slow one, with and without re-probing |
-| `catalog-node-index.mjs [rows]` | `markNodeChanged` lookup: query plan, time, index size and write cost |
 
 ## Live check of the digest patches (real Proton Drive, TEST account only)
 

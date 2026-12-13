@@ -81,21 +81,14 @@ export class UploadDigests {
     }
 }`,
   },
-  // Patch 13 (PATCHES.md): the app needs the SHA-1 of every uploaded file for its
-  // catalog and used to hash the same bytes a second time. The SDK already computes
-  // it (digests, patch 12); hand it to the app through an optional callback in the
-  // upload metadata, at the two places where the SDK has the final digest (stream
-  // upload and the one-request small-file upload). Verification is unchanged:
-  // expectedSha1 is still compared by the SDK, the callback only reports the value.
+  // Patch 12, second place: "Check on Drive" (full content check) hashes every
+  // downloaded byte with the same pure-JS SHA-1. The stream only calls
+  // create().update(chunk) and .digest().toHex(); a node:crypto Hash does the same
+  // (its Buffer result has toHex(); lowercase hex, same value).
   {
-    file: /drive-sdk[\\/]dist[\\/]internal[\\/]upload[\\/]streamUploader\.js$/,
-    from: 'const digests = this.digests.digests();',
-    to: 'const digests = this.digests.digests();\n        /* PDB patch 13 */ this.metadata.pdbOnDigests?.(digests);',
-  },
-  {
-    file: /drive-sdk[\\/]dist[\\/]internal[\\/]upload[\\/]smallFileUploader\.js$/,
-    from: 'const contentSha1 = digests.digests().sha1;',
-    to: 'const contentSha1 = digests.digests().sha1;\n        /* PDB patch 13 */ this.metadata.pdbOnDigests?.({ sha1: contentSha1 });',
+    file: /drive-sdk[\\/]dist[\\/]diagnostic[\\/]integrityVerificationStream\.js$/,
+    from: "import { sha1 } from '@noble/hashes/legacy.js';",
+    to: "import { createHash as pdbCreateHash } from 'node:crypto';\nconst sha1 = { create: () => pdbCreateHash('sha1') };",
   },
 ];
 const applied = new Set();
@@ -103,15 +96,12 @@ const sdkPatches = {
   name: 'sdk-patches',
   setup(b) {
     b.onLoad({ filter: /drive-sdk[\\/]dist[\\/].*\.js$/ }, (args) => {
-      const patches = SDK_PATCHES.filter((p) => p.file.test(args.path));
-      if (patches.length === 0) return undefined;
-      let src = fs.readFileSync(args.path, 'utf8');
-      for (const patch of patches) {
-        if (!src.includes(patch.from)) throw new Error(`SDK patch no longer applies to ${args.path}: "${patch.from}" not found`);
-        applied.add(patch.from);
-        src = src.replace(patch.from, () => patch.to);
-      }
-      return { contents: src, loader: 'js' };
+      const patch = SDK_PATCHES.find((p) => p.file.test(args.path));
+      if (!patch) return undefined;
+      const src = fs.readFileSync(args.path, 'utf8');
+      if (!src.includes(patch.from)) throw new Error(`SDK patch no longer applies to ${args.path}: "${patch.from}" not found`);
+      applied.add(patch.from);
+      return { contents: src.replace(patch.from, patch.to), loader: 'js' };
     });
   },
 };

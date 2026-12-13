@@ -40,11 +40,12 @@ async function run(label, k, blocks, opts) {
   console.log(`${label.padEnd(52)} ${String(k).padStart(2)} file(s): ${(mb / wall).toFixed(0).padStart(4)} MB/s = ${((mb * 8) / wall).toFixed(0).padStart(4)} Mbit/s   cpu ${(((c.user + c.system) / 1e6) / wall).toFixed(2)} cores, ${(((c.user + c.system) / 1e3) / (k * blocks)).toFixed(0)} cpu-ms/block`);
 }
 console.log('UV_THREADPOOL_SIZE=' + (process.env.UV_THREADPOOL_SIZE ?? 'default(4)'));
-// F1 (patch 12): the SDK's digest goes from pure-JS to node:crypto; "no app hash" is
-// the variant where the app reuses the SDK's digest instead of hashing a second time.
+// F1 (patch 12): the SDK's digest goes from pure-JS to node:crypto. "No second (app) hash"
+// is for comparison only and NOT adopted: the app's own hash is an independent integrity
+// witness (PATCHES.md #12).
 await run('before: noble SHA-1 in the SDK, app hash', 1, 24);
 await run('before: noble SHA-1 in the SDK, app hash', 5, 8);
 await run('patch 12: node SHA-1 in the SDK, app hash', 1, 24, { nobleSha: false });
 await run('patch 12: node SHA-1 in the SDK, app hash', 5, 8, { nobleSha: false });
-await run('patch 12 and no second (app) hash', 1, 24, { nobleSha: false, appSha: false });
-await run('patch 12 and no second (app) hash', 5, 8, { nobleSha: false, appSha: false });
+await run('(not adopted) no second app hash', 1, 24, { nobleSha: false, appSha: false });
+await run('(not adopted) no second app hash', 5, 8, { nobleSha: false, appSha: false });

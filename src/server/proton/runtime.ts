@@ -214,7 +214,7 @@ const READ_CHUNK = 1 << 20; // 1 MiB; the SDK encrypts in 4 MiB blocks
  * on it (SDK 0.23 kept it after an upload stopped early), cancel() rejects and the
  * file stayed open.
  */
-export function fileStream(abs: string, opts: UploadOptions, hash?: Hash): { stream: ReadableStream<Uint8Array>; close(): void } {
+export function fileStream(abs: string, opts: UploadOptions, hash: Hash): { stream: ReadableStream<Uint8Array>; close(): void } {
   const rs = fs.createReadStream(abs, { highWaterMark: READ_CHUNK });
   const it = rs[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
   let read = 0;
@@ -228,7 +228,7 @@ export function fileStream(abs: string, opts: UploadOptions, hash?: Hash): { str
         }
         if (opts.throttle) await opts.throttle(value.length);
         read += value.length;
-        hash?.update(value);
+        hash.update(value);
         opts.onProgress?.(read);
         ctrl.enqueue(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
       },
@@ -239,17 +239,6 @@ export function fileStream(abs: string, opts: UploadOptions, hash?: Hash): { str
     { highWaterMark: 0 }, // pull-driven: nothing is read ahead of what the SDK asks for
   );
   return { stream, close: () => void rs.destroy() };
-}
-
-/**
- * The SHA-1 to record for a finished upload: what the SDK reported for the bytes it
- * sent (patch 13). Nothing else is recorded: if the SDK did not report one (an
- * upload path the patch does not cover), the upload fails with a permanent error —
- * not a guessed value, and not 'UNKNOWN', which the engine would retry as a new revision.
- */
-export function uploadedSha1(reported: string | undefined): string {
-  if (!reported) throw new DriveError('INTERNAL', 'The SDK finished an upload without reporting its content digest (SDK patch 13 does not cover this upload path)');
-  return reported;
 }
 
 /**
@@ -356,8 +345,8 @@ export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-s
 export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
 /** For the build-patch test (PATCHES.md #12): the SDK's upload digest class. */
 export { UploadDigests as UploadDigestsForTests } from '@protontech/drive-sdk/dist/internal/upload/digests';
+export { IntegrityVerificationStream as IntegrityStreamForTests } from '@protontech/drive-sdk/dist/diagnostic/integrityVerificationStream';
 export { StreamUploader as StreamUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/streamUploader';
-export { SmallFileUploader as SmallFileUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/smallFileUploader';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;
@@ -1066,11 +1055,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     file: LocalFile,
     o: UploadOptions,
   ): Promise<UploadResult> => {
-    // The file is hashed ONCE, by the SDK (patches 12 and 13): it reports the digest
-    // of the bytes it was given when it commits. The same bytes were hashed here a
-    // second time before. expectedSha1 is still verified by the SDK, as before.
-    let sdkSha1: string | undefined;
-    const meta = { ...(await metadataFor(file, o)), pdbOnDigests: (d: { sha1: string }) => void (sdkSha1 = d.sha1) };
+    const meta = await metadataFor(file, o);
     const thumbs = await thumbnailsFor(file, o);
     // One short-lived signal per upload, linked to the run's signal only while the
     // upload runs. The SDK's FileUploader adds an 'abort' listener to the signal it
@@ -1078,13 +1063,15 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     // (with its buffers) stayed reachable until the run ended — a live heap growing
     // ~4 MB/min in production. Unlinked here, each upload is collectable when done.
     const local = scopedSignal(o.signal);
-    const { stream, close } = fileStream(file.abs, o);
+    // The app hashes the bytes it reads ITSELF, apart from the SDK's digest of the
+    // same bytes (PATCHES.md #12): see there why this second hash must stay.
+    const hash = createHash('sha1');
+    const { stream, close } = fileStream(file.abs, o, hash);
     try {
       const uploader = await getUploader(meta, local.signal);
       const ctrl = await uploader.uploadFromStream(stream, thumbs);
       const done = await ctrl.completion();
-      const sha1 = uploadedSha1(sdkSha1);
-      return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1 };
+      return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1: hash.digest('hex') };
     } finally {
       local.dispose();
       close(); // also when the SDK stopped early and still holds a reader

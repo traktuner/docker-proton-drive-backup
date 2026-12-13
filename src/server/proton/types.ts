@@ -51,8 +51,6 @@ export type DriveErrorCode =
   | 'INVALID_NAME'
   | 'CANCELLED'
   | 'SERVER'
-  /** A broken assumption inside the app/SDK boundary (e.g. an SDK patch that no longer covers a path). Never retried. */
-  | 'INTERNAL'
   | 'UNKNOWN';
 
 export class DriveError extends Error {
@@ -103,7 +101,7 @@ export interface UploadOptions {
 export interface UploadResult {
   nodeUid: string;
   revisionUid: string;
-  /** SHA-1 of exactly the bytes the SDK uploaded (the digest it committed; the app does not hash the file a second time). */
+  /** SHA-1 of exactly the bytes that were uploaded (computed in the same read). */
   sha1: string;
 }
 

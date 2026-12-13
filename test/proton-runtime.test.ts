@@ -27,9 +27,7 @@ let LISTING_BATCH: number;
 let thumbnailConcurrencyFor: (cores: number) => number;
 let gatedThumbnails: (n: number, make: (abs: string, mediaType: string) => Promise<unknown[]>) => (abs: string, mediaType: string) => Promise<unknown[]>;
 let THUMBNAIL_CAP: number;
-let uploadedSha1: (reported: string | undefined) => string;
-let StreamUploaderForTests: new (...a: unknown[]) => { start(stream: ReadableStream<Uint8Array>, thumbnails: unknown[], onProgress?: (n: number) => void): Promise<unknown> };
-let SmallFileUploaderForTests: { prototype: { readStreamContent(this: unknown, stream: ReadableStream<Uint8Array>): Promise<{ sha1: string; data: Uint8Array }> } };
+let IntegrityStreamForTests: new () => WritableStream<Uint8Array> & { sha1Hash: unknown; computedSha1: string | undefined; computedSizeInBytes: number | undefined };
 let SDK_NODE_BATCH: number;
 let UploadDigestsForTests: new () => { digestSha1: unknown; update(d: Uint8Array): void; digests(): { sha1: string } };
 let LruCache: new <T>(max: number) => {
@@ -43,7 +41,7 @@ let LruCache: new <T>(max: number) => {
 
 beforeAll(async () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build-proton.mjs')], { cwd: ROOT, stdio: 'pipe' });
-  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH, thumbnailConcurrencyFor, gatedThumbnails, THUMBNAIL_CAP, uploadedSha1, StreamUploaderForTests, SmallFileUploaderForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
+  ({ createRuntime, LruCache, mapError, scopedSignal, fileStream, DiagnosticBaseForTests, SeekableStreamForTests, UploadDigestsForTests, listChildren, LISTING_BATCH, SDK_NODE_BATCH, thumbnailConcurrencyFor, gatedThumbnails, THUMBNAIL_CAP, IntegrityStreamForTests } = await import(pathToFileURL(path.join(ROOT, 'dist-proton/runtime.mjs')).href));
 }, 120_000);
 
 describe('SDK runtime bundle', () => {
@@ -172,86 +170,33 @@ describe('build patches', () => {
       expect(patched(blocks)).toBe(want);
     });
 
+    it("Check on Drive's integrity stream (full content check) hashes with node:crypto and gives the same SHA-1 and size", async () => {
+      const BLOCK = 4 << 20;
+      const data = new Uint8Array(randomBytes(2 * BLOCK + 4321));
+      const run = async (parts: Uint8Array[]) => {
+        const s = new IntegrityStreamForTests();
+        expect(s.sha1Hash).toBeInstanceOf(Hash); // fails without the patch (noble's _SHA1)
+        const w = s.getWriter();
+        for (const p of parts) await w.write(p);
+        await w.close();
+        return { sha1: s.computedSha1, size: s.computedSizeInBytes };
+      };
+      const want = reference([data]);
+      expect(await run([data])).toEqual({ sha1: want, size: data.length });
+      for (const cut of [1, 63, 64, 65, BLOCK - 1, BLOCK, BLOCK + 1, data.length - 1]) {
+        expect(await run([data.subarray(0, cut), data.subarray(cut)])).toEqual({ sha1: want, size: data.length });
+      }
+      expect(await run([])).toEqual({ sha1: 'da39a3ee5e6b4b0d3255bfef95601890afd80709', size: 0 });
+      // aborted stream: no digest (unchanged behaviour)
+      const aborted = new IntegrityStreamForTests();
+      await aborted.getWriter().abort();
+      expect(aborted.computedSha1).toBeUndefined();
+    });
+
     it('accepts a plain Uint8Array view with an offset (the SDK passes slices of a larger buffer)', () => {
       const big = new Uint8Array(randomBytes(100_000));
       const view = new Uint8Array(big.buffer, 1000, 5000);
       expect(patched([view])).toBe(reference([big.slice(1000, 6000)]));
-    });
-  });
-
-  describe('patch 13: the SDK reports the digest of what it uploaded (the app hashes once)', () => {
-    const BLOCK = 4 << 20;
-    const noop = () => undefined;
-    const makeStreamUploader = (metadata: Record<string, unknown>) => {
-      const committed: { digests: { sha1: string } }[] = [];
-      const apiService = {
-        requestBlockUpload: async (_a: unknown, _b: unknown, blocks: { contentBlocks: { index: number }[] }) => ({
-          blockTokens: blocks.contentBlocks.map((b) => ({ index: b.index, bareUrl: `u/${b.index}`, token: `t/${b.index}` })),
-          thumbnailTokens: [],
-        }),
-        uploadBlock: (_u: string, _t: string, data: Uint8Array, onProgress: (n: number) => void) => onProgress(data.length),
-      };
-      const cryptoService = {
-        encryptThumbnail: async () => undefined,
-        encryptBlock: async (verify: (b: Uint8Array) => Promise<void>, _k: unknown, block: Uint8Array, index: number) => {
-          await verify(block);
-          return { index, encryptedData: block, armoredSignature: 's', verificationToken: 'v', originalSize: block.length, encryptedSize: block.length + 100, hashPromise: Promise.resolve('h') };
-        },
-      };
-      const uploadManager = { commitDraft: async (_d: unknown, _m: unknown, attrs: { digests: { sha1: string } }) => void committed.push(attrs) };
-      const telemetry = { getLoggerForRevision: () => ({ debug: noop, info: noop, warn: noop, error: noop }), logBlockVerificationError: noop, uploadFailed: noop, uploadFinished: noop };
-      const draft = { nodeRevisionUid: 'v~n~r', nodeUid: 'v~n', nodeKeys: { signingKeys: { addressId: 'a' } } };
-      const controller = { waitWhilePaused: async () => undefined };
-      const uploader = new StreamUploaderForTests(telemetry, apiService, cryptoService, uploadManager, { verifyBlock: async () => undefined }, draft, metadata, async () => undefined, controller, new AbortController());
-      return { uploader, committed };
-    };
-    const streamOf = (data: Uint8Array, piece = 1 << 20) =>
-      new ReadableStream<Uint8Array>({
-        start(c) {
-          for (let o = 0; o < data.length; o += piece) c.enqueue(data.subarray(o, o + piece));
-          c.close();
-        },
-      });
-
-    it('a streamed upload reports exactly the SHA-1 it commits, equal to the SHA-1 of the file', async () => {
-      const data = new Uint8Array(randomBytes(2 * BLOCK + 777));
-      const reported: string[] = [];
-      const { uploader, committed } = makeStreamUploader({ expectedSize: data.length, pdbOnDigests: (d: { sha1: string }) => reported.push(d.sha1) });
-      await uploader.start(streamOf(data), []);
-      const want = createHash('sha1').update(data).digest('hex');
-      expect(reported).toEqual([want]);
-      expect(committed.map((c) => c.digests.sha1)).toEqual([want]);
-    });
-
-    it('expectedSha1 is still verified by the SDK: a wrong pin fails the upload with an integrity error', async () => {
-      const data = new Uint8Array(randomBytes(BLOCK + 5));
-      const good = createHash('sha1').update(data).digest('hex');
-      const ok = makeStreamUploader({ expectedSize: data.length, expectedSha1: good });
-      await expect(ok.uploader.start(streamOf(data), [])).resolves.toBeDefined();
-      const bad = makeStreamUploader({ expectedSize: data.length, expectedSha1: 'f'.repeat(40) });
-      await expect(bad.uploader.start(streamOf(data), [])).rejects.toThrow(/does not match the original/);
-      expect(bad.committed).toHaveLength(0);
-    });
-
-    it('the one-request small-file path reports the digest too', async () => {
-      const data = new Uint8Array(randomBytes(50_000));
-      const reported: string[] = [];
-      const self = { abortController: new AbortController(), metadata: { expectedSize: data.length, pdbOnDigests: (d: { sha1: string }) => reported.push(d.sha1) } };
-      const content = await SmallFileUploaderForTests.prototype.readStreamContent.call(self, streamOf(data, 7000));
-      expect(reported).toEqual([createHash('sha1').update(data).digest('hex')]);
-      expect(content.sha1).toBe(reported[0]);
-    });
-
-    it('uploadedSha1: the SDK value, nothing else; no value is a permanent error (not retried as a new revision)', () => {
-      expect(uploadedSha1('aa')).toBe('aa');
-      for (const none of [undefined, '']) {
-        expect(() => uploadedSha1(none)).toThrow(/without reporting/);
-        try {
-          uploadedSha1(none);
-        } catch (e) {
-          expect(mapError(e).code).toBe('INTERNAL');
-        }
-      }
     });
   });
 

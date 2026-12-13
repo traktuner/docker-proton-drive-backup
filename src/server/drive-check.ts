@@ -888,7 +888,14 @@ async function ancestorsLive(ctx: Ctx, f: Folder, claims: number): Promise<boole
   const db = getDb();
   const job = ctx.l.job;
   const signal = ctx.l.ctrl.signal;
+  // From the set's folder down: a folder is looked up again only in a parent that was checked first
+  // (a parent replaced too starts over, and this folder with it).
+  const rels: string[] = [];
   for (let rel = parentRel(f.rel); ; rel = parentRel(rel)) {
+    rels.unshift(rel);
+    if (rel === '') break;
+  }
+  for (const rel of rels) {
     const row = db.prepare('SELECT node_uid FROM drive_check_folders WHERE set_id = ? AND rel = ?').get(job.setId, rel) as { node_uid: string } | undefined;
     if (!row) {
       // An ancestor's rows were dropped meanwhile: this row is an orphan and goes too.
@@ -926,8 +933,8 @@ async function ancestorsLive(ctx: Ctx, f: Folder, claims: number): Promise<boole
       }
       ctx.valid.set(key, claims);
     }
-    if (rel === '') return true;
   }
+  return true;
 }
 
 const sortKey = (c: CheckNode) => (c.name != null ? `0${c.name}` : `1${c.uid}`);
@@ -1013,7 +1020,8 @@ function free(ctx: Ctx) {
  */
 async function retry<T>(ctx: Ctx, fn: () => Promise<T>): Promise<T> {
   for (let i = 1; ; i++) {
-    await gate(ctx);
+    do await gate(ctx);
+    while (anyBackupSetBusy()); // a run claimed between the gate and here: wait for it too
     try {
       return await fn();
     } catch (e) {
@@ -1055,7 +1063,9 @@ function checkSet(ctx: Ctx) {
   if (cur.targetSubfolder !== ctx.set.sub || cur.folderUid !== ctx.set.folderUid) throw new SetChanged();
 }
 
-async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
+/** `relocatedAt`: the claim count of the look-up that found this folder's node (set only right after that look-up). */
+async function folder(ctx: Ctx, f: Folder, relocatedAt: number | null = null): Promise<void> {
+  const relocated = relocatedAt != null;
   const { l, s } = ctx;
   const job = l.job;
   const db = getDb();
@@ -1098,12 +1108,13 @@ async function folder(ctx: Ctx, f: Folder, relocated = false): Promise<void> {
       // Trashed or moved by a run since the parent listed it. An ancestor may have been replaced
       // too: then that one starts over (and this row with it). Else look for the folder under its name again.
       const at = claimCount(related);
+      if (relocated && at !== relocatedAt) return; // a run since the look-up: look it up again (the row is picked up again)
       if (!relocated && (job.resumed || at !== ctx.startClaims) && !(await ancestorsLive(ctx, f, at))) return;
       const uid = relocated ? null : await relocate(ctx, f.rel, f.node_uid, at);
       if (uid && !ctx.gone()) {
         // Another folder now: everything below it and its checkpoint start over (unless another walk did it already).
         if (!restartRow(ctx, f.rel, f.node_uid, uid, false, f)) return;
-        return folder(ctx, { ...f, node_uid: uid, state: 'pending', after: null }, true);
+        return folder(ctx, { ...f, node_uid: uid, state: 'pending', after: null }, at);
       }
       // A run that started during these reads may have changed the folder or its parents: decide after it (the row is picked up again).
       if (claimCount(related) !== at) return;

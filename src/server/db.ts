@@ -261,6 +261,25 @@ function ensureIndexes(db: DatabaseSync) {
   )`);
   // The folders still to do, without reading past the done ones on a huge set.
   db.exec(`CREATE INDEX IF NOT EXISTS drive_check_open ON drive_check_folders (set_id, rel) WHERE state != 'done'`);
+  // gen: bumped when a change on Drive sends the row back (a walk in flight then loses it);
+  // found: the row's own findings (JSON); parts: its "· part N" folders (JSON uids).
+  const cols = new Set((db.prepare('PRAGMA table_info(drive_check_folders)').all() as { name: string }[]).map((c) => c.name));
+  if (!cols.has('gen')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN gen INTEGER NOT NULL DEFAULT 0');
+  if (!cols.has('found')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN found TEXT');
+  if (!cols.has('parts')) db.exec('ALTER TABLE drive_check_folders ADD COLUMN parts TEXT');
+  // Every node a check listed: which folder row listed it (parent) and which row it is
+  // (holds: a folder or one of its parts), whether it is checked (done) and its findings.
+  // Drive's change feed names nodes by uid; this maps them back to the folders to walk again.
+  db.exec(`CREATE TABLE IF NOT EXISTS drive_check_nodes (
+    set_id TEXT    NOT NULL,
+    uid    TEXT    NOT NULL,
+    parent TEXT,                     -- rel of the folder row that listed it (NULL: the set's folder)
+    holds  TEXT,                     -- rel of the folder row it is (a folder, or a part of one)
+    done   INTEGER NOT NULL DEFAULT 0,
+    found  TEXT,
+    PRIMARY KEY (set_id, uid)
+  )`);
+  db.exec('CREATE INDEX IF NOT EXISTS drive_check_nodes_parent ON drive_check_nodes (set_id, parent)');
 }
 
 function snapshotOnce(db: DatabaseSync) {

@@ -29,7 +29,6 @@ import {
   type NodeEntity,
   type Thumbnail,
   ThumbnailType,
-  type EventSubscription,
 } from '@protontech/drive-sdk';
 import { generateAdditionalNodeMetadata } from '@protontech/drive-sdk/dist/additionalNodeMetadata';
 // No exports map in the SDK (PATCHES.md): the diagnostic module by its dist path.
@@ -40,11 +39,14 @@ import { ApiClient, initAccount, type SessionCredentials, type SessionInfo } fro
 import UPSTREAM from './vendor/UPSTREAM.json';
 import { SessionFile } from './session-store';
 import { sdkHttpClient } from './http-client';
+import { createEventFeed } from './event-feed';
 import {
   DriveError,
   type AccountInfo,
+  type CheckEvent,
   type CheckNode,
   type CheckSession,
+  type DriveChange,
   type DriveErrorCode,
   type DriveService,
   type LocalFile,
@@ -155,6 +157,22 @@ class Credentials implements SessionCredentials {
 /* ------------------------------------------------------------------------ */
 /* Error mapping                                                             */
 /* ------------------------------------------------------------------------ */
+
+/** A Drive event as the check reads it; anything it cannot read one by one is a gap. */
+export function toCheckEvent(ev: Record<string, any>): CheckEvent {
+  const id = String(ev.eventId);
+  switch (ev.type) {
+    case 'node_created':
+    case 'node_updated':
+      return { kind: 'node', id, uid: ev.nodeUid, parentUid: ev.parentNodeUid ?? undefined, trashed: !!ev.isTrashed };
+    case 'node_deleted':
+      return { kind: 'node', id, uid: ev.nodeUid, parentUid: ev.parentNodeUid ?? undefined, deleted: true };
+    case 'fast_forward':
+      return { kind: 'skip', id };
+    default:
+      return { kind: 'gap', id };
+  }
+}
 
 export function mapError(e: unknown, fallback: DriveErrorCode = 'UNKNOWN'): DriveError {
   if ((e as { name?: string })?.name === 'DriveError') return e as DriveError;
@@ -807,7 +825,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         held.n = n;
         held.refs++;
       } else nodes.set(n.uid, { n, refs: 1 });
-      return { uid: n.uid, name: n.name?.ok ? n.name.value : null, folder: n.type === 'folder', trashed: !!n.trashTime, parentUid: n.parentUid ?? null };
+      return {
+        uid: n.uid,
+        name: n.name?.ok ? n.name.value : null,
+        folder: n.type === 'folder',
+        trashed: !!n.trashTime,
+        parentUid: n.parentUid ?? null,
+        scope: n.treeEventScopeId,
+      };
     };
     const letGo = (list: CheckNode[]) => {
       for (const c of list) {
@@ -859,26 +884,72 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     };
   }
 
-  /* ---------------- events (cache coherence) ---------------- */
-  const folderChangedCbs = new Set<(uid: string) => void>();
-  let subscription: EventSubscription | null = null;
+  /* ---------------- events (cache coherence, one feed for the app) ---------------- */
+  // The app reads Drive's change feed itself (event-feed.ts) on the main client, so the SDK's
+  // cache listeners still see every event; the deprecated subscribeToTreeEvents kept polling
+  // every 30 s after dispose() (its EventManager is never stopped). The feed reads on its timer
+  // only while held by Drive activity (drive.ts starts and pauses it); runs drain it before they
+  // start, and a Check on Drive drains it on its own poll while it runs.
+  const folderChangedCbs = new Set<(uid: string, ev?: DriveChange) => void>();
+  const feed = createEventFeed(
+    {
+      async latest(scope, signal) {
+        try {
+          for await (const ev of sdk.iterateEvents(scope, undefined, signal)) if (ev.type === 'fast_forward') return ev.eventId;
+        } catch (e) {
+          throw mapError(e);
+        }
+        throw new DriveError('UNKNOWN', 'Drive gave no event cursor');
+      },
+      async *read(scope, cursor, signal) {
+        const it = sdk.iterateEvents(scope, cursor, signal)[Symbol.asyncIterator]();
+        for (;;) {
+          let r: IteratorResult<Record<string, any>>;
+          try {
+            r = await it.next();
+          } catch (e) {
+            throw mapError(e);
+          }
+          if (r.done) return;
+          yield toCheckEvent(r.value);
+        }
+      },
+    },
+    {
+      // A new cursor: what the entity cache holds may be older than it (or a gap was skipped).
+      reset: async (_scope, why) => {
+        await entitiesCache.clear();
+        if (why === 'gap') folderChangedCbs.forEach((cb) => cb('*'));
+      },
+      log: (m) => log('warn', m),
+    },
+  );
+  feed.listen((_scope, ev) => {
+    if (ev.kind !== 'node') return;
+    latestEvent = ev.id;
+    const change: DriveChange = { uid: ev.uid, parentUid: ev.parentUid, trashed: ev.trashed, deleted: ev.deleted };
+    if (ev.parentUid) folderChangedCbs.forEach((cb) => cb(ev.parentUid!, change));
+    folderChangedCbs.forEach((cb) => cb(ev.uid, change));
+  });
+  let myScope: string | null = null;
+  const filesScope = async () => (myScope ??= (await sdk.getMyFilesRootFolder()).treeEventScopeId);
+  /** Drive activity holds the feed (one hold; drive.ts pauses it after idle time). */
+  let activity: (() => void) | null = null;
   const startEvents = async () => {
-    if (subscription || !credentials.isLoggedIn()) return;
-    const root = await sdk.getMyFilesRootFolder();
-    subscription = await sdk.subscribeToTreeEvents(root.treeEventScopeId, async (ev) => {
-      latestEvent = ev.eventId ?? latestEvent;
-      const e = ev as unknown as { parentNodeUid?: string; nodeUid?: string };
-      if (e.parentNodeUid) folderChangedCbs.forEach((cb) => cb(e.parentNodeUid!));
-      if (e.nodeUid) folderChangedCbs.forEach((cb) => cb(e.nodeUid!));
-    });
+    if (activity || !credentials.isLoggedIn()) return;
+    const scope = await filesScope();
+    if (activity) return;
+    activity = feed.hold(scope);
+    await feed.drain(scope); // now, not 30 s later: the cache is current from the start
   };
   const stopEvents = () => {
-    try {
-      subscription?.dispose();
-    } catch {
-      /* ignore */
-    }
-    subscription = null;
+    activity?.();
+    activity = null;
+  };
+  /** Everything Drive changed up to now reaches the cache before a run reads from it. */
+  const drainEvents = async () => {
+    if (!credentials.isLoggedIn()) return;
+    await feed.drain(await filesScope());
   };
 
   /* ---------------- login (browser fork flow) ---------------- */
@@ -895,6 +966,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     void (async () => {
       try {
         stopEvents();
+        feed.reset(); // another account may sign in
+        myScope = null;
+        folderChangedCbs.forEach((cb) => cb('*')); // what changed while signed out is not in any feed: compare everything again
         await Promise.allSettled([entitiesCache.clear(), cryptoCache.clear()]);
         await auth.authViaWeb((url) => {
           if (ctrl.signal.aborted) throw new Error('Cancelled');
@@ -1269,6 +1343,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     async logout() {
       loginAbort?.abort();
       stopEvents();
+      feed.reset();
+      myScope = null;
       accountCache = null;
       // Revoke the session server-side (best-effort), then forget it locally.
       try {
@@ -1289,7 +1365,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
       stopEvents();
       await entitiesCache.clear();
     },
-    cacheStats: () => ({ entities: entitiesCache.size, entitiesBytes: entitiesCache.bytes, crypto: cryptoCache.size, keys: cryptoKeyCount(), events: subscription !== null }),
+    cacheStats: () => ({ entities: entitiesCache.size, entitiesBytes: entitiesCache.bytes, crypto: cryptoCache.size, keys: cryptoKeyCount(), events: feed.stats().timers > 0 }),
+    events: feed,
+    drainEvents,
     onFolderChanged: (cb) => void folderChangedCbs.add(cb),
     onSessionLost: (cb) => void lostCbs.add(cb),
     notices: () => [...notices],

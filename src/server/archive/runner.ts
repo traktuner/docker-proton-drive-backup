@@ -56,6 +56,8 @@ interface Running {
 
 interface Deps {
   drive: () => Promise<DriveService>;
+  /** Read Drive's change feed up to now (the cache and the changed-folder list are current before the run). */
+  drainEvents: () => Promise<void>;
   writeGate: () => Promise<string | null>;
   requests: () => Promise<number>;
 }
@@ -74,6 +76,7 @@ const st: State = g.__pdArchive ?? (g.__pdArchive = { running: new Map(), progre
 
 const defaultDeps: Deps = {
   drive: appDrive,
+  drainEvents: async () => (await runtime()).drainEvents?.(),
   writeGate: appWriteGate,
   requests: async () => (await runtime()).requestStats().total,
 };
@@ -97,7 +100,7 @@ export const archiveShuttingDown = () => shutdown.on;
 
 /** Tests: run against a fake Drive without a runtime. */
 export function setArchiveDepsForTests(d: Partial<Deps> | undefined) {
-  st.deps = d ? { ...defaultDeps, ...d } : undefined;
+  st.deps = d ? { ...defaultDeps, drainEvents: async () => {}, ...d } : undefined;
   shutdown.on = false; // a test that simulated a container stop
 }
 
@@ -152,6 +155,9 @@ async function openSession(set: ArchiveSet, signal: AbortSignal, onFatal: (code:
   const dirs = setDirs(set.id);
   ensureDirs(dirs);
   const d = await deps().drive();
+  await deps()
+    .drainEvents()
+    .catch((e: unknown) => log(`Drive changes not read: ${e instanceof Error ? e.message : e}`));
   const repo: DriveRepo = new DriveRepo({
     drive: d,
     set,

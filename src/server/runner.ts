@@ -1,5 +1,5 @@
 import { backupSets } from './db';
-import { drive, setBackupRunning, writeGate, invalidateFolder } from './drive';
+import { drive, runtime, setBackupRunning, writeGate, invalidateFolder } from './drive';
 import { runSet, specFor } from './engine';
 import { progress } from './progress';
 import { control } from './control';
@@ -73,7 +73,12 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
 
   try {
     const spec = specFor(set, { confirmSources: req.confirmSources });
-    const result = await runSet(await drive(), spec, {
+    const d = await drive();
+    // What changed on Drive since the last read reaches the cache before the run reads from it.
+    await (await runtime())
+      .drainEvents?.()
+      .catch((e: unknown) => console.warn(`[run ${id}] Drive changes not read: ${e instanceof Error ? e.message : e}`));
+    const result = await runSet(d, spec, {
       log,
       onProgress: (p) => progress.set(id, p),
       shouldCancel: () => control.isCancelled(id),

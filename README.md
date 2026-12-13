@@ -678,7 +678,9 @@ uploaded, with the Proton Drive SDK's own checks:
 
 - **Quick check**: every file and folder on Drive is compared with the backup
   record (name, size, SHA-1), signatures and metadata are checked, and the first
-  block of every file is decrypted. Few downloads.
+  block of every file (up to 4 MiB) is downloaded and decrypted. For files
+  smaller than 4 MiB that is the whole file: on a set of photos or documents a
+  quick check downloads nearly as much as a full one. The dialog shows how much.
 - **Full check**: the same, and every byte is downloaded and verified.
 
 The result is a short list in plain words ("12 files differ from the backup
@@ -696,14 +698,24 @@ The check runs **in the background on the server**:
   lists the folders it was working on again, since the run may have changed them.
   (A single folder so large that listing it takes longer than the time between
   two runs of the set is only checked once the runs leave it enough time.)
-  Each folder is checked as it is when the check reaches it: what a run adds,
-  renames or moves into folders the check has already passed is checked by the
-  next check. A folder a run sends to the trash is never checked in the trash; a
-  folder created again under the same name is checked from the start. Its items
-  then count twice in "n of N", and problems found in the replaced copy stay in
-  the result (check again to clear them). Changes made on Drive outside the app
-  while a check runs (in Proton's own apps or in the app's Drive browser) are not
-  followed: check again afterwards. When Proton asks the
+- **Changes on Drive during the check are followed**, also changes made outside
+  the app (in Proton's own apps or in the app's Drive browser). The check reads
+  Proton's list of changes on Drive every 30 seconds and before the result. A
+  folder that changed after the check passed it is listed and compared again,
+  and the items in it that changed are checked again (they count again in
+  "n of N"). A folder sent to the trash is never checked in the trash; a folder
+  created again under the same name is checked from the start. Before the
+  result, the check reads the changes up to that moment until a read brings
+  nothing new for the set. If Drive keeps changing the set's folder (three reads
+  in a row, not counting changes made by the app's own runs), or Proton cannot
+  say what changed (for example when it asks apps to reload everything), the
+  result is "Drive changed during the check": check again. It is never "ok".
+- **Folders continued in "&lt;name&gt; · part N"** (Proton allows a limited number of
+  items per folder) are compared with the backup record as one folder: a file is
+  missing only when it is in none of the parts. Parts the record lost are found
+  by name next to the folder (not for the set's own folder: there, files in
+  unknown parts show as missing).
+- **Slow-downs and outages:** when Proton asks the
   app to slow down (429 or server errors), the check pauses and then checks one
   item at a time for a while (folder listings go on, up to three at a time). While Proton cannot be reached at all, the check
   waits and tries again (for about 2 hours) instead of reporting
@@ -713,8 +725,9 @@ The check runs **in the background on the server**:
 - **If the set changes** during the check (its folder on Drive or its target),
   the check ends with "could not run": start it again.
 - **After a restart** (container update, `docker stop`) the check continues where
-  it stopped, about a minute after the start. Until it is complete, it never shows
-  a result, so an interrupted check is never reported as "ok".
+  it stopped, about a minute after the start; it first reads what changed on
+  Drive while it waited. Until it is complete, it never shows a result, so an
+  interrupted check is never reported as "ok".
 - **Stop check** ends it and keeps what it found so far, with how far it got.
 - One set is checked at a time.
 

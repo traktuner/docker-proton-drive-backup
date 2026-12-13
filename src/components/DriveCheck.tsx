@@ -18,6 +18,7 @@ interface CheckResult {
   messages: string[];
   ok: boolean;
   cancelled?: boolean;
+  changed?: boolean;
   resumed?: number;
 }
 export interface CheckProgress {
@@ -246,7 +247,7 @@ function LastResult({ last }: { last: CheckResult }) {
     <div
       className="rounded-lg border p-3"
       style={{
-        borderColor: last.ok ? 'var(--signal-success)' : last.cancelled ? 'var(--border)' : 'var(--signal-danger)',
+        borderColor: last.ok ? 'var(--signal-success)' : last.cancelled || last.changed ? 'var(--border)' : 'var(--signal-danger)',
       }}
     >
       <p className="font-medium">

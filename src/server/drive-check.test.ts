@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { FakeDrive } from '../../test/fake-drive';
 import { setRuntimeForTests } from './drive';
-import { DriveError, type CheckNode, type ExpectedNode, type ProtonRuntime, type VerifyTreeResult } from './proton/types';
+import { DriveError, type CheckEvent, type CheckNode, type ExpectedNode, type ProtonRuntime, type VerifyTreeResult } from './proton/types';
 import { backupSets, getDb, meta } from './db';
 import { catalog } from './catalog';
 import { archiveSets } from './archive/sets';
@@ -23,8 +23,10 @@ import {
   setCheckClockForTests,
   checkWorkerForTests,
   NODE_PARALLEL,
+  CHANGED_MESSAGE,
 } from './drive-check';
 import { GET, POST } from '@/app/api/backup-sets/[id]/drive-check/route';
+import { createEventFeed } from './proton/event-feed';
 
 /* ---------- a fake Drive tree behind runtime.openCheck ---------- */
 
@@ -61,6 +63,10 @@ let pausesSeen = new Set<string>();
 let lateMs = 0;
 /** Folder listings (children calls). */
 let listings = 0;
+/** A listing of these folder uids answers what Drive had when it was asked, but only once the promise resolves. */
+let listWait: Record<string, Promise<void>> = {};
+/** A listing of these folder uids starts (reads Drive) only once the promise resolves. */
+let listGate: Record<string, Promise<void>> = {};
 
 /** Child uid -> parent uid, as Drive keeps it (index() sets it). */
 let parentOf = new Map<string, string>();
@@ -75,12 +81,30 @@ let held = new Map<string, number>();
 /** Calls that fail like an outage (no HTTP status) while > 0. */
 let outage = 0;
 
+/**
+ * Drive's change feed of the fake volume: event i has id String(i + 1); a cursor is the id of
+ * the last event read ("0": none). `forget` makes cursors up to it unknown (the server forgot
+ * them), `failRead` makes reads fail with that error, `onRead` runs before each read.
+ */
+let feed: { log: CheckEvent[]; forget: number; failRead: DriveError | null; reads: number; onRead: (() => void) | null } = {
+  log: [],
+  forget: 0,
+  failRead: null,
+  reads: 0,
+  onRead: null,
+};
+/** A change on the fake Drive that only the change feed tells (made outside the app). */
+const emit = (e: { uid: string; parentUid?: string; trashed?: boolean; deleted?: boolean } | { kind: 'gap' }) => {
+  const id = String(feed.log.length + 1);
+  feed.log.push('kind' in e ? { kind: 'gap', id } : { kind: 'node', id, ...e });
+};
+
 function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
   content = o.content;
   held = new Map();
   const view = (n: TNode): CheckNode => {
     held.set(n.uid, (held.get(n.uid) ?? 0) + 1);
-    return { uid: n.uid, name: n.name, folder: n.folder, trashed: !!n.trashed, parentUid: parentOf.get(n.uid) ?? null };
+    return { uid: n.uid, name: n.name, folder: n.folder, trashed: !!n.trashed, parentUid: parentOf.get(n.uid) ?? null, scope: 'vol' };
   };
   const need = (c: CheckNode) => {
     if (!held.get(c.uid)) throw new Error('check node no longer held');
@@ -104,7 +128,14 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
       listings++;
       need(f);
       down();
-      return (byUid.get(f.uid)?.children ?? []).map(view);
+      if (f.uid in listGate) await listGate[f.uid];
+      const kids = (byUid.get(f.uid)?.children ?? []).map(view);
+      if (f.uid in listWait) {
+        const w = listWait[f.uid];
+        delete listWait[f.uid];
+        await w;
+      }
+      return kids;
     },
     async verify(c: CheckNode, exp?: ExpectedNode) {
       active++;
@@ -152,7 +183,32 @@ function fakeSession(o: { content: unknown; signal?: AbortSignal }) {
   };
 }
 
+/** The fake volume's change feed, behind the app's event feed (as the runtime reads it). */
+const feedDown = () => {
+  if (outage > 0) {
+    outage--;
+    throw new DriveError('NETWORK', 'fetch failed');
+  }
+};
+const appFeed = createEventFeed({
+  async latest(scope: string) {
+    if (scope !== 'vol') throw new DriveError('NOT_FOUND', 'no such volume');
+    feedDown();
+    return String(feed.log.length);
+  },
+  async *read(scope: string, cursor: string) {
+    feed.reads++;
+    feed.onRead?.();
+    feedDown();
+    if (feed.failRead) throw feed.failRead;
+    const from = Number(cursor);
+    if (scope !== 'vol' || !Number.isInteger(from) || from < feed.forget || from > feed.log.length) throw new DriveError('NOT_FOUND', 'unknown event');
+    for (let i = from; i < feed.log.length; i++) yield feed.log[i];
+  },
+});
+
 const rt = {
+  events: appFeed,
   versions: {
     app: 't',
     appVersionHeader: 't',
@@ -201,7 +257,7 @@ beforeEach(async () => {
   await suspendChecks(1000);
   releaseBackupSet('another-set');
   for (const id of runs.splice(0)) releaseBackupSet(id);
-  getDb().exec('DELETE FROM backup_sets; DELETE FROM backup_catalog; DELETE FROM drive_parts; DELETE FROM app_meta; DELETE FROM drive_check_folders;');
+  getDb().exec('DELETE FROM backup_sets; DELETE FROM backup_catalog; DELETE FROM drive_parts; DELETE FROM app_meta; DELETE FROM drive_check_folders; DELETE FROM drive_check_nodes;');
   setRuntimeForTests(rt);
   script = {};
   verifies = [];
@@ -217,9 +273,18 @@ beforeEach(async () => {
   pausesSeen = new Set();
   lateMs = 0;
   listings = 0;
+  listWait = {};
+  listGate = {};
   parentOf = new Map();
+  feed = { log: [], forget: 0, failRead: null, reads: 0, onRead: null };
+  appFeed.reset();
   for (const a of archiveSets.all()) archiveSets.delete(a.id);
   now = 1_000_000;
+  clock();
+});
+
+/** The fake pause clock; `pollMs`: how often the walk reads the change feed (default: not during a test's walk). */
+function clock(pollMs?: number) {
   setCheckClockForTests({
     now: () => now,
     sleep: async (ms) => {
@@ -228,8 +293,9 @@ beforeEach(async () => {
       now += ms + lateMs;
       await new Promise((r) => setImmediate(r));
     },
+    pollMs,
   });
-});
+}
 
 /** Catalog and Drive: Chk/{top.bin, docs/a.txt, docs/b.txt, photos/p0..p{n-1}.jpg}. */
 function makeSet(photos = 6) {
@@ -481,7 +547,7 @@ describe('Check on Drive: the background job', () => {
     });
   });
 
-  it('ignores structure findings inside folders split into "· part N"', async () => {
+  it('a folder split into "· part N" is compared with the record as one folder (its parts together)', async () => {
     const s = makeSet(2);
     catalog.addPart(s.id, 'Chk/docs', 2, 'part2');
     // b.txt lives in "docs · part 2" on Drive.
@@ -491,13 +557,14 @@ describe('Check on Drive: the background job', () => {
       uid: 'part2',
       name: 'docs · part 2',
       folder: true,
-      children: [{ uid: 'b', name: 'b.txt', folder: false, size: 6 }],
+      children: [{ uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'b'.repeat(40) }],
     });
     byUid = new Map();
     index(tree);
     startCheck(s.id, 'quick');
     await finished();
     expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
+    expect(verifies.filter((u) => u === 'b')).toHaveLength(1);
   });
 
   it('reattach: progress (n of N, rate, ETA) is on the server and in the set list, whoever asks', async () => {
@@ -1865,7 +1932,11 @@ describe('Check on Drive: the background job', () => {
         g.open();
         await finished();
         expect(verifies.filter((v) => v === 's1-f')).toHaveLength(1); // under zz/mv/s1 only
-        expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { unreachable: 1 }, samples: { unreachable: ['mv'] } });
+        // One finding for mv: missing at its place in the record (zz's listing shows it moved, so the folder it left is listed
+        // again). Before the change feed this was "unreachable" (mv's own walk could not find it).
+        const r = lastCheck(s.id)!;
+        expect(r).toMatchObject({ ok: false, samples: { missing: ['mv'] } });
+        expect(r.counts).toEqual({ missing: 1, extra: 1 });
       });
 
       it('a folder through that a run moves into a folder in work: the waiting walk below its old place is not walked', async () => {
@@ -2470,5 +2541,505 @@ describe('Check on Drive: the background job', () => {
         fatal: 1,
       }),
     ).toHaveLength(5);
+  });
+});
+
+/* ---------- changes made on Drive outside the app: Drive's change feed ---------- */
+
+/** Hold the check of these items until the returned function is called. */
+const holdItems = (...uids: string[]) => {
+  let open!: () => void;
+  const p = new Promise<void>((r) => (open = r));
+  for (const u of uids) waitFor[u] = p;
+  return open;
+};
+const times = (uid: string) => verifies.filter((u) => u === uid).length;
+const rowOf = (rel: string) => getDb().prepare('SELECT state, gen FROM drive_check_folders WHERE rel = ?').get(rel) as { state: string; gen: number } | undefined;
+/** A file changed on Drive (a new revision) outside the app: only the change feed tells. */
+const changeOnDrive = (uid: string, parent: string) => {
+  byUid.get(uid)!.sha1 = 'f'.repeat(40);
+  emit({ uid, parentUid: parent });
+};
+
+describe('Check on Drive: changes on Drive during the check (change feed)', () => {
+  it('rule 1: the cursor is taken before the first listing and kept with the job, with the set folder’s parents', async () => {
+    const s = makeSet(4);
+    byUid.set('tgt', { uid: 'tgt', name: 'Backups', folder: true });
+    parentOf.set('root', 'tgt');
+    emit({ uid: 'unrelated' });
+    emit({ uid: 'unrelated2' });
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => verifies.includes('p3'));
+    const job = JSON.parse(meta.get(`driveCheckJob:${s.id}`)!);
+    expect(job.events).toEqual({ scope: 'vol', cursor: '2', ancestors: ['tgt'] });
+    expect(listings).toBeGreaterThan(0);
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true });
+  });
+
+  it('rule 2: a file changed outside the app in a folder the check is through is checked again while the check runs', async () => {
+    const s = makeSet(6);
+    clock(2);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    const before = checkProgress(s.id)!;
+    changeOnDrive('b', 'docs');
+    // Read and walked again while p5 is still in work: not only at the end.
+    await until(() => times('b') === 2);
+    const p = checkProgress(s.id)!;
+    expect(p.total).toBe(before.total + 1); // b counts again …
+    expect(p.checked).toBeGreaterThanOrEqual(before.checked); // … and progress never steps back
+    expect(p.checked).toBeLessThanOrEqual(p.total);
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['docs/b.txt'] }, checkedNodes: nodesIn(tree) + 1, total: nodesIn(tree) + 1 });
+  });
+
+  it('rule 2: a walk in flight loses a folder that a change sent back (compare and swap): its old results do not count', async () => {
+    const s = makeSet(6);
+    clock(2);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    // p0 … p4 are checked (clean, not committed yet), p5 is in work.
+    await until(() => ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'].every((u) => verifies.includes(u)) && active === 1);
+    const gen = rowOf('photos')!.gen;
+    changeOnDrive('p3', 'photos');
+    await until(() => rowOf('photos')!.gen > gen);
+    open();
+    await finished();
+    expect(times('p3')).toBe(2);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['photos/p3.jpg'] } });
+  });
+
+  it('rule 2: a listing in flight loses a folder that a change sent back (compare and swap): a file deleted meanwhile is missing', async () => {
+    const s = makeSet(4);
+    clock(2);
+    let answer!: () => void;
+    listWait.docs = new Promise<void>((r) => (answer = r));
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => listings >= 3 && verifies.includes('p3')); // docs is listed (with b), the answer waits
+    const gen = rowOf('docs')!.gen;
+    const docs = byUid.get('docs')!;
+    docs.children = docs.children!.filter((c) => c.uid !== 'b');
+    byUid.delete('b');
+    emit({ uid: 'b', parentUid: 'docs', deleted: true });
+    await until(() => rowOf('docs')!.gen > gen);
+    answer();
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs/b.txt'] } });
+  });
+
+  it('rule 2: a change read while a listing is in flight, about nodes the check does not know yet, makes that listing stale', async () => {
+    const s = makeSet(4);
+    clock(2);
+    let answer!: () => void;
+    listWait.root = new Promise<void>((r) => (answer = r));
+    startCheck(s.id, 'quick');
+    await until(() => listings >= 1); // the set's folder is listed (with docs), the answer waits
+    // docs leaves the set; its event names docs and a folder outside: nothing the check has mapped yet.
+    tree.children = tree.children!.filter((c) => c.uid !== 'docs');
+    byUid.set('elsewhere', { uid: 'elsewhere', name: 'Other', folder: true, children: [byUid.get('docs')!] });
+    parentOf.set('docs', 'elsewhere');
+    emit({ uid: 'docs', parentUid: 'elsewhere' });
+    const reads = feed.reads;
+    await until(() => feed.reads > reads + 1);
+    answer();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs'] } });
+    expect(lastCheck(s.id)!.counts.unreachable).toBeUndefined();
+  });
+
+  it('rule 2: a folder moved out of the set outside the app is sent back and found missing; nothing is checked where it went', async () => {
+    const s = makeSet(4);
+    clock(2);
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p3'));
+    // docs goes elsewhere on Drive (out of the set's folder).
+    tree.children = tree.children!.filter((c) => c.uid !== 'docs');
+    byUid.set('elsewhere', { uid: 'elsewhere', name: 'Other', folder: true, children: [byUid.get('docs')!] });
+    parentOf.set('docs', 'elsewhere');
+    emit({ uid: 'docs', parentUid: 'elsewhere' });
+    open();
+    await finished();
+    const r = lastCheck(s.id)!;
+    expect(r.ok).toBe(false);
+    expect(r.counts).toEqual({ missing: 1 }); // once: its row went with the listing that no longer has it
+    expect(r.samples.missing).toEqual(['docs']);
+  });
+
+  it('rule 2: a file created outside the app in a folder the check is through is seen', async () => {
+    const s = makeSet(4);
+    clock(2);
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p3'));
+    const x: TNode = { uid: 'x', name: 'x.tmp', folder: false, size: 1 };
+    byUid.get('docs')!.children!.push(x);
+    byUid.set('x', x);
+    parentOf.set('x', 'docs');
+    emit({ uid: 'x', parentUid: 'docs' });
+    open();
+    await finished();
+    expect(times('x')).toBe(1);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: { extra: 1 }, samples: { extra: ['docs/x.tmp'] } });
+  });
+
+  it('rule 2: what a folder or item found is replaced when it is checked again, never counted twice', async () => {
+    const s = makeSet(4);
+    tree.children = tree.children!.filter((c) => c.uid !== 'top'); // missing (a finding of the set folder's listing)
+    byUid.get('b')!.sha1 = 'f'.repeat(40); // differs (a finding of the item)
+    byUid = new Map();
+    index(tree);
+    clock(2);
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p3'));
+    emit({ uid: 'b', parentUid: 'docs' }); // b changed again (still differs)
+    emit({ uid: 'docs', parentUid: 'root' }); // docs renamed back and forth: the set folder lists again
+    await until(() => times('b') === 2 && listings >= 5);
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1, differ: 1 }, samples: { missing: ['top.bin'], differ: ['docs/b.txt'] } });
+  });
+
+  it('rule 2: a folder moved into a folder listed before the change is read: the folder it left is listed again (no false ok)', async () => {
+    const s = makeSet(4);
+    let open!: () => void;
+    listGate.photos = new Promise<void>((r) => (open = r));
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && listings >= 2);
+    // docs moves into photos outside the app; photos is listed before the check reads the feed (it reads every 30 s).
+    tree.children = tree.children!.filter((c) => c.uid !== 'docs');
+    byUid.get('photos')!.children!.push(byUid.get('docs')!);
+    parentOf.set('docs', 'photos');
+    emit({ uid: 'docs', parentUid: 'photos' });
+    open();
+    await finished();
+    const r = lastCheck(s.id)!;
+    expect(r.ok).toBe(false);
+    expect(r.counts.missing).toBe(1);
+    expect(r.samples.missing).toEqual(['docs']);
+  });
+
+  it('rule 2: a parent of the set’s folder sent to the trash outside the app ends the check like a trashed set folder', async () => {
+    const s = makeSet(4);
+    byUid.set('tgt', { uid: 'tgt', name: 'Backups', folder: true });
+    parentOf.set('root', 'tgt');
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => verifies.includes('p3'));
+    byUid.get('tgt')!.trashed = true;
+    emit({ uid: 'tgt', trashed: true });
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringContaining('in the trash') });
+  });
+
+  it('rule 3: a change after the last read of the walk is caught up before the result', async () => {
+    const s = makeSet(6);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    changeOnDrive('b', 'docs');
+    expect(feed.reads).toBe(0); // nothing read the feed during the walk (it reads every 30 s)
+    open();
+    await finished();
+    expect(times('b')).toBe(2);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 } });
+  });
+
+  it('rule 3: Drive that keeps changing the set ends as "Drive changed" after a bounded number of reads, never ok', async () => {
+    const s = makeSet(4);
+    feed.onRead = () => emit({ uid: 'b', parentUid: 'docs' }); // every read brings a change in docs
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, changed: true, messages: [CHANGED_MESSAGE] });
+    expect(feed.reads).toBe(3);
+    expect(checkView(s.id).last).toMatchObject({ ok: false, changed: true, failed: false });
+  });
+
+  it('rule 4: a refresh of the feed (or a removed tree) is "Drive changed", not ok', async () => {
+    const s = makeSet(4);
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => verifies.includes('p3'));
+    emit({ kind: 'gap' });
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, changed: true });
+  });
+
+  it('rule 4: a cursor Proton no longer knows is "Drive changed", not ok', async () => {
+    const s = makeSet(4);
+    const open = holdItems('p3');
+    startCheck(s.id, 'quick');
+    await until(() => verifies.includes('p3'));
+    feed.forget = 1e9;
+    open();
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, changed: true });
+  });
+
+  it('rule 4: a feed that fails for a while (outage) is read again, never taken as "no changes"', async () => {
+    const s = makeSet(6);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    changeOnDrive('b', 'docs');
+    feed.failRead = new DriveError('NETWORK', 'fetch failed');
+    feed.onRead = () => {
+      if (feed.reads >= 3) feed.failRead = null; // back after two failed reads
+    };
+    open();
+    await finished();
+    expect(feed.reads).toBeGreaterThanOrEqual(4);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 } });
+  });
+
+  it('rule 4: a feed that keeps failing while Proton answers is "Drive changed"; with Proton unreachable for hours it is an error — never ok', async () => {
+    const s = makeSet(4);
+    feed.failRead = new DriveError('SERVER', 'HTTP 503');
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, changed: true });
+
+    const t0 = now;
+    feed.failRead = null;
+    appFeed.reset(); // as after a restart: the next check takes a new cursor without reading
+    feed.onRead = () => {
+      outage = 1e9; // Proton goes away when the result is due
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect((now - t0) / 3600_000).toBeGreaterThan(1.9);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, error: expect.stringContaining('could not say what changed') });
+  });
+
+  it('rule 5: a check that continues after a restart first reads what changed while it waited', async () => {
+    const s = makeSet(40);
+    const open = holdItems('p30');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p30'));
+    const stopping = suspendChecks(2000);
+    open();
+    await stopping;
+    await checkWorkerForTests();
+    changeOnDrive('b', 'docs'); // while the container was down
+    let readsBeforeFirstItem = -1;
+    onVerify = () => {
+      if (readsBeforeFirstItem < 0) readsBeforeFirstItem = feed.reads;
+    };
+    expect(await resumeChecks()).toBe(true);
+    await finished();
+    expect(readsBeforeFirstItem).toBe(1);
+    expect(times('b')).toBe(2);
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, resumed: 1, counts: { differ: 1 } });
+  });
+
+  it('rule 5: a job saved before the check followed changes starts over after the restart (nothing counts twice)', async () => {
+    const s = makeSet(40);
+    script = { p1: [{ type: 'degraded_node', name: 'p1.jpg' }] };
+    const open = holdItems('p30');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p30'));
+    const stopping = suspendChecks(2000);
+    open();
+    await stopping;
+    await checkWorkerForTests();
+    // The job as an earlier build saved it: no cursor, no node table.
+    const job = JSON.parse(meta.get(`driveCheckJob:${s.id}`)!);
+    delete job.events;
+    meta.set(`driveCheckJob:${s.id}`, JSON.stringify(job));
+    getDb().exec('DELETE FROM drive_check_nodes');
+    const checkedBefore = job.checked;
+    expect(checkedBefore).toBeGreaterThan(0);
+    const firstRun = verifies.length;
+    expect(await resumeChecks()).toBe(true);
+    await finished();
+    expect(new Set(verifies.slice(firstRun)).size).toBe(nodesIn(tree)); // everything again
+    const r = lastCheck(s.id)!;
+    expect(r).toMatchObject({ ok: false, counts: { decrypt: 1 }, checkedNodes: checkedBefore + nodesIn(tree), total: checkedBefore + nodesIn(tree) });
+  });
+
+  it('rule 6: changes made by the app’s own runs only cost time: they never stall the check or end it as "Drive changed"', async () => {
+    const s = makeSet(4);
+    // Each read brings a change in docs that a run of the set made (the run claimed the set since the last read).
+    feed.onRead = () => {
+      if (feed.reads > 6) return;
+      claimBackupSet(s.id);
+      releaseBackupSet(s.id);
+      emit({ uid: 'b', parentUid: 'docs' });
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(feed.reads).toBe(7);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
+  });
+
+  it('rule 6: a run that changes a file on Drive and in the record during a pause: walked again, no finding', async () => {
+    const s = makeSet(6);
+    clock(2);
+    const open = holdItems('p5');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p5'));
+    claimRun(s.id);
+    const t = Date.now();
+    byUid.get('b')!.sha1 = 'e'.repeat(40);
+    catalog.upsertFile(s.id, 'Chk/docs/b.txt', 6, t, 'e'.repeat(40), t, 'b');
+    emit({ uid: 'b', parentUid: 'docs' });
+    releaseBackupSet(s.id);
+    open();
+    await finished();
+    expect(times('b')).toBe(2);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
+  });
+});
+
+/* ---------- folders continued in "<name> · part N" ---------- */
+
+/** docs on Drive: a.txt in docs, the given files in "docs · part 2" (and "docs · part 3"); the record knows parts 2 (and 3) unless `byName`. */
+function splitDocs(s: { id: string }, o: { part2?: TNode[]; part3?: TNode[]; byName?: boolean } = {}) {
+  const docs = byUid.get('docs')!;
+  docs.children = docs.children!.filter((c) => c.uid === 'a');
+  const b: TNode = { uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'b'.repeat(40) };
+  tree.children!.push({ uid: 'part2', name: 'docs · part 2', folder: true, children: o.part2 ?? [b] });
+  if (o.part3) tree.children!.push({ uid: 'part3', name: 'docs · part 3', folder: true, children: o.part3 });
+  if (!o.byName) {
+    catalog.addPart(s.id, 'Chk/docs', 2, 'part2');
+    if (o.part3) catalog.addPart(s.id, 'Chk/docs', 3, 'part3');
+  }
+  byUid = new Map();
+  index(tree);
+}
+
+describe('Check on Drive: folders split into "· part N"', () => {
+  it('a file of the record that is in no part is missing', async () => {
+    const s = makeSet(2);
+    splitDocs(s, { part2: [] });
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs/b.txt'] } });
+  });
+
+  it('a file in a part that differs from the record is reported', async () => {
+    const s = makeSet(2);
+    splitDocs(s, { part2: [{ uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'f'.repeat(40) }] });
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['docs/b.txt'] } });
+  });
+
+  it('a file in a part that the record does not have is "not in the record"', async () => {
+    const s = makeSet(2);
+    splitDocs(s, {
+      part2: [
+        { uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'b'.repeat(40) },
+        { uid: 'x', name: 'x.tmp', folder: false, size: 1 },
+      ],
+    });
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: { extra: 1 }, samples: { extra: ['docs/x.tmp'] } });
+  });
+
+  it('parts the record lost are found by name next to the folder', async () => {
+    const s = makeSet(2);
+    splitDocs(s, { byName: true, part2: [{ uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'f'.repeat(40) }] });
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { differ: 1 }, samples: { differ: ['docs/b.txt'] } });
+  });
+
+  it('a subfolder that lives in a part is compared under its real path', async () => {
+    const s = makeSet(2);
+    const t = Date.now();
+    catalog.upsertDir(s.id, 'Chk/docs/sub', t, 'sub');
+    catalog.upsertFile(s.id, 'Chk/docs/sub/c.txt', 3, t, 'c'.repeat(40), t, 'c');
+    catalog.upsertFile(s.id, 'Chk/docs/sub/d.txt', 3, t, 'd'.repeat(40), t, 'd');
+    splitDocs(s, {
+      part2: [
+        { uid: 'b', name: 'b.txt', folder: false, size: 6, sha1: 'b'.repeat(40) },
+        { uid: 'sub', name: 'sub', folder: true, children: [{ uid: 'c', name: 'c.txt', folder: false, size: 3, sha1: 'c'.repeat(40) }] },
+      ],
+    });
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs/sub/d.txt'] } });
+    expect(times('c')).toBe(1);
+  });
+
+  it('a file a run moves from one part to another during the check is not a finding', async () => {
+    const s = makeSet(2);
+    splitDocs(s, { part3: [] });
+    clock(2);
+    let moved = false;
+    onVerify = (uid) => {
+      if (uid !== 'top' || moved) return;
+      moved = true;
+      // A run (the set is claimed) moves b.txt from part 2 to part 3 while the check is in work.
+      claimRun(s.id);
+      const p2 = byUid.get('part2')!;
+      const p3 = byUid.get('part3')!;
+      const b = p2.children!.pop()!;
+      p3.children!.push(b);
+      parentOf.set('b', 'part3');
+      emit({ uid: 'b', parentUid: 'part3' });
+      setTimeout(() => releaseBackupSet(s.id), 5);
+    };
+    startCheck(s.id, 'quick');
+    await finished();
+    expect(moved).toBe(true);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
+  });
+
+  for (const how of ['trashed', 'moved out of the set'] as const)
+    it(`a part ${how} outside the app during the check: what it holds is missing`, async () => {
+      const s = makeSet(2);
+      splitDocs(s);
+      clock(2);
+      const open = holdItems('p1');
+      startCheck(s.id, 'quick');
+      await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p1'));
+      if (how === 'trashed') {
+        byUid.get('part2')!.trashed = true;
+        emit({ uid: 'part2', parentUid: 'root', trashed: true });
+      } else {
+        tree.children = tree.children!.filter((c) => c.uid !== 'part2');
+        byUid.set('elsewhere', { uid: 'elsewhere', name: 'Other', folder: true, children: [byUid.get('part2')!] });
+        parentOf.set('part2', 'elsewhere');
+        emit({ uid: 'part2', parentUid: 'elsewhere' });
+      }
+      open();
+      await finished();
+      expect(lastCheck(s.id)).toMatchObject({ ok: false, counts: { missing: 1 }, samples: { missing: ['docs/b.txt'] } });
+    });
+
+  it('a part a run adds while the check runs: the folder is listed and compared again with it', async () => {
+    const s = makeSet(2);
+    splitDocs(s);
+    const open = holdItems('p1');
+    startCheck(s.id, 'quick');
+    await until(() => rowOf('docs')?.state === 'done' && verifies.includes('p1'));
+    // A run continues docs in part 3 with c.txt (record and Drive).
+    claimRun(s.id);
+    const t = Date.now();
+    tree.children!.push({ uid: 'part3', name: 'docs · part 3', folder: true, children: [{ uid: 'c', name: 'c.txt', folder: false, size: 3, sha1: 'c'.repeat(40) }] });
+    byUid = new Map();
+    index(tree);
+    catalog.addPart(s.id, 'Chk/docs', 3, 'part3');
+    catalog.upsertFile(s.id, 'Chk/docs/c.txt', 3, t, 'c'.repeat(40), t, 'c');
+    emit({ uid: 'part3', parentUid: 'root' });
+    emit({ uid: 'c', parentUid: 'part3' });
+    releaseBackupSet(s.id);
+    open();
+    await finished();
+    expect(times('c')).toBe(1);
+    expect(lastCheck(s.id)).toMatchObject({ ok: true, counts: {} });
   });
 });

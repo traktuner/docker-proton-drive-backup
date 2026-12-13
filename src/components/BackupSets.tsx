@@ -27,7 +27,7 @@ interface FileSet extends Omit<StoredSet, 'folderUid' | 'sourceMarks'> {
   /** "Check on Drive" (background job on the server): progress, or the last result. */
   check?: {
     progress: CheckProgress | null;
-    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; failed?: boolean; problems: number; checkedNodes: number; total: number | null } | null;
+    last: { level: 'quick' | 'full'; at: number; ok: boolean; cancelled: boolean; failed?: boolean; changed?: boolean; problems: number; checkedNodes: number; total: number | null } | null;
   };
 }
 
@@ -187,6 +187,7 @@ export default function BackupSets({
             if (l.ok) toast(`“${n.name}” checked on Drive: everything matches`, 'success');
             else if (l.cancelled) toast(`Check of “${n.name}” stopped`, 'info');
             else if (l.failed) toast(`Check of “${n.name}” could not run. Open Check on Drive for details.`, 'error');
+            else if (l.changed) toast(`Drive changed during the check of “${n.name}”. Check again.`, 'info');
             else toast(`Check of “${n.name}” found problems. Open Check on Drive for details.`, 'error');
           }
           if (prev?.lastStatus === 'running' && n.lastStatus !== 'running') {
@@ -860,7 +861,7 @@ export default function BackupSets({
                         <button
                           type="button"
                           className="hover:underline"
-                          style={{ color: s.check.last.ok || s.check.last.cancelled ? 'var(--muted)' : 'var(--signal-danger)' }}
+                          style={{ color: s.check.last.ok || s.check.last.cancelled || s.check.last.changed ? 'var(--muted)' : 'var(--signal-danger)' }}
                           onClick={() => setChecking({ id: s.id, name: s.name })}
                         >
                           {s.check.last.ok
@@ -869,7 +870,9 @@ export default function BackupSets({
                               ? `Check on Drive stopped ${relTime(s.check.last.at)} after ${s.check.last.checkedNodes.toLocaleString('en')} of ${(s.check.last.total ?? s.check.last.checkedNodes).toLocaleString('en')} items`
                               : s.check.last.failed
                                 ? `Check on Drive ${relTime(s.check.last.at)} could not run. Show details`
-                                : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
+                                : s.check.last.changed
+                                  ? `Drive changed during the check ${relTime(s.check.last.at)}. Check again`
+                                  : `Check on Drive ${relTime(s.check.last.at)} found problems. Show details`}
                         </button>
                       </p>
                     )

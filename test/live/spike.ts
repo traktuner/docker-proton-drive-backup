@@ -345,6 +345,34 @@ async function checkResume([rel = 'check1kb', at = '300']: string[]) {
   out({ test: 'check-resume-done', ok: res.ok, checkedNodes: res.checkedNodes, total: res.total, resumed: res.resumed, counts: res.counts, seconds: Math.round((Date.now() - t0) / 1000), activeSeconds: Math.round(res.ms / 1000), requests: res.requests });
 }
 
+/**
+ * A change made outside the check while it runs (through the app's SDK client, no claim, as
+ * Proton's own apps would): a file the check has already checked goes to the Drive trash. The
+ * check must find it (missing), never "ok". The file is restored afterwards.
+ */
+async function checkExternal([rel = 'check1kb', at = '400']: string[]) {
+  const set = backupSets.all().find((x) => x.name === `check-${rel}`);
+  if (!set?.folderUid) throw new Error(`no uploaded set check-${rel}`);
+  const dc = await import('@/server/drive-check');
+  const { getDb } = await import('@/server/db');
+  const d = await drive();
+  const t0 = Date.now();
+  const r = dc.startCheck(set.id, 'quick');
+  if (!r.ok) throw new Error(r.error);
+  while ((dc.checkProgress(set.id)?.checked ?? 0) < Number(at)) await new Promise((x) => setTimeout(x, 500));
+  const row = getDb().prepare('SELECT uid FROM drive_check_nodes WHERE set_id = ? AND done = 1 AND holds IS NULL LIMIT 1').get(set.id) as { uid: string } | undefined;
+  if (!row) throw new Error('no checked file yet');
+  const node = await d.getNode(row.uid);
+  const tr = await d.trash([row.uid]);
+  const job = JSON.parse((await import('@/server/db')).meta.get(`driveCheckJob:${set.id}`) ?? '{}');
+  out({ test: 'check-external-change', trashed: tr[0]?.ok ?? false, file: node?.name, at: dc.checkProgress(set.id)?.checked, cursorKept: !!job.events?.cursor, seconds: Math.round((Date.now() - t0) / 1000) });
+  while (dc.checkProgress(set.id)) await new Promise((x) => setTimeout(x, 1000));
+  const res = dc.lastCheck(set.id)!;
+  out({ test: 'check-external-done', ok: res.ok, changed: !!res.changed, counts: res.counts, missing: res.samples.missing, checkedNodes: res.checkedNodes, total: res.total, seconds: Math.round((Date.now() - t0) / 1000), requests: res.requests });
+  const back = await d.restoreNodes?.([row.uid]);
+  out({ test: 'check-external-restored', ok: back?.[0]?.ok ?? false });
+}
+
 /** E: a folder of 100 files moved locally: server-side move vs upload again (Mirror). */
 async function moveMeasure([count = '100']: string[]) {
   const root = path.join(LOCAL_ROOT, 'moves');
@@ -375,6 +403,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   'drive-check': driveCheck,
   'check-par': checkPar,
   'check-resume': checkResume,
+  'check-external': checkExternal,
   login,
   account,
   'trash-quota': trashQuota,

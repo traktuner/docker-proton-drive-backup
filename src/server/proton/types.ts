@@ -101,7 +101,7 @@ export interface UploadOptions {
 export interface UploadResult {
   nodeUid: string;
   revisionUid: string;
-  /** SHA-1 of exactly the bytes that were uploaded (computed in the same read). */
+  /** SHA-1 of exactly the bytes the SDK uploaded (the digest it committed; the app does not hash the file a second time). */
   sha1: string;
 }
 

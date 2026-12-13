@@ -214,7 +214,7 @@ const READ_CHUNK = 1 << 20; // 1 MiB; the SDK encrypts in 4 MiB blocks
  * on it (SDK 0.23 kept it after an upload stopped early), cancel() rejects and the
  * file stayed open.
  */
-export function fileStream(abs: string, opts: UploadOptions, hash: Hash): { stream: ReadableStream<Uint8Array>; close(): void } {
+export function fileStream(abs: string, opts: UploadOptions, hash?: Hash): { stream: ReadableStream<Uint8Array>; close(): void } {
   const rs = fs.createReadStream(abs, { highWaterMark: READ_CHUNK });
   const it = rs[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
   let read = 0;
@@ -228,7 +228,7 @@ export function fileStream(abs: string, opts: UploadOptions, hash: Hash): { stre
         }
         if (opts.throttle) await opts.throttle(value.length);
         read += value.length;
-        hash.update(value);
+        hash?.update(value);
         opts.onProgress?.(read);
         ctrl.enqueue(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
       },
@@ -239,6 +239,18 @@ export function fileStream(abs: string, opts: UploadOptions, hash: Hash): { stre
     { highWaterMark: 0 }, // pull-driven: nothing is read ahead of what the SDK asks for
   );
   return { stream, close: () => void rs.destroy() };
+}
+
+/**
+ * The SHA-1 to record for a finished upload: what the SDK reported for the bytes it
+ * sent. When the upload was pinned with expectedSha1 the SDK has verified that the
+ * digest equals it, so a finished upload proves the two are the same. Without either
+ * there is nothing trustworthy to record: fail rather than store a guess.
+ */
+export function uploadedSha1(reported: string | undefined, expected: string | undefined): string {
+  const sha1 = reported ?? expected;
+  if (!sha1) throw new DriveError('UNKNOWN', 'The upload finished but the SDK reported no digest of the content');
+  return sha1;
 }
 
 /**
@@ -345,6 +357,8 @@ export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-s
 export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
 /** For the build-patch test (PATCHES.md #12): the SDK's upload digest class. */
 export { UploadDigests as UploadDigestsForTests } from '@protontech/drive-sdk/dist/internal/upload/digests';
+export { StreamUploader as StreamUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/streamUploader';
+export { SmallFileUploader as SmallFileUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/smallFileUploader';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;
@@ -1053,7 +1067,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     file: LocalFile,
     o: UploadOptions,
   ): Promise<UploadResult> => {
-    const meta = await metadataFor(file, o);
+    // The file is hashed ONCE, by the SDK (patches 12 and 13): it reports the digest
+    // of the bytes it was given when it commits. The same bytes were hashed here a
+    // second time before. expectedSha1 is still verified by the SDK, as before.
+    let sdkSha1: string | undefined;
+    const meta = { ...(await metadataFor(file, o)), pdbOnDigests: (d: { sha1: string }) => void (sdkSha1 = d.sha1) };
     const thumbs = await thumbnailsFor(file, o);
     // One short-lived signal per upload, linked to the run's signal only while the
     // upload runs. The SDK's FileUploader adds an 'abort' listener to the signal it
@@ -1061,13 +1079,13 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     // (with its buffers) stayed reachable until the run ended — a live heap growing
     // ~4 MB/min in production. Unlinked here, each upload is collectable when done.
     const local = scopedSignal(o.signal);
-    const hash = createHash('sha1');
-    const { stream, close } = fileStream(file.abs, o, hash);
+    const { stream, close } = fileStream(file.abs, o);
     try {
       const uploader = await getUploader(meta, local.signal);
       const ctrl = await uploader.uploadFromStream(stream, thumbs);
       const done = await ctrl.completion();
-      return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1: hash.digest('hex') };
+      const sha1 = uploadedSha1(sdkSha1, o.expectedSha1);
+      return { nodeUid: done.nodeUid, revisionUid: done.nodeRevisionUid, sha1 };
     } finally {
       local.dispose();
       close(); // also when the SDK stopped early and still holds a reader

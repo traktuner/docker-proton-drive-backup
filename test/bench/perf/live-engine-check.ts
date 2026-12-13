@@ -156,7 +156,7 @@ async function main() {
     });
 
     // (2) created vs adopted; a folder the app created needs no listing in the next run.
-    await step('2 createFolder created/adopted, zero listings in run 2', async () => {
+    await step('2 createFolder created/adopted; run 2 lists nothing but the target path', async () => {
       const a1 = await d.createFolder(scratch!.uid, 'cf');
       const a2 = await d.createFolder(scratch!.uid, 'cf');
       check(a1.created === true, 'first create reports created: true');
@@ -176,8 +176,11 @@ async function main() {
       const r2 = await runSet(d, spec);
       const listings = (await requests(LISTING)) - l0;
       check(r2.ok && r2.newCount === 2, `run 2 ok (${r2.message})`);
-      check(listings === 0, `run 2 made ${listings} listing request(s)`);
-      return 'created/adopted reported correctly; run 2 uploaded 2 files with 0 listing requests';
+      // The one listing is the target path "/pdb-perf-engine-check", looked up under the root at the
+      // start of every run (deliberate: a target renamed or moved on Drive must be noticed).
+      // Neither the set folder nor the created subfolder is listed.
+      check(listings === 1, `run 2 made ${listings} listing request(s), expected 1 (the target path under the root)`);
+      return 'created/adopted reported correctly; run 2 uploaded 2 files, its only listing was the target path under the root';
     });
 
     // (3) Mirror: 3 deletions through the batched read; a node renamed on Drive is skipped.
@@ -206,7 +209,7 @@ async function main() {
       return `3 trashed, renamed one kept; run 2 made ${req} request(s)`;
     });
 
-    await step('3b a rename between the read and the trash is caught by the re-read (window 1 ms)', async () => {
+    await step('3b a rename between the read and the trash is caught by the re-read (window 3 s)', async () => {
       const src = path.join(LOCAL_ROOT, 'perf-check-window');
       fs.rmSync(src, { recursive: true, force: true });
       for (let i = 1; i <= 3; i++) writeLocal(src, `w/w${i}.txt`, `w${i}`);
@@ -224,11 +227,11 @@ async function main() {
         if (!renamed && u.includes(uids[2])) {
           renamed = true;
           await d.rename(uids[2], 'w3-renamed-in-between.txt');
-          await sleep(5);
+          await sleep(3100); // the read is now older than the window: the engine must read again
         }
         return res;
       };
-      process.env.PDB_IDENTITY_WINDOW_MS = '1';
+      process.env.PDB_IDENTITY_WINDOW_MS = '3000'; // long enough for the re-read itself to finish inside it
       try {
         const r2 = await runSet(d, spec);
         check(renamed, 'the rename happened between the read and the trash');

@@ -985,14 +985,19 @@ export function engineActivity() {
 }
 
 export async function runSet(drive: DriveService, specIn: RunSpec, hooks: RunHooks = {}): Promise<DeltaResult> {
+  const cleanups: (() => void)[] = [];
   try {
-    return await runSetImpl(drive, specIn, hooks);
+    return await runSetImpl(drive, specIn, hooks, cleanups);
   } finally {
+    for (const c of cleanups) c();
     activeRuns.delete(specIn.setId);
   }
 }
 
-async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks): Promise<DeltaResult> {
+/** "40 s", "3 min" */
+const shortDuration = (ms: number) => (ms < 90_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`);
+
+async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks, cleanups: (() => void)[]): Promise<DeltaResult> {
   const spec = { ...specIn };
   const log = hooks.log ?? (() => {});
   const shouldCancel = hooks.shouldCancel ?? (() => false);
@@ -1087,6 +1092,23 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks)
     if (where) parts.push(where);
     hooks.onProgress?.({ doneFiles, totalFiles: 0, doneBytes, totalBytes: 0, current: parts.join(' · '), bytesPerSec: speed(doneBytes) });
   };
+  // Network outage: the SDK's requests wait for the network (proton/http-client.ts,
+  // bounded), so uploads keep their drafts and continue. Nothing progresses meanwhile:
+  // say why in the status, and log when it starts and ends.
+  let offlineLogged = 0;
+  const netTimer = setInterval(() => {
+    const since = drive.offlineSince?.() ?? 0;
+    if (since && since !== offlineLogged) {
+      offlineLogged = since;
+      log('Proton is unreachable — waiting for the network; uploads continue where they stopped.');
+    } else if (!since && offlineLogged) {
+      log(`Network back after ${shortDuration(Date.now() - offlineLogged)}.`);
+      offlineLogged = 0;
+    }
+    if (since) report(`waiting for the network (Proton unreachable for ${shortDuration(Date.now() - since)})`, true);
+  }, Number(process.env.PDB_NETWORK_TICK_MS) || 2000);
+  netTimer.unref?.();
+  cleanups.push(() => clearInterval(netTimer));
   const noteFailed = (rel: string, reason: string) => {
     failedCount++;
     if (failedFiles.length < FAILED_SAMPLE_CAP) failedFiles.push({ rel, reason });

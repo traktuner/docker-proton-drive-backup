@@ -792,6 +792,22 @@ A fast disk with a slow uplink does not make memory grow; the scan waits for the
 uploads. To use less memory, lower the parallel uploads or turn on **Skip
 thumbnails** for a set (thumbnails decode each image, one at a time).
 
+## Network outages
+
+When Proton cannot be reached (router restart, DNS down, no route), a running
+backup waits for the network instead of failing. The run shows *waiting for the
+network*, and each upload continues where it stopped: the blocks already uploaded
+are kept, and the file does not start over. The wait ends when the network is
+back, when you cancel the run, or after 30 minutes (`PDB_OFFLINE_WAIT_MINUTES`).
+After that, requests fail as before, and the files that could not be uploaded are
+retried on the next run.
+
+Only failures to connect are waited out. TLS and certificate errors, error answers
+from Proton and connections that break after the request was sent are handled as
+before. Moving items to the Drive trash (Mirror), moves and renames never wait:
+they rely on a check made just before, so they fail and run again next time.
+Nothing is deleted while Proton is unreachable.
+
 ## Environment variables
 
 | Variable | Default | Purpose |
@@ -809,6 +825,7 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
 | `PDB_SDK_BUFFERED_BLOCKS` | `6` | Encrypted 4 MiB blocks the SDK keeps ready per file (upstream 15). Lower uses less memory per upload |
 | `PDB_ENTITY_CACHE` / `PDB_CRYPTO_CACHE` | `5000` / `200` | Entries in the SDK's node and key caches |
+| `PDB_OFFLINE_WAIT_MINUTES` | `30` | How long a backup waits for the network during an outage before requests fail. `0` turns the wait off. See [Network outages](#network-outages) |
 | `PDB_DIR_BACKLOG_CAP` | `100000` | Empty folders queued for creation before the scan waits (about 10 MiB per 100,000) |
 | `PDB_ENABLE_DOWNLOAD` | unset | `1` enables `GET /api/drive/download`, for tests and diagnostics. It exposes Drive content to anyone who can reach the port |
 | `PDB_DEBUG` | unset | `1` logs SDK requests and debug messages |

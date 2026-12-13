@@ -1014,6 +1014,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
 
   const drive: DriveService = {
     rateLimitedAt: () => last429At,
+    offlineSince: () => httpClient.offlineSince(),
     root: () => guard(async () => toRemote(await sdk.getMyFilesRootFolder())),
     async getNode(uid) {
       return guard(async () => {

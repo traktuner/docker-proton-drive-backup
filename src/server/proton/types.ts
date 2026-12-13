@@ -109,6 +109,8 @@ export interface UploadResult {
 export interface DriveService {
   /** When Proton last answered 429 (rate limit), epoch ms; 0 = never. */
   rateLimitedAt?(): number;
+  /** Since when Proton has been unreachable (network outage, requests are waiting), epoch ms; 0 = reachable. */
+  offlineSince?(): number;
   /** The "My files" root folder. */
   root(): Promise<RemoteNode>;
   /** Fresh node metadata, or null if Drive confirms the node does not exist. */

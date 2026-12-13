@@ -905,6 +905,17 @@ next run tries again.
 | `PDB_DETECT_MOVES` | on | `0` uploads moved or renamed files again instead of moving or copying them on Drive |
 | `PDB_SMALL_FILE_UPLOAD` | on | `0` turns off the one-request upload of files under 128 KiB |
 | `PDB_PACK_SIZE_MIB` | `32` | Size of the data blocks of Versioned sets, 4 to 128 MiB |
+| `PDB_PACK_UPLOADS` | `2` | Data blocks of a Versioned set uploaded at the same time, 1 to 3. Two measured as fast as the file mode (5.0 against 4.9 MB/s on 2 GB, one alone 4.0): the SDK starts another upload only while less than 40 MiB are in flight, so a third rarely adds anything |
+| `PDB_ARCHIVE_DIR` | `/data/archive` | Where Versioned sets keep their local working state (restic cache, indexes). Keep it on the persistent volume |
+| `PDB_INDEXED_VERSIONS` | `3` | Versions of a Versioned set whose file list the app keeps ready for browsing |
+| `PDB_FOLDER_SIZE_TIMEOUT_MS` | `300000` | Time limit of the request for Proton's folder size ("On Drive: X") |
+| `PDB_MOVE_CAP` | `20000` | Moved or renamed files held in memory per run before the rest is uploaded as new |
+| `PDB_UPLOAD_RETRY_BASE_MS` | `2000` | First wait before an upload is retried (doubles each time) |
+| `PDB_RATE_LIMIT_COOLDOWN_MS` | `60000` | Quiet time without a 429 before the number of parallel uploads grows by one again |
+| `PDB_IDENTITY_WINDOW_MS` | `30000` | How old a read of a Drive item may be when Mirror trashes or moves it. Older reads are repeated first |
+| `PDB_OFFLINE_RETRY_MS` / `PDB_NETWORK_TICK_MS` | `5000` / `2000` | During a network outage: pause between connection attempts / refresh of the status line |
+| `PDB_MAX_REPACK`, `PDB_COMPACT_BUDGET`, `PDB_COMPACT_MIN_SHARE`, `PDB_VERIFY_PARTS`, `PDB_ARCHIVE_HOLD_MS`, `PDB_ARCHIVE_RETRY_MS` | `4G`, `4 GiB`, `0.25`, `52`, built in | Maintenance of Versioned sets (repack size, repair budget and threshold, verification parts, lock hold and retry times). The defaults are meant for everyone; change them only on advice |
+| `PDB_SCAN_FORCE_PARALLEL` | unset | `1` makes the scan of local folders always stat in parallel (testing) |
 
 `PROTON_DRIVE_CLI`, `PROTON_DRIVE_CREDENTIALS_STORE`, `PROTON_DRIVE_LOG_LEVEL` and
 `BUN_JSC_forceRAMSize` were used by the 0.x releases and are now ignored. Leaving
@@ -981,8 +992,8 @@ See [docs/RELEASING.md](docs/RELEASING.md).
 | Push to `main` | `main`, `<sha>` (untested) |
 | Manual run on a branch | `<branch>`, `<sha>` (untested) |
 
-Pin `:1` to follow all 1.x releases, `:1.0` for 1.0.x fixes only, or an exact
-version. The 0.x releases were tagged `<cliVersion>-<revision>`, for example
+Pin `:2` to follow all 2.x releases, `:2.0` for 2.0.x fixes only, or an exact
+version such as `:2.0.0`. The 0.x releases were tagged `<cliVersion>-<revision>`, for example
 `0.9.0-21`.
 
 ## API

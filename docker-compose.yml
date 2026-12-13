@@ -6,8 +6,8 @@ services:
   proton-drive:
     container_name: proton-drive-backup
 
-    # `latest` follows releases. To pin, use `:1` (all 1.x), `:1.0` (fixes only)
-    # or an exact version such as `:1.0.0` (docs/RELEASING.md).
+    # `latest` follows releases. To pin, use `:2` (all 2.x), `:2.0` (fixes only)
+    # or an exact version such as `:2.0.0` (docs/RELEASING.md).
     image: ghcr.io/traktuner/docker-proton-drive-backup:latest
     # Or build locally instead of pulling:
     # build: .
@@ -128,6 +128,16 @@ services:
       # - OIDC_CLIENT_SECRET_FILE=/run/secrets/pdb_oidc_secret
       # - OIDC_AUTHZ=idp                     # idp: Keycloak decides; claims: + groups/roles below
       # - OIDC_ALLOWED_GROUPS=/backup-admins
+      # - OIDC_BUTTON_LABEL=Login with SSO   # text of the sign-in button
+      # - OIDC_AUTO_REDIRECT=true            # skip the sign-in page (SSO only, no password)
+      # - WEB_SESSION_SSO_RECHECK=5m         # how often the IdP is asked again (1m-1h)
+
+      # Tuning for your connection (README -> "Tuning for your connection"). Defaults
+      # suit most setups; raise these on a fast uplink.
+      # - PDB_SDK_BUFFERED_BLOCKS=6          # blocks kept ready per file; 4 more than this upload at once
+      # - PDB_PACK_UPLOADS=2                 # Versioned sets: data blocks uploaded at once (1-3; 2 is as fast as it gets, see README)
+      # - PDB_OFFLINE_WAIT_MINUTES=30        # how long a backup waits out a network outage (0 = off)
+      # Parallel file uploads of Add new, Backup and Mirror sets: Settings -> Parallel uploads (default 5).
 
       # Repo used for the in-app "container update available?" check. Override if
       # you run a fork.

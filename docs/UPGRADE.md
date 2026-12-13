@@ -16,8 +16,8 @@ backup sets stay exactly as they are.
    docker compose pull && docker compose up -d
    ```
 
-   If you pin a version tag, change it first: `:1` follows all 1.x releases,
-   `:1.0` only 1.0.x fixes, `:1.0.0` exactly this release. Containers on `:latest`
+   If you pin a version tag, change it first: `:2` follows all 2.x releases,
+   `:2.0` only 2.0.x fixes, `:2.0.0` exactly this release. Containers on `:latest`
    get it with the pull. (From 1.0 on, tags are plain versions; the 0.x shape
    `<version>-<revision>` is published once more as `1.0.0-1`, only so that 0.x
    containers show the update.)

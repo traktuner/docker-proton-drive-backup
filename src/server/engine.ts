@@ -1783,6 +1783,44 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     if (all) await Promise.all(dirLane);
   };
 
+  /**
+   * A file with the recorded size but another modification time: the same content?
+   * Against our recorded digest, or (catalog rows from CLI-era releases have none)
+   * against Drive's. Same → only the time is recorded; otherwise it is uploaded.
+   */
+  const HASH_POOL = 4;
+  const hashing = new Set<Promise<void>>();
+  let hashError: unknown = null;
+  const checkDrifted = async (f: { abs: string; rel: string; size: number; mtimeMs: number }, cat: CatalogFile) => {
+    let known = cat.sha1;
+    let uid = cat.nodeUid ?? null;
+    let localSha1: string | undefined;
+    try {
+      if (!known) {
+        uid ??= (await ctx.lookup(path.posix.dirname(f.rel), path.posix.basename(f.rel)))?.uid ?? null;
+        const remote = uid ? await drive.getNode(uid) : null;
+        known = remote && !remote.trashed ? remote.sha1 : null;
+      }
+      const local = known ? await sha1File(f.abs) : null;
+      localSha1 = local ?? undefined;
+      if (known && local === known) {
+        unchangedCount++;
+        record(f.rel, f.size, f.mtimeMs, local, uid); // refresh mtime: no hashing next time
+        return;
+      }
+    } catch (e) {
+      if (driveErrorCode(e) === 'UNAUTHENTICATED') {
+        sessionDead = true;
+        return;
+      }
+      // Could not compare (unreadable/remote error): upload it.
+    }
+    // The walk has stopped meanwhile (cancel, expired session): start no upload.
+    if (sessionDead || shouldCancel() || hashError) return;
+    changedCount++;
+    await schedule(() => processFile(f, 'changed', cat, localSha1));
+  };
+
   log('Comparing against catalog…');
   report('scanning', true);
   let walkError: unknown = null;
@@ -1828,31 +1866,18 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
       let localSha1: string | undefined;
       if (spec.mode === 'add' && cat) verdict = 'unchanged'; // add never updates
       if (verdict === 'hash') {
-        // Same size, mtime drifted. Compare content: against our recorded digest, or
-        // (catalog rows from CLI-era releases have none) against Drive's.
-        let known = cat!.sha1;
-        let uid = cat!.nodeUid ?? null;
-        try {
-          if (!known) {
-            uid ??= (await ctx.lookup(path.posix.dirname(file.rel), path.posix.basename(file.rel)))?.uid ?? null;
-            const remote = uid ? await drive.getNode(uid) : null;
-            known = remote && !remote.trashed ? remote.sha1 : null;
-          }
-          const local = known ? await sha1File(file.abs) : null;
-          localSha1 = local ?? undefined;
-          if (known && local === known) {
-            unchangedCount++;
-            record(file.rel, file.size, file.mtimeMs, local, uid); // refresh mtime: no hashing next time
-            continue;
-          }
-        } catch (e) {
-          if (driveErrorCode(e) === 'UNAUTHENTICATED') {
-            sessionDead = true;
-            break outer;
-          }
-          // Could not compare (unreadable/remote error): fall through and upload.
-        }
-        verdict = 'changed';
+        // Same size, mtime drifted: compare the content off the walk, HASH_POOL files
+        // at a time (each holds one 1 MiB read buffer), so the walk goes on meanwhile.
+        while (hashing.size >= HASH_POOL) await Promise.race(hashing);
+        if (sessionDead || hashError) break outer;
+        const f = { abs: file.abs, rel: file.rel, size: file.size, mtimeMs: file.mtimeMs };
+        const p: Promise<void> = checkDrifted(f, cat!)
+          .catch((e) => {
+            hashError ??= e; // a database failure: stops the walk like any other
+          })
+          .finally(() => hashing.delete(p));
+        hashing.add(p);
+        continue;
       }
       if (verdict === 'new' && spec.mode === 'add') {
         // Add mode: "exists on Drive" decides, never content. One listing per folder
@@ -1900,12 +1925,16 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     removed?.finish();
     await drainDirs(true);
   }
+  // Drifted files still being compared may schedule uploads: before anything waits on those.
+  await Promise.allSettled([...hashing]);
+  if (hashError) throw hashError;
   } catch (e) {
     walkError = e; // scanner or database failure: stop, but let in-flight work settle first
   }
   // Nothing this run started may outlive it (a cancelled run's folder lane once kept
   // creating folders after the run had returned and the lock was released).
   if (walkError || cancelled || sessionDead) laneStop = true;
+  await Promise.allSettled([...hashing]);
   await Promise.allSettled([...dirLane]);
   await Promise.allSettled([...inflight]);
   if (walkError) throw walkError;

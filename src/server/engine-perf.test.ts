@@ -336,3 +336,51 @@ describe('F5: Mirror deletions and moves read nodes in batches', () => {
     expect(drive.calls.getNode).toBe(1);
   });
 });
+
+describe('mtime-drifted files are compared in a small pool, off the walk', () => {
+  it('same results as before: unchanged ones get the new time, changed ones a new revision', async () => {
+    const t1 = Date.now() - 3_600_000;
+    for (let i = 0; i < 12; i++) write(`h/f${String(i).padStart(2, '0')}.txt`, `same size ${i % 10}`, t1);
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    // New time for all; new content (same size) for every third one.
+    const t2 = Date.now() - 60_000;
+    for (let i = 0; i < 12; i++) write(`h/f${String(i).padStart(2, '0')}.txt`, i % 3 === 0 ? `SAME SIZE ${i % 10}` : `same size ${i % 10}`, t2);
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect([r.unchangedCount, r.changedCount]).toEqual([8, 4]);
+    expect(drive.calls.uploadRevision).toBe(4);
+    expect(drive.calls.uploadNew).toBe(0);
+    const base = relBaseFor(spec.subfolder, src);
+    for (let i = 0; i < 12; i++) expect(Math.abs(catalog.getFile(spec.setId, `${base}/h/f${String(i).padStart(2, '0')}.txt`)!.mtimeMs - t2)).toBeLessThan(2000);
+    drive.reset();
+    const r3 = await runSet(drive, spec); // the new times are recorded: nothing to hash or upload
+    expect([r3.unchangedCount, r3.changedCount, drive.calls.uploadRevision]).toEqual([12, 0, 0]);
+  });
+
+  it('the walk goes on while a drifted file is still being compared (a slow Drive read for a CLI-era row)', async () => {
+    write('a-slow.txt', 'cli era', Date.now() - 3_600_000);
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    const slow = drive.at(remote(spec, 'a-slow.txt'))!;
+    // A CLI-era row: no digest recorded, so Drive's digest is read for the comparison.
+    getDb().prepare('UPDATE backup_catalog SET sha1 = NULL WHERE set_id = ? AND rel = ?').run(spec.setId, `${relBaseFor(spec.subfolder, src)}/a-slow.txt`);
+    write('a-slow.txt', 'cli era', Date.now() - 60_000); // same content, new time
+    write('z-new.txt', 'new file after it in the walk');
+    const events: string[] = [];
+    const g = drive.getNode.bind(drive);
+    drive.getNode = async (uid: string) => {
+      if (uid !== slow.uid) return g(uid);
+      events.push('slow read starts');
+      await new Promise((res) => setTimeout(res, 300));
+      events.push('slow read ends');
+      return g(uid);
+    };
+    drive.onUploadStart = () => events.push('upload z-new');
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(events).toEqual(['slow read starts', 'upload z-new', 'slow read ends']);
+    expect([r.unchangedCount, r.newCount, r.changedCount]).toEqual([1, 1, 0]);
+  });
+});

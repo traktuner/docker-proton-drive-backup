@@ -30,9 +30,9 @@ describe('takeAutoRedirect', () => {
     expect(takeAutoRedirect(() => s, 2_000_000)).toBe(true);
     expect(takeAutoRedirect(() => s, 1_000_000)).toBe(true);
   });
-  it('blocked storage still redirects', () => {
-    expect(takeAutoRedirect(() => { throw new Error('SecurityError'); }, 1)).toBe(true);
+  it('blocked storage does not redirect (the loop guard could not work)', () => {
+    expect(takeAutoRedirect(() => { throw new Error('SecurityError'); }, 1)).toBe(false);
     const s = { getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); } };
-    expect(takeAutoRedirect(() => s, 1)).toBe(true);
+    expect(takeAutoRedirect(() => s, 1)).toBe(false);
   });
 });

@@ -20,7 +20,7 @@ export const AUTO_GAP_MS = 60_000;
  * True, and remembered, unless an automatic redirect already ran in the last
  * minute (stops a loop, for example when the browser drops the session cookie).
  * Pass `() => window.sessionStorage` (reading it can throw when storage is
- * blocked); a blocked storage allows the redirect.
+ * blocked); a blocked storage means no automatic redirect.
  */
 export function takeAutoRedirect(storage: () => Pick<Storage, 'getItem' | 'setItem'>, now = Date.now()): boolean {
   try {
@@ -29,7 +29,9 @@ export function takeAutoRedirect(storage: () => Pick<Storage, 'getItem' | 'setIt
     if (last && now - last >= 0 && now - last < AUTO_GAP_MS) return false;
     store.setItem(AUTO_KEY, String(now));
   } catch {
-    /* storage blocked */
+    // Storage blocked: the once-a-minute guard cannot work, so no automatic redirect
+    // (the sign-in button stays). Better one click than a possible loop.
+    return false;
   }
   return true;
 }

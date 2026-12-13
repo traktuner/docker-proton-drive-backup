@@ -96,7 +96,7 @@ too, so a typo cannot silently mean "not set". Kubernetes service-link variables
 | `OIDC_SCOPES` | `openid profile email` | Must contain `openid`; `offline_access` is refused |
 | `OIDC_ID_TOKEN_ALG` | IdP's advertised algorithms | Pin one ID token algorithm (`RS256`, `ES256`, …). `HS*` and `none` are never accepted |
 | `OIDC_BUTTON_LABEL` | `Sign in with single sign-on` | Text of the sign-in button |
-| `OIDC_AUTO_REDIRECT` | `false` | Go straight to the identity provider, also when a session ends (idle, maximum, or the check after a container restart), so a live IdP session signs you in again without a click. Not after a sign-in error or a sign-out, and at most once a minute. Only with `AUTH_METHODS=oidc` |
+| `OIDC_AUTO_REDIRECT` | `false` | Go straight to the identity provider, also when a session ends (idle, maximum, or the check after a container restart), so a live IdP session signs you in again without a click. Not after a sign-in error or a sign-out, at most once a minute, and not when the browser blocks storage for the tab (then the button stays). Only with `AUTH_METHODS=oidc` |
 | `OIDC_IDP_LOGOUT` | `true` | Signing out also ends the session at the identity provider |
 | `WEB_SESSION_PASSWORD_IDLE` / `_MAX` | `24h` / `7d` | Password sessions: end after this long without use / at the latest |
 | `WEB_SESSION_SSO_IDLE` / `_MAX` | `1h` / `12h` | Single sign-on sessions, the same |

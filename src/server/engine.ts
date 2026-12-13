@@ -666,6 +666,13 @@ class RunContext {
       if (n && n.kind !== 'folder' && create && this.write && this.spec.mode === 'mirror' && catalog.getFile(this.spec.setId, rel)?.nodeUid === n.uid) {
         // Mirror: our own file was replaced locally by a folder of the same name. The
         // file is gone locally (Mirror trashes it anyway); trash it now so the folder fits.
+        // Identity read again right before the trash call (the listing it came from may
+        // be old, for example from before a network outage): still our file, still here.
+        const fresh = await this.drive.getNode(n.uid);
+        const parents = await this.folders(parentRel, false);
+        if (!fresh || fresh.trashed || fresh.name !== name || fresh.kind === 'folder' || !parents.includes(fresh.parentUid ?? '')) {
+          throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs (it changed on Drive, so it was not moved to the trash)`);
+        }
         const [res] = await this.drive.trash([n.uid]);
         if (!res?.ok) throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs (could not move it to the trash: ${res?.error ?? 'unknown'})`);
         catalog.remove(this.spec.setId, [rel]);

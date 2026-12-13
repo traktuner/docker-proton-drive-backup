@@ -119,7 +119,7 @@ async function doRun(id: string, req: RunRequest): Promise<void> {
 function errorText(e: unknown): string {
   const code = (e as { code?: string })?.code;
   if (code === 'UNAUTHENTICATED') return 'Proton session expired — reconnect to Proton Drive to resume backups. Your backup set is unchanged.';
-  if (code === 'NETWORK') return 'Network error talking to Proton — the run stopped; nothing was deleted. It resumes on the next run.';
+  if (code === 'NETWORK') return 'Network error talking to Proton — the run stopped. What was already done stays done, and nothing more is deleted. It resumes on the next run.';
   if (code === 'RATE_LIMITED') return 'Proton is rate-limiting this account — the run stopped; it resumes on the next run.';
   return e instanceof Error ? e.message.split('\n')[0].slice(0, 300) : String(e);
 }

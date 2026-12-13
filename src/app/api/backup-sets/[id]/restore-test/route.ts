@@ -12,7 +12,7 @@ const g = globalThis as unknown as { __pdRestoreTest?: boolean };
  * Restore test: downloads a random sample of this set's backed-up files from
  * Drive and compares them byte for byte with the local originals. Read-only on
  * Drive and on the catalog, so it may run next to a backup. `?files=` (default
- * 20, at most 200).
+ * 5, at most 200).
  */
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -24,7 +24,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   try {
     const blocked = await writeGate();
     if (blocked) return Response.json({ error: blocked }, { status: 409 });
-    const files = Number(new URL(req.url).searchParams.get('files')) || 20;
+    const files = Number(new URL(req.url).searchParams.get('files')) || 5;
     const res = await restoreTest(await drive(), specFor(set), { files });
     return Response.json(res, { status: res.mismatched.length ? 502 : 200 });
   } finally {

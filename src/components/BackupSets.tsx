@@ -278,9 +278,9 @@ export default function BackupSets({
   const testRestore = async (id: string) => {
     const name = sets.find((s) => s.id === id)?.name;
     setRestoring((prev) => new Set(prev).add(id));
-    toast(`Restore test${name ? ` for “${name}”` : ''}: downloading 20 random files from Drive…`, 'info');
+    toast(`Restore test${name ? ` for “${name}”` : ''}: downloading 5 random files from Drive…`, 'info');
     try {
-      const res = await fetch(`/api/backup-sets/${id}/restore-test?files=20`, { method: 'POST' });
+      const res = await fetch(`/api/backup-sets/${id}/restore-test?files=5`, { method: 'POST' });
       const d = await res.json();
       if (d.error) throw new Error(d.error);
       toast(d.message, d.ok ? 'success' : d.tested === 0 ? 'info' : 'error');
@@ -725,7 +725,7 @@ export default function BackupSets({
                         onClick={() => setChecking({ id: s.id, name: s.name })}
                         disabled={restoring.has(s.id)}
                         className="pbtn pbtn--ghost px-2.5 py-1.5 text-[0.8125rem]"
-                        title="Check this backup on Drive (quick or full), or run a test restore of 20 random files. Changes nothing; works during a backup."
+                        title="Check this backup on Drive (quick or full), or run a test restore of 5 random files. Changes nothing; works during a backup."
                       >
                         {restoring.has(s.id) ? 'Testing…' : 'Check on Drive'}
                       </button>

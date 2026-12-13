@@ -62,7 +62,7 @@ export function checkProgressLine(p: CheckProgress): string {
 /**
  * "Check on Drive" for a file-mode set: Quick (structure, signatures, metadata,
  * the first block of every file), Full (every byte), or the classic test restore
- * of 20 random files. Read-only. The check is a background job on the server:
+ * of 5 random files. Read-only. The check is a background job on the server:
  * closing this dialog or the browser does not stop it, and it continues after a
  * restart. It pauses while any set runs or restores.
  */
@@ -218,7 +218,7 @@ export default function DriveCheck({
             </div>
             <div className="rounded-lg border border-[color:var(--border)] p-3">
               <p className="font-medium">Test restore</p>
-              <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">Downloads 20 random files and compares them byte for byte with the files on your disk.</p>
+              <p className="mt-0.5 text-[0.8125rem] text-[color:var(--muted)]">Downloads 5 random files and compares them byte for byte with the files on your disk.</p>
               <button
                 onClick={() => {
                   onTestRestore();

@@ -726,7 +726,7 @@ files. A full check also downloads every byte.
 
 ## Test restore
 
-**Test restore** (under **Check on Drive**) downloads 20 random backed-up files from Drive,
+**Test restore** (under **Check on Drive**) downloads 5 random backed-up files from Drive,
 decrypted exactly as a restore would, and compares them byte for byte with the
 originals. It changes nothing and can run during a backup. Files over 512 MiB are
 not sampled, and files that changed locally since the backup are skipped. The API
@@ -925,7 +925,7 @@ sign-in routes needs the session cookie (or HTTP Basic auth with the password).
 | POST | `/api/backup-sets/:id/cancel` · `/pause` | Cancel or pause a running set |
 | POST | `/api/backup-sets/:id/verify` | Check the catalog against Drive; `?content=1` also compares the SHA-1 of every file |
 | POST | `/api/backup-sets/:id/dry-run` | Preview the next run |
-| POST | `/api/backup-sets/:id/restore-test?files=` | Test restore (default 20 files, at most 200) |
+| POST | `/api/backup-sets/:id/restore-test?files=` | Test restore (default 5 files, at most 200) |
 | GET/POST/DELETE | `/api/backup-sets/:id/drive-check?level=quick\|full` | Check on Drive: state and last result, start, cancel |
 | GET/POST | `/api/config` | Export or import backup sets as YAML |
 | GET/POST | `/api/versioned-sets` | List Versioned sets, or create one from a draft |

@@ -2101,7 +2101,7 @@ export async function restoreTest(
   spec: RunSpec,
   opts: { files?: number; maxFileBytes?: number; tmpDir?: string; shouldCancel?: () => boolean } = {},
 ): Promise<RestoreTestResult> {
-  const n = Math.min(200, Math.max(1, opts.files ?? 20));
+  const n = Math.min(200, Math.max(1, opts.files ?? 5));
   const maxFileBytes = opts.maxFileBytes ?? 512 * 1024 * 1024;
   const res: RestoreTestResult = { ok: false, tested: 0, identical: 0, mismatched: [], skipped: 0, bytes: 0, message: '' };
   if (!drive.download || !drive.revisions) {

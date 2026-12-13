@@ -417,7 +417,10 @@ export default function BackupSets({
 
   return (
     <>
-    {checking && <DriveCheck setId={checking.id} name={checking.name} onClose={() => setChecking(null)} onTestRestore={() => testRestore(checking.id)} />}
+    {checking && <DriveCheck setId={checking.id} name={checking.name} onClose={() => {
+          setChecking(null);
+          load(); // a check started in the dialog shows its progress in the row
+        }} onTestRestore={() => testRestore(checking.id)} />}
     <ul className="grid grid-cols-1 items-start gap-2 xl:grid-cols-2">
       {allSets.map((s) => {
         if (isVersioned(s))

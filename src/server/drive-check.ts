@@ -1141,7 +1141,10 @@ async function folder(ctx: Ctx, f: Folder, relocatedAt: number | null = null): P
   try {
     checkSet(ctx);
     kids.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0));
-    const expected = f.expected ? expectedFolder(ctx.set.id, ctx.set.sub, f.rel) : undefined;
+    // Known to the record now, not only when the parent was listed: a run may have added the folder to the record since
+    // (then it is compared with the record like any other). Folders split into "· part N" keep their own rules.
+    const knownNow = !!f.expected || (f.rel !== '' && !f.split && !f.rel.split('/').some((n) => / · part \d+$/.test(n)) && inRecord(ctx.set.id, ctx.set.sub, f.rel));
+    const expected = knownNow ? expectedFolder(ctx.set.id, ctx.set.sub, f.rel) : undefined;
     const byName = new Map((expected?.children ?? []).map((c) => [c.name, c]));
     /** The subfolders to walk (rows that exist already stay as they are). */
     const addSubfolders = () => {

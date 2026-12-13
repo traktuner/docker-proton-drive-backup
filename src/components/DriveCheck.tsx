@@ -93,13 +93,15 @@ export default function DriveCheck({
   useEffect(() => {
     void load();
   }, [load]);
+  const otherBusy = !!state?.other;
   useEffect(() => {
-    if (!state?.progress) return;
+    // Also while another set is being checked: Start becomes possible when that check ends.
+    if (!state?.progress && !otherBusy) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') void load();
     }, 2000);
     return () => clearInterval(t);
-  }, [state?.progress, load]);
+  }, [state?.progress, otherBusy, load]);
   useEffect(() => {
     if (!open) {
       const t = setTimeout(onClose, 250);

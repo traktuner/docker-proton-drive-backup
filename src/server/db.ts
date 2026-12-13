@@ -259,6 +259,8 @@ function ensureIndexes(db: DatabaseSync) {
     split    INTEGER NOT NULL,       -- 1: continued in "<name> · part N" folders
     PRIMARY KEY (set_id, rel)
   )`);
+  // The folders still to do, without reading past the done ones on a huge set.
+  db.exec(`CREATE INDEX IF NOT EXISTS drive_check_open ON drive_check_folders (set_id, rel) WHERE state != 'done'`);
 }
 
 function snapshotOnce(db: DatabaseSync) {

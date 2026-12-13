@@ -101,6 +101,12 @@ export async function createRuntime(opts) {
       op('sdk', 'getNode', { uid });
       return n ? view(n) : null;
     },
+    async getNodes(uids) {
+      need();
+      const st = load();
+      op('sdk', 'getNodes', { count: uids.length });
+      return new Map(uids.map((uid) => [uid, st.nodes[uid] ? view(st.nodes[uid]) : null]));
+    },
     async *children(uid) {
       need();
       const st = load();
@@ -112,12 +118,12 @@ export async function createRuntime(opts) {
       return mutate((st) => {
         const ex = child(st, parentUid, name);
         if (ex) {
-          if (ex.kind === 'folder') return view(ex);
+          if (ex.kind === 'folder') return { ...view(ex), created: false };
           throw new DriveError('NAME_CONFLICT', 'exists', { existingUid: ex.uid });
         }
         const n = add(st, parentUid, name, 'folder');
         op('sdk', 'createFolder', { name });
-        return view(n);
+        return { ...view(n), created: true };
       });
     },
     async uploadNew(parentUid, name, f, o) {

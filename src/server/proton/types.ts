@@ -117,8 +117,12 @@ export interface DriveService {
   getNode(uid: string): Promise<RemoteNode | null>;
   /** Children of a folder (not trashed), streamed page by page. */
   children(folderUid: string, signal?: AbortSignal): AsyncIterable<RemoteNode>;
-  /** Create a folder; if a FOLDER with that name already exists, return it. */
-  createFolder(parentUid: string, name: string): Promise<RemoteNode>;
+  /**
+   * Create a folder; if a FOLDER with that name already exists, return it.
+   * `created`: true only if this call made a new (empty) folder, false if it returned
+   * an existing one; absent if the implementation cannot tell (treated as unknown).
+   */
+  createFolder(parentUid: string, name: string): Promise<RemoteNode & { created?: boolean }>;
   /** Upload a new file. Throws DriveError NAME_CONFLICT (with existingUid) if the name is taken. */
   uploadNew(parentUid: string, name: string, file: LocalFile, opts: UploadOptions): Promise<UploadResult>;
   /** Upload a new revision of an existing file node. */

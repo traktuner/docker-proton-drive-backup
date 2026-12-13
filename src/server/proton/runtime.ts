@@ -1053,14 +1053,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     createFolder: (parentUid, name) =>
       guard(async () => {
         try {
-          return toRemote(await sdk.createFolder(parentUid, name));
+          return { ...toRemote(await sdk.createFolder(parentUid, name)), created: true };
         } catch (e) {
           const m = mapError(e);
           if (m.code !== 'NAME_CONFLICT' || !m.existingUid || m.existingIsDraft) throw m;
           await entitiesCache.removeEntities([`node-${m.existingUid}`]).catch(() => {});
           const ex = toRemote(await sdk.getNode(m.existingUid));
           if (ex.kind !== 'folder' || ex.parentUid !== parentUid || ex.trashed || ex.name !== name) throw m;
-          return ex;
+          return { ...ex, created: false };
         }
       }),
     uploadNew: (parentUid, name, file, o) =>

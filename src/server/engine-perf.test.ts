@@ -127,3 +127,60 @@ describe('F2: parallel uploads (default 5, adaptive on 429)', () => {
     expect(drive.maxUploadsInFlight).toBe(3);
   });
 });
+
+describe('F4: folders this backup created count as listed in later runs', () => {
+  it('run 2 adds files to folders run 1 created (set folder, subfolders) with zero listings', async () => {
+    write('root.txt', 'r');
+    write('sub/a.txt', 'a');
+    write('sub/deep/b.txt', 'b');
+    const spec = makeSet('mirror');
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    write('new-root.txt', 'nr');
+    write('sub/new.txt', 'n');
+    write('sub/deep/new2.txt', 'n2');
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(r.newCount).toBe(3);
+    expect(drive.calls.children).toBe(0); // before: one listing per folder (3), decrypting every node in it
+    expect(drive.calls.uploadNew).toBe(3);
+    for (const f of ['new-root.txt', 'sub/new.txt', 'sub/deep/new2.txt']) expect(drive.at(remote(spec, f))?.revisions).toHaveLength(1);
+  });
+
+  it('a folder that already existed on Drive (adopted by the create call) is still listed, and what is in it is adopted', async () => {
+    write('root.txt', 'r');
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    // Another client (or a run that died before recording it) made "sub" with a file
+    // that is exactly the local one.
+    const t = Date.now() - 60_000;
+    drive.putFile(remote(spec, 'sub/dup.txt'), 'same', t);
+    drive.putFile(remote(spec, 'sub/foreign.txt'), 'theirs');
+    write('sub/dup.txt', 'same', t);
+    write('sub/mine.txt', 'mine');
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(drive.calls.children).toBeGreaterThanOrEqual(1); // "sub" was listed
+    expect(r.adoptedCount).toBe(1); // dup.txt found by the listing: no upload
+    expect(drive.calls.uploadNew).toBe(1); // only mine.txt (a folder trusted as empty would try dup.txt too)
+    expect(drive.at(remote(spec, 'sub/foreign.txt'))?.revisions.map((x) => x.content.toString())).toEqual(['theirs']);
+  });
+
+  it('a name taken by another client in a folder this backup created is resolved, never duplicated', async () => {
+    write('sub/a.txt', 'a');
+    const spec = makeSet('backup');
+    await runSet(drive, spec);
+    const theirs = drive.putFile(remote(spec, 'sub/new.txt'), 'their version');
+    write('sub/new.txt', 'my version');
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(drive.calls.children).toBe(0);
+    // Backup writes a new revision of the node that has the name (Drive keeps theirs as the older one).
+    expect(drive.at(remote(spec, 'sub/new.txt'))!.uid).toBe(theirs.uid);
+    expect(theirs.revisions.map((x) => x.content.toString())).toEqual(['their version', 'my version']);
+    const sub = drive.at(remote(spec, 'sub'))!;
+    expect([...drive.nodes.values()].filter((x) => x.parentUid === sub.uid && x.name === 'new.txt')).toHaveLength(1);
+  });
+});

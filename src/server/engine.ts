@@ -304,7 +304,7 @@ class RunContext {
   private resolving = new Map<string, Promise<string | null>>();
   setFolderUid = '';
   targetUid = '';
-  /** Folders this run created: known to be empty, no listing needed. */
+  /** Folders this run created (or, when the Drive service cannot tell, got from a create call): known to be empty, no listing needed this run. */
   private created = new Set<string>();
   /** rel dir → permanent Drive refusal (folder full, too deep): skip without requests. */
   private blocked = new Map<string, DriveError>();
@@ -457,15 +457,19 @@ class RunContext {
   }
 
   /** Create folder `name` in local folder `rel`'s current Drive folder, overflowing when full. */
-  async createIn(rel: string, name: string): Promise<RemoteNode> {
+  async createIn(rel: string, name: string): Promise<RemoteNode & { created?: boolean }> {
     for (let i = 0; i < 64; i++) {
       const fl = await this.folders(rel, true);
       const into = fl[fl.length - 1];
       try {
         const n = await this.drive.createFolder(into, name);
         this.kids.get(into)?.set(name, n);
-        this.created.add(n.uid);
-        this.rememberKids(n.uid, new Map());
+        // An existing folder that was returned instead (created: false) is NOT empty:
+        // it is listed before files go in, like any folder found on Drive.
+        if (n.created !== false) {
+          this.created.add(n.uid);
+          this.rememberKids(n.uid, new Map());
+        }
         return n;
       } catch (e) {
         if (driveErrorCode(e) !== 'FOLDER_FULL') throw e;
@@ -503,8 +507,12 @@ class RunContext {
           return ex.uid;
         }
         const made = parentRel === null ? await this.drive.createFolder(this.targetUid, name) : await this.createIn(parentRel, name);
-        this.created.add(made.uid);
-        this.rememberKids(made.uid, new Map());
+        // A new part is empty, so whether `rel` counts as listed does not change. An
+        // existing folder returned instead (created: false) is listed like one found.
+        if (made.created !== false) {
+          this.created.add(made.uid);
+          this.rememberKids(made.uid, new Map());
+        }
         this.addPart(rel, n, made.uid);
         return made.uid;
       }
@@ -645,28 +653,50 @@ class RunContext {
     const parent = await this.dirUid(parentRel, create);
     if (!parent) return null;
     const name = path.posix.basename(rel);
-    let n = await this.lookup(parentRel, name);
-    if (n && n.kind !== 'folder' && create && this.write && this.spec.mode === 'mirror' && catalog.getFile(this.spec.setId, rel)?.nodeUid === n.uid) {
-      // Mirror: our own file was replaced locally by a folder of the same name. The
-      // file is gone locally (Mirror trashes it anyway); trash it now so the folder fits.
-      const [res] = await this.drive.trash([n.uid]);
-      if (!res?.ok) throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs (could not move it to the trash: ${res?.error ?? 'unknown'})`);
-      catalog.remove(this.spec.setId, [rel]);
-      for (const uid of await this.folders(parentRel, false)) this.kids.get(uid)?.delete(name);
-      n = undefined;
-    }
-    if (n && n.kind !== 'folder') throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs`);
-    if (n && this.partOwner(n.uid)) throw new DriveError('NAME_CONFLICT', `"${name}" is the name of a continuation folder of this backup`);
-    if (!n) {
+    // A recorded folder whose node must be resolved again (forgetDir, CLI-era rows) is
+    // looked up in a real listing: a listed parent's memory may simply not hold it,
+    // and "not there" would make it look deleted on Drive.
+    let n = row ? await this.findIn(parentRel, name) : await this.lookup(parentRel, name);
+    let madeEmpty = false;
+    for (let round = 0; ; round++) {
+      if (n && n.kind !== 'folder' && create && this.write && this.spec.mode === 'mirror' && catalog.getFile(this.spec.setId, rel)?.nodeUid === n.uid) {
+        // Mirror: our own file was replaced locally by a folder of the same name. The
+        // file is gone locally (Mirror trashes it anyway); trash it now so the folder fits.
+        const [res] = await this.drive.trash([n.uid]);
+        if (!res?.ok) throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs (could not move it to the trash: ${res?.error ?? 'unknown'})`);
+        catalog.remove(this.spec.setId, [rel]);
+        for (const uid of await this.folders(parentRel, false)) this.kids.get(uid)?.delete(name);
+        n = undefined;
+      }
+      if (n && n.kind !== 'folder') throw new DriveError('NAME_CONFLICT', `a file named "${name}" is where a folder belongs`);
+      if (n && this.partOwner(n.uid)) throw new DriveError('NAME_CONFLICT', `"${name}" is the name of a continuation folder of this backup`);
+      if (n) break;
       if (!create || !this.write) return null;
       try {
-        n = await this.createIn(parentRel, name);
+        const made = await this.createIn(parentRel, name);
+        madeEmpty = made.created === true;
+        n = made;
+        break;
       } catch (e) {
+        // The name is taken by a file (a listed parent's memory did not show it): decide
+        // with that node exactly as if the lookup had found it.
+        const c = e as DriveError;
+        if (round === 0 && driveErrorCode(e) === 'NAME_CONFLICT' && c.existingUid) {
+          const ex = await this.drive.getNode(c.existingUid);
+          if (ex && !ex.trashed && ex.name === name) {
+            n = ex;
+            continue;
+          }
+        }
         if (isPermanentFolderError(e)) this.blocked.set(rel, e as DriveError);
         throw e;
       }
     }
     if (this.write) catalog.upsertDir(this.spec.setId, rel, this.seenAt, n.uid);
+    // A folder this call really created is empty: its full contents are known (none),
+    // so it counts as listed in later runs too (what this backup puts in it is
+    // recorded as it goes). Never for a folder that was found or adopted.
+    if (madeEmpty) catalog.markListed(this.spec.setId, rel);
     this.remember(rel, n.uid);
     return n.uid;
   }
@@ -736,6 +766,8 @@ async function bindSetFolder(ctx: RunContext, log: (m: string) => void): Promise
   const created = await drive.createFolder(ctx.targetUid, spec.subfolder);
   ctx.setFolderUid = created.uid;
   backupSets.setFolderUid(spec.setId, created.uid);
+  // A new, empty set folder: nothing to list in later runs (see resolveDir).
+  if (created.created === true) catalog.markListed(spec.setId, spec.subfolder);
   return null;
 }
 
@@ -1437,8 +1469,10 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
   const moveNode = async (node: RemoteNode, fromRel: string, toRel: string) => {
     const toDir = path.posix.dirname(toRel);
     const toName = path.posix.basename(toRel);
-    if (await ctx.lookup(toDir, toName)) throw new DriveError('NAME_CONFLICT', `${toRel} already exists on Drive`);
+    // The target folder first: resolving it decides whether it is one this backup
+    // created (listed) or one found on Drive, which the name check must list.
     const folders = await ctx.folders(toDir, true);
+    if (await ctx.lookup(toDir, toName)) throw new DriveError('NAME_CONFLICT', `${toRel} already exists on Drive`);
     const parentUid = folders[folders.length - 1];
     const moved = node.parentUid !== parentUid;
     if (moved) opOk((await retrying(() => drive.moveNodes!([node.uid], parentUid)))[0], 'move');

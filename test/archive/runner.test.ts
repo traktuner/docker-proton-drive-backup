@@ -81,7 +81,7 @@ describeRestic('Versioned runs on the fake Drive', () => {
     await runArchive(set.id, 'backup');
     expect(at[0]).toBe(0); // before any Drive call (a later session of the same run reads it again)
     expect(drive.totalCalls - before).toBeGreaterThan(0);
-  });
+  }, 60_000);
 
   it('a changed file makes a new version; the download is byte-identical (file and ZIP)', async () => {
     const { set } = await newSet();

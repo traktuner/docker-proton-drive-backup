@@ -224,8 +224,16 @@ export interface ProtonRuntime {
   pauseEvents(): Promise<void>;
   /** keys: OpenPGP keys held by the crypto endpoint (stays near the cache sizes; growth = a key leak). */
   cacheStats(): { entities: number; entitiesBytes?: number; crypto: number; keys?: number; events: boolean };
-  /** Called by the runtime when Drive reports changes under a folder (cache invalidation). */
-  onFolderChanged(cb: (folderUid: string) => void): void;
+  /**
+   * Called by the runtime when Drive reports changes under a folder (cache invalidation):
+   * with the folder, and with the changed node itself; `change` is the event ('*': a gap,
+   * anything may have changed).
+   */
+  onFolderChanged(cb: (folderUid: string, change?: DriveChange) => void): void;
+  /** Drive's change feed of the app (one cursor per scope; see event-feed.ts). */
+  events?: import('./event-feed').EventFeed;
+  /** Read the change feed of My files up to now (before a run reads from the cache). */
+  drainEvents?(): Promise<void>;
   /** Called whenever the runtime concludes the session is gone (refresh rejected). */
   onSessionLost(cb: () => void): void;
   notices(): UpdateNotice[];
@@ -275,6 +283,24 @@ export interface CheckNode {
   /** In the Drive trash (getNode also returns trashed nodes). */
   trashed?: boolean;
   parentUid?: string | null;
+  /** The node's change feed (the SDK's treeEventScopeId). */
+  scope?: string;
+}
+
+/** One entry of Drive's change feed (the SDK's iterateEvents), reduced to what the check needs. */
+export type CheckEvent =
+  | { kind: 'node'; id: string; uid: string; parentUid?: string; trashed?: boolean; deleted?: boolean }
+  /** The feed moves on without a node change (FastForward). */
+  | { kind: 'skip'; id: string }
+  /** The changes cannot be told one by one (TreeRefresh, TreeRemove, a kind this build does not know). */
+  | { kind: 'gap'; id: string };
+
+/** A node change from Drive's change feed, as the folder callbacks get it. */
+export interface DriveChange {
+  uid: string;
+  parentUid?: string;
+  trashed?: boolean;
+  deleted?: boolean;
 }
 
 /** One fresh SDK client without an entity cache: every node comes from the server. */

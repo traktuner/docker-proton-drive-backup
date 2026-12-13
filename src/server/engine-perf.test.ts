@@ -2,7 +2,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FakeDrive } from '../../test/fake-drive';
-import { runSet, relBaseFor, type RunSpec } from '@/server/engine';
+import { runSet, relBaseFor, engineActivity, type RunSpec } from '@/server/engine';
+import { setUploadConfig } from '@/server/upload-config';
 import { backupSets, getDb } from '@/server/db';
 import { setMirrorSafetyConfig } from '@/server/mirror-safety';
 import { LOCAL_ROOT } from '@/server/local';
@@ -42,6 +43,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const k of ENV) delete process.env[k];
+  fs.rmSync(path.join(path.dirname(process.env.DB_PATH!), 'upload-config.json'), { force: true });
 });
 
 describe('F9: network outage during a run', () => {
@@ -64,5 +66,64 @@ describe('F9: network outage during a run', () => {
     expect(logs.some((l) => /^Network back after \d+ s\.$/.test(l))).toBe(true);
     expect(drive.calls.uploadNew).toBe(1);
     expect(drive.at(remote(spec, 'a.txt'))?.revisions).toHaveLength(1);
+  });
+});
+
+describe('F2: parallel uploads (default 5, adaptive on 429)', () => {
+  const smallFiles = (count: number) => {
+    for (let i = 0; i < count; i++) write(`f${String(i).padStart(3, '0')}.txt`, `file ${i}`);
+  };
+  const timed = async (spec: RunSpec) => {
+    const t0 = performance.now();
+    const r = await runSet(drive, spec);
+    return { r, ms: performance.now() - t0 };
+  };
+
+  it('uploads small files 5 at a time by default: about 2.5 x the files/s of 2 (fake Drive, 60 ms per upload)', async () => {
+    smallFiles(40);
+    drive.uploadDelayMs = 60;
+    setUploadConfig({ concurrency: 2 });
+    const two = await timed(makeSet('backup'));
+    expect(two.r.newCount).toBe(40);
+    expect(drive.maxUploadsInFlight).toBe(2);
+
+    fs.rmSync(path.join(path.dirname(process.env.DB_PATH!), 'upload-config.json'), { force: true }); // the default
+    drive.maxUploadsInFlight = 0;
+    const five = await timed(makeSet('backup'));
+    expect(five.r.newCount).toBe(40);
+    expect(drive.maxUploadsInFlight).toBe(5);
+    const fps = (x: { ms: number }) => (40 / x.ms) * 1000;
+    // 40 uploads of 60 ms: 20 rounds (1.2 s) at 2, 8 rounds (0.48 s) at 5.
+    expect(fps(five) / fps(two)).toBeGreaterThan(1.8);
+  });
+
+  it('halves on a 429 and recovers afterwards, never above the setting', async () => {
+    smallFiles(60);
+    drive.uploadDelayMs = 25;
+    const logs: string[] = [];
+    let started = 0;
+    const seen: { inFlight: number; level: number; setting: number }[] = [];
+    drive.onUploadStart = (inFlight) => {
+      started++;
+      if (started >= 10 && started <= 14) drive.last429At = Date.now(); // a 429 window
+      const a = engineActivity()[0] as unknown as { parallelUploads: number; parallelUploadsSetting: number };
+      seen.push({ inFlight, level: a.parallelUploads, setting: a.parallelUploadsSetting });
+    };
+    // Quiet period 20 ms in tests (PDB_RATE_LIMIT_COOLDOWN_MS), so it recovers within the run.
+    const r = await runSet(drive, makeSet('backup'), { log: (m) => logs.push(m) });
+    expect(r.ok).toBe(true);
+    expect(logs).toContain('Parallel uploads 5 → 2 (Proton rate limit).');
+    expect(logs.some((l) => /^Parallel uploads [1-4] → [2-5] \(no rate limit for 0 s\)\.$/.test(l))).toBe(true);
+    expect(Math.max(...seen.map((x) => x.inFlight))).toBeLessThanOrEqual(5);
+    for (const x of seen) expect(x.level).toBeLessThanOrEqual(x.setting);
+    expect(Math.min(...seen.map((x) => x.level))).toBeLessThan(5);
+  });
+
+  it('never runs more uploads than the user set, also with no 429 at all', async () => {
+    smallFiles(20);
+    drive.uploadDelayMs = 20;
+    setUploadConfig({ concurrency: 3 });
+    await runSet(drive, makeSet('backup'));
+    expect(drive.maxUploadsInFlight).toBe(3);
   });
 });

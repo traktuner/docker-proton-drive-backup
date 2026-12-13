@@ -6,7 +6,7 @@ import { catalog, diffFile, type CatalogEntry, type CatalogFile } from './catalo
 import { backupSets, tx, type BackupSet, type SourceMark } from './db';
 import { normalizeProtonPath } from '../lib/proton-path';
 import type { SkippedFile } from './runs';
-import { getUploadConfig } from './upload-config';
+import { adaptiveConcurrency, getUploadConfig } from './upload-config';
 import { getMirrorSafetyConfig } from './mirror-safety';
 import { mediaTypeFor } from './mime';
 import { makeThrottle } from './traffic';
@@ -1078,6 +1078,25 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     const name = rel && rel !== ctx.spec.subfolder ? ` "${rel.startsWith(ctx.prefix) ? rel.slice(ctx.prefix.length) : rel}"` : '';
     report(`reading Drive folder${name} (${count.toLocaleString('en')} items so far)`);
   };
+  // Upload pool: bounded files in flight, shared speed limit. The user's setting
+  // (read about once a second, so a change applies to a running backup) is the
+  // ceiling; a 429 from Proton halves the level, a quiet period adds one again.
+  let capAt = 0;
+  let cap = getUploadConfig().concurrency;
+  const uploads = adaptiveConcurrency({
+    ceiling: () => {
+      if (Date.now() - capAt > 1000) {
+        cap = getUploadConfig().concurrency;
+        capAt = Date.now();
+      }
+      return cap;
+    },
+    rateLimitedAt: () => drive.rateLimitedAt?.() ?? 0,
+    quietMs: RATE_LIMIT_COOLDOWN_MS,
+    cutGapMs: Math.min(5_000, RATE_LIMIT_COOLDOWN_MS),
+    onChange: (from, to, why) => log(`Parallel uploads ${from} → ${to} (${why}).`),
+  });
+  const maxInflight = () => uploads.current();
   const report = (where: string, force = false) => {
     const now = Date.now();
     if (!force && now - lastReport < 250) return;
@@ -1089,6 +1108,8 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     if (emptyDirsMade) parts.push(`${emptyDirsMade.toLocaleString('en')} empty folders created`);
     if (pendingDirs.length) parts.push(`${pendingDirs.length.toLocaleString('en')} queued`);
     if (failedCount) parts.push(`${failedCount.toLocaleString('en')} skipped`);
+    const u = uploads.snapshot();
+    if (u.level < u.ceiling) parts.push(`${u.level} of ${u.ceiling} parallel uploads (Proton rate limit)`);
     if (where) parts.push(where);
     hooks.onProgress?.({ doneFiles, totalFiles: 0, doneBytes, totalBytes: 0, current: parts.join(' · '), bytesPerSec: speed(doneBytes) });
   };
@@ -1147,16 +1168,7 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
   // A missing source must never look like a successful "0 uploaded" run.
   const missingSources = spec.sourcePaths.filter((abs) => !marksNow[abs].exists);
 
-  // 3. Upload pool: bounded files in flight (live-tunable), shared speed limit.
-  let capAt = 0;
-  let cap = 2;
-  const maxInflight = () => {
-    if (Date.now() - capAt > 1000) {
-      cap = Math.max(1, Math.min(5, getUploadConfig().concurrency || 2));
-      capAt = Date.now();
-    }
-    return cap;
-  };
+  // 3. Upload pool (the adaptive level is set up at the start of the run).
   const throttle = makeThrottle(() => getUploadConfig().limitKBps);
   const inflight = new Set<Promise<void>>();
   const schedule = async (task: () => Promise<void>) => {
@@ -1568,7 +1580,10 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
   // 4. Walk + diff. Mirror finds local removals per folder (no per-file writes).
   const removed = spec.mode === 'mirror' ? new RemovedCollector(spec.setId, !!spec.includeHidden) : null;
   let dirsWalked = 0;
-  ctx.info = () => ({ filesChecked: scanned, foldersWalked: dirsWalked, emptyFoldersQueued: pendingDirs.length, emptyFoldersCreated: emptyDirsMade });
+  ctx.info = () => {
+    const u = uploads.snapshot();
+    return { filesChecked: scanned, foldersWalked: dirsWalked, emptyFoldersQueued: pendingDirs.length, emptyFoldersCreated: emptyDirsMade, uploadsInFlight: inflight.size, parallelUploads: u.level, parallelUploadsSetting: u.ceiling };
+  };
   // Empty folders are created in their own background lane while the scan and the
   // uploads go on: thousands of them (a photo library's internals) take a while at
   // ~0.5 s per request, and nothing else depends on them. The scan only waits when

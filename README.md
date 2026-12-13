@@ -755,8 +755,20 @@ backup*).
 ## Settings
 
 **Backup → Uploads → Parallel uploads** sets how many files upload at once:
-1 to 5, default 2. Five is the SDK's own limit, which also caps file data in
-flight at 40 MiB. A change applies to a running backup.
+1 to 5, default 5. Five is the SDK's own limit, which also caps file data in
+flight at 40 MiB, so large files use less of it; more parallel uploads help most
+with many small files. A change applies to a running backup.
+
+The setting is the upper limit. When Proton answers "too many requests" (HTTP
+429), a backup halves the number of parallel uploads, down to 1, and adds one
+again after each minute without such an answer, up to the setting. The run log
+records each change, and `/api/diagnostics` shows the current number.
+
+Before 2.0.0 the default was 2. A value that was saved before 2.0.0 is kept, also a
+saved 2, because it may have been chosen on purpose (for example to use less
+memory); older releases also saved it when only the speed limit was changed. If you
+never changed the upload settings, the new default 5 applies. To use it after an
+upgrade, move the slider to 5.
 
 **Backup → Uploads → Limit upload speed** caps how fast backups read files for
 upload, in KB/s, shared by all parallel uploads. The minimum is 50 KB/s. The app

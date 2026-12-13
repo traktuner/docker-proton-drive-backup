@@ -21,47 +21,14 @@ nothing. Rollback works too. See [docs/UPGRADE.md](docs/UPGRADE.md).
 
 ## Security
 
-### Web password (optional)
+### Web access (optional)
 
 By default the web UI and the API have no login. Anyone who can reach the port
 can browse your local files, browse, download and trash Drive files, restore
 versions of Versioned sets, create and run backups, and sign the app out of
-Proton.
-
-To require a password, open **Settings → Security → Set a password**. One
-password protects the whole app; there are no user accounts. Or set
-`WEB_PASSWORD` in the container environment: it takes precedence, and the UI then
-cannot change or turn it off.
-
-- Browsers sign in on a sign-in page and stay signed in for 30 days. The session
-  renews while you use the app. To sign out, click the sign-out button next to the
-  settings gear. Changing or removing the password signs out every browser.
-- Scripts can send HTTP Basic auth with any user name and the password, for
-  example `curl -u admin:PASSWORD http://host:3005/api/backup-sets`.
-- `/api/health` stays open for the container healthcheck.
-- After 5 wrong passwords from one address, and after 20 wrong passwords from all
-  addresses together, sign-in waits before it accepts the next try. The wait
-  starts at 2 s, doubles with each further wrong password, and stops at 5 minutes.
-- The password is stored as a scrypt hash in `/data/web-auth.json` (mode 0600).
-
-**Reset a forgotten password.** The sign-in page does not show how, on purpose.
-Delete `web-auth.json` from the data volume, then reload the page. The app is
-open again and you can set a new password in Settings. You do not need to restart
-the container:
-
-```sh
-docker exec proton-drive-backup rm /data/web-auth.json   # use your container name
-# or delete it on the host, in the folder you mount as /data
-```
-
-Do the same if the sign-in page says the password file is damaged: the app stays
-locked until the file is gone. With `WEB_PASSWORD`, change the variable and
-restart the container instead.
-
-The password protects the app on your network. It does not replace TLS. Do not
-expose the port to the internet. If you need access from outside, use a VPN or a
-reverse proxy with HTTPS (nginx, Traefik, Caddy, Cloudflare). Behind HTTPS
-(`X-Forwarded-Proto: https`), the session cookie is marked `Secure`.
+Proton. Protect them with a password, single sign-on (OpenID Connect, for
+example Keycloak), or both. See
+[Web access: password and single sign-on](#web-access-password-and-single-sign-on).
 
 ### Session at rest
 
@@ -71,6 +38,316 @@ same file and format the 0.x releases used, which is what makes upgrade and
 rollback work. The app has to use the session unattended, so any key it could
 encrypt it with would sit on the same host. Encrypt the `/data` volume at the storage layer instead, for example
 with an encrypted ZFS dataset or LUKS, and treat it like any other secret store.
+
+## Web access: password and single sign-on
+
+By default the web UI and the API have no login: anyone who can reach the port can
+browse your local files, browse and trash Drive files, create and run backups, and
+sign the app out of Proton. Every page then shows a warning banner, and the log says
+so at every start.
+
+You can protect the app with a password, with single sign-on (OpenID Connect, for
+example Keycloak), or with both. There are no user accounts: everyone who can sign
+in can use and configure the whole app.
+
+**Where it is configured.**
+
+- **Settings → Security → Web access**, stored in `/data/web-auth.json` (mode 0600).
+  Changes take effect at once, without a restart.
+- **The container environment.** As soon as any of `AUTH_METHODS`, `WEB_PASSWORD`
+  or an `OIDC_*` variable is set, the environment decides everything. The Settings
+  section is then read-only ("Set in the container configuration"), its write
+  endpoints answer 403, and `web-auth.json` is ignored.
+- If you remove those variables again, the app falls back to what was set in
+  Settings (`web-auth.json`), or to no protection when nothing was set there.
+
+| Environment | Result |
+|---|---|
+| nothing set | What Settings says: a password, single sign-on, both, or no protection |
+| `WEB_PASSWORD` only | Password from `WEB_PASSWORD` |
+| `AUTH_METHODS=password` | Password from `WEB_PASSWORD` (required) |
+| `AUTH_METHODS=oidc` | Single sign-on only. Password sign-in, HTTP Basic and the password endpoints are off; `WEB_PASSWORD` and `web-auth.json` are ignored |
+| `AUTH_METHODS=password,oidc` | Both. Password from `WEB_PASSWORD` (required) |
+| `OIDC_*` without `AUTH_METHODS` | Configuration error |
+| anything incomplete or invalid | Configuration error |
+
+**A configuration error never opens the app.** Nobody can sign in (not with the
+password either), the sign-in page says that sign-in is not configured correctly,
+and the container log names the setting, never its value. `/api/health` stays open.
+Unknown variable names that start with `AUTH_`, `OIDC_` or `WEB_SESSION_` are errors
+too, so a typo cannot silently mean "not set". Kubernetes service-link variables
+(`<SERVICE>_SERVICE_HOST`, `<SERVICE>_PORT…`) are ignored.
+
+### Web access environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AUTH_METHODS` | unset | `password`, `oidc` or `password,oidc` |
+| `WEB_PASSWORD` | unset | The password (for `password`, `password,oidc`, or alone) |
+| `PUBLIC_URL` | unset | The address you open the app at, for example `https://backup.example.com`. Required for single sign-on; `https://` unless the host is `localhost`/`127.0.0.1`. Origin only, no path. The redirect URI is `${PUBLIC_URL}/api/auth/oidc/callback`. Also decides the `Secure`/`__Host-` cookies; recommended behind a reverse proxy |
+| `OIDC_ISSUER` | – | Issuer URL, for Keycloak `https://<host>/realms/<realm>` (discovery via `/.well-known/openid-configuration`); `https://` unless loopback |
+| `OIDC_CLIENT_ID` | – | Client ID |
+| `OIDC_CLIENT_SECRET` / `OIDC_CLIENT_SECRET_FILE` | – | Client secret, or a file that holds it (Docker/Kubernetes secrets). Set exactly one |
+| `OIDC_AUTHZ` | – | Required. `idp`: everyone the identity provider lets sign in to this client gets in (Keycloak decides). `claims`: the app also checks groups or roles from the ID token |
+| `OIDC_ALLOWED_GROUPS` | unset | Comma-separated groups. Required in `claims` mode unless roles are set; optional extra safety in `idp` mode. `backup-admins` matches `backup-admins` and `/backup-admins`; `/team/admins` matches only exactly that |
+| `OIDC_ALLOWED_ROLES` | unset | Comma-separated realm or client roles. Groups OR roles |
+| `OIDC_GROUPS_CLAIM` | `groups` | Claim that holds the groups (dot path) |
+| `OIDC_ROLES_CLAIM` | `realm_access.roles` and `resource_access.<client ID>.roles` | Comma-separated claim paths for roles |
+| `OIDC_SCOPES` | `openid profile email` | Must contain `openid`; `offline_access` is refused |
+| `OIDC_ID_TOKEN_ALG` | IdP's advertised algorithms | Pin one ID token algorithm (`RS256`, `ES256`, …). `HS*` and `none` are never accepted |
+| `OIDC_BUTTON_LABEL` | `Sign in with single sign-on` | Text of the sign-in button |
+| `OIDC_AUTO_REDIRECT` | `false` | Go straight to the identity provider. Only with `AUTH_METHODS=oidc` |
+| `OIDC_IDP_LOGOUT` | `true` | Signing out also ends the session at the identity provider |
+| `WEB_SESSION_PASSWORD_IDLE` / `_MAX` | `24h` / `7d` | Password sessions: end after this long without use / at the latest |
+| `WEB_SESSION_SSO_IDLE` / `_MAX` | `1h` / `12h` | Single sign-on sessions, the same |
+| `WEB_SESSION_SSO_RECHECK` | `5m` | How often an SSO session is checked at the identity provider (1m–1h) |
+
+Durations: `30m`, `12h`, `7d` or seconds. "Without use" must be at least 5m, sessions
+at most 30d. Set in env, the `WEB_SESSION_*` values and `PUBLIC_URL` win over
+Settings, but do not make the section read-only.
+
+### Password
+
+Set it in **Settings → Security → Web access**, or with `WEB_PASSWORD`.
+
+- Browsers sign in on the sign-in page. A session ends after 24 hours without use or
+  after 7 days. Sign out with the button next to the settings gear. Changing the
+  password signs out every other browser.
+- Scripts can send HTTP Basic auth with any user name and the password, for example
+  `curl -u admin:PASSWORD http://host:3005/api/backup-sets`.
+- After 5 wrong passwords from one address, sign-in waits before the next try
+  (2 s, doubling, at most 5 minutes). Wrong passwords from all addresses together
+  also count (after 20: at most 30 s), so someone who keeps guessing can slow the
+  sign-in page down to about one try per 30 seconds; single sign-on is not affected.
+  Wrong HTTP Basic passwords are counted separately, so an old script cannot block
+  the sign-in page.
+- The password is stored as a scrypt hash.
+
+### Single sign-on with Keycloak
+
+The steps are for Keycloak 26 (tested with 26.8.2). Replace
+`https://backup.example.com` with your `PUBLIC_URL` and `proton-drive-backup` with
+the client ID you choose.
+
+**1. Create the client.** *Clients → Create client*:
+
+- Client type **OpenID Connect**, Client ID `proton-drive-backup`.
+- Capability config: **Client authentication on**, Authorization off. Of the
+  authentication flows only **Standard flow** on; Direct access grants, Implicit
+  flow, Service accounts, OAuth 2.0 Device Authorization Grant and OIDC CIBA off.
+- Login settings:
+  - Root URL and Home URL: `https://backup.example.com`
+  - Valid redirect URIs: `https://backup.example.com/api/auth/oidc/callback` (exact, no wildcard)
+  - Valid post logout redirect URIs: `https://backup.example.com/login` (exact)
+  - Web origins: `https://backup.example.com`
+- In the client's **Advanced** tab, set "Proof Key for Code Exchange Code Challenge
+  Method" to **S256**.
+- **Credentials** tab: copy the client secret into `OIDC_CLIENT_SECRET` (or a secret
+  file for `OIDC_CLIENT_SECRET_FILE`).
+
+**2. Decide who gets in.** Keycloak lets every user of the realm sign in to every
+client unless you stop it. Pick one or combine them:
+
+*a) The app checks a group (`OIDC_AUTHZ=claims`).* Put the group into the ID token:
+*Clients → proton-drive-backup → Client scopes → proton-drive-backup-dedicated →
+Configure a new mapper → Group Membership*: Name `groups`, Token Claim Name
+`groups`, **Add to ID token on** (Add to access token and to userinfo do no harm).
+
+- Full group path **off** (the claim holds `proton-backup_users`): set
+  `OIDC_ALLOWED_GROUPS=proton-backup_users`. A name without `/` matches the claim
+  `proton-backup_users` and the top-level `/proton-backup_users`. Use a top-level
+  group with a unique name: with full path off, Keycloak cannot tell a subgroup of the
+  same name elsewhere apart.
+- Full group path **on** (the claim holds `/proton-backup_users`, subgroups
+  `/team/backup`): either form above works for a top-level group; a subgroup needs
+  its full path, e.g. `OIDC_ALLOWED_GROUPS=/team/backup`, which matches only exactly.
+
+*Roles instead of groups:* in the same dedicated scope, add a mapper **By
+configuration → User Realm Role** (Token Claim Name `realm_access.roles`, Multivalued
+on, Add to ID token on) and/or **User Client Role** (Client ID
+`proton-drive-backup`, Token Claim Name `resource_access.${client_id}.roles`,
+Multivalued on, Add to ID token on). Create the role (realm role, or *Clients →
+proton-drive-backup → Roles → Create role*), assign it to users or to a group
+(*Groups → proton-backup_users → Role mapping → Assign role*) and set
+`OIDC_ALLOWED_ROLES=<role>`. The app only reads the ID token, so "Add to ID token"
+must be on for every mapper it uses.
+
+*b) Keycloak refuses non-members (`OIDC_AUTHZ=idp`).* The app does not need to know
+the group.
+
+1. *Clients → proton-drive-backup → Roles → Create role* `access`, and give it to
+   the group: *Groups → proton-backup_users → Role mapping → Assign role → Filter by
+   clients → proton-drive-backup access*.
+2. *Authentication → Create flow*: name `pdb browser`, type Basic flow. In it:
+   - *Add sub-flow* `Authenticate` (Generic), requirement **Required**. Inside it:
+     *Add step* **Cookie**, requirement **Alternative**; *Add sub-flow* `Forms`,
+     **Alternative**; inside `Forms`: *Add step* **Username Password Form**,
+     **Required** (add OTP here as in the built-in browser flow if you use it).
+   - *Add sub-flow* `Deny non-members` (Generic), requirement **Conditional**.
+     Inside it: *Add condition* **Condition - user role**, **Required**; open its
+     settings (gear): alias `not-member`, User role `proton-drive-backup access`,
+     **Negate output on**. Then *Add step* **Deny access**, **Required**.
+3. *Clients → proton-drive-backup → Advanced → Authentication flow overrides*:
+   Browser Flow = `pdb browser`.
+
+The `Deny non-members` sub-flow sits after `Authenticate` (not inside `Forms`) on
+purpose, so it also runs for users who already have a Keycloak session from another
+app. "Condition - user role" sees roles inherited from groups. If your Keycloak
+version offers a group condition, you can use it instead of the role.
+
+*Passkeys with the deny gate.* Keycloak 26 (checked on 26.8.2; older 26.x releases
+may not have the switch) puts passkey login into the normal Username Password Form,
+so the `pdb browser` flow stays as above:
+
+- *Authentication → Policies → Webauthn Passwordless Policy*: **Enable Passkeys on**
+  (keep User verification requirement **required**). The sign-in page then shows
+  "Sign in with Passkey" and offers saved passkeys when the user clicks the username
+  field. Users add a passkey in the account console (*Signing in → Passkey*), or you
+  give them the required action **Webauthn Register Passwordless**.
+- If you use OTP for password sign-ins, add to `Forms`, after Username Password Form, a
+  sub-flow `Conditional 2FA` (**Conditional**) with **Condition - user configured**
+  (**Required**), **Condition - credential** (**Required**; Credentials
+  `webauthn-passwordless`, Included **off**) and **OTP Form** (**Alternative**), the
+  same as in the built-in browser flow. Passkey sign-ins then skip OTP, and password
+  sign-ins still ask for it.
+- Leave `Deny non-members` outside `Authenticate`. It runs after any successful
+  sign-in: password, passkey or Keycloak session cookie.
+
+*c) Both (recommended).* Use b) and also set `OIDC_ALLOWED_GROUPS=proton-backup_users`
+(the group mapper from a) must be on the client). It
+costs one variable and catches a broken Keycloak flow, and a user who is removed
+from the group loses access at the next check (below). `idp` alone is supported.
+
+**3. Configure the app.**
+
+```yaml
+environment:
+  - PUBLIC_URL=https://backup.example.com
+  - AUTH_METHODS=oidc                    # or password,oidc with WEB_PASSWORD as a fallback
+  - OIDC_ISSUER=https://sso.example.com/realms/home
+  - OIDC_CLIENT_ID=proton-drive-backup
+  - OIDC_CLIENT_SECRET_FILE=/run/secrets/pdb_oidc_secret
+  - OIDC_AUTHZ=idp                       # Keycloak decides (step 2b)
+  - OIDC_ALLOWED_GROUPS=proton-backup_users  # optional extra safety (step 2c)
+  # - OIDC_AUTO_REDIRECT=true            # skip the sign-in page (SSO only)
+secrets:
+  - pdb_oidc_secret
+```
+
+with, at the top level of the compose file:
+
+```yaml
+secrets:
+  pdb_oidc_secret:
+    file: ./pdb_oidc_secret.txt
+```
+
+Kubernetes:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pdb-oidc
+stringData:
+  client-secret: "<paste the Keycloak client secret>"
+---
+# in the Deployment's container spec
+env:
+  - { name: PUBLIC_URL, value: "https://backup.example.com" }
+  - { name: AUTH_METHODS, value: "oidc" }
+  - { name: OIDC_ISSUER, value: "https://sso.example.com/realms/home" }
+  - { name: OIDC_CLIENT_ID, value: "proton-drive-backup" }
+  - { name: OIDC_AUTHZ, value: "idp" }
+  - { name: OIDC_ALLOWED_GROUPS, value: "proton-backup_users" }
+  - { name: OIDC_CLIENT_SECRET_FILE, value: "/run/secrets/pdb-oidc/client-secret" }
+# with the Secret mounted as a file:
+volumeMounts:
+  - { name: pdb-oidc, mountPath: /run/secrets/pdb-oidc, readOnly: true }
+# and in the Pod spec (the file must be readable by the user the app runs as; when it
+# runs non-root, set securityContext.fsGroup to its group):
+# volumes:
+#   - name: pdb-oidc
+#     secret: { secretName: pdb-oidc, defaultMode: 0440 }
+```
+
+**Without env, in Settings.** *Settings → Security → Web access → Single sign-on →
+Use*: fill in issuer, client ID and secret (the field help says where each value is
+in Keycloak), confirm the public URL (prefilled with the address in the browser),
+choose who decides about access, *Test connection*, *Save web access*. A new or
+changed single sign-on setup takes effect only after a **test sign-in** in the same
+browser with an account it allows; until then, and after a failed test, the old
+setup stays. The same applies to turning off the password while single sign-on is
+on. Changes to sign-in methods, the identity provider, access rules or session
+lengths also need the current password, or a fresh single sign-on confirmation
+(valid for 5 minutes). A committed change signs out every other browser. The client
+secret is never shown again after saving.
+
+### How sessions are checked
+
+- Sessions are stored server-side in `/data/web-sessions.db`; the browser only holds
+  a random ID (cookie `__Host-pdb_session` over HTTPS, `pdb_session` over plain
+  HTTP). Signing out deletes the session on the server.
+- Every `WEB_SESSION_SSO_RECHECK` (5 minutes) the app refreshes an SSO session at
+  Keycloak with its refresh token, which the app keeps in memory only. The session
+  ends when Keycloak refuses (user disabled, signed out in Keycloak, Keycloak
+  session expired) or, when groups or roles are checked, when the new ID token no
+  longer has them. A group change therefore takes effect within 5 minutes.
+- After a container restart, SSO sessions end at their first check (the refresh
+  tokens were only in memory); signing in again is one redirect.
+- **`OIDC_AUTHZ=idp` without allow-lists:** a refresh does not run the Keycloak flow
+  again. A user removed from the group keeps an open session (tested with Keycloak
+  26.8.2) until Keycloak refuses a refresh (for example after you sign the user out
+  in Keycloak: *Users → user → Sessions → Sign out*), Keycloak's SSO Session Max is
+  reached (default 10 h), or `WEB_SESSION_SSO_MAX` (at most 12 h in this mode) is
+  reached, whichever comes first. A new sign-in is refused by Keycloak at once. Set
+  `OIDC_ALLOWED_GROUPS` too to close that gap.
+- "Without use" counts every request, including the background refresh of an open
+  tab. A download or other long request that has started is not cut off when its
+  session ends.
+- Keycloak back-channel logout is not supported; the periodic check ends a session
+  that was signed out in Keycloak within `WEB_SESSION_SSO_RECHECK`.
+- Signing out also signs out of Keycloak (`OIDC_IDP_LOGOUT`), without sending any
+  token through the browser.
+
+### Recovery
+
+- **Identity provider down.** With `password,oidc` the password still works. With
+  single sign-on alone, set `AUTH_METHODS=password` and `WEB_PASSWORD` (or remove
+  the auth variables to fall back to Settings) and restart the container.
+- **Locked out of a setup made in Settings.** Delete `web-auth.json` from the data
+  volume; the change applies at once, no restart:
+
+  ```sh
+  docker exec proton-drive-backup rm /data/web-auth.json   # use your container name
+  ```
+
+  The app is then open (banner on every page) until you set protection again. For an
+  install reachable from outside, set `WEB_PASSWORD` in the environment first, then
+  delete the file. Do the same if the sign-in page says the file is damaged.
+- **Forgot `WEB_PASSWORD`.** Change the variable and restart.
+
+### Troubleshooting
+
+- *"Sign-in is not configured correctly"*: the container log has a line
+  `[web-auth] configuration error: <SETTING> …`.
+- *Keycloak: "Invalid parameter: redirect_uri"*: Valid redirect URIs must be exactly
+  `${PUBLIC_URL}/api/auth/oidc/callback`, and `PUBLIC_URL` must be the address you
+  use in the browser.
+- *"Your account is not allowed"*: the log names the groups and roles the ID token
+  had. Usually "Add to ID token" is off for the mapper, or the full-path setting does
+  not match `OIDC_ALLOWED_GROUPS`.
+- *"does not support the periodic access check"*: the identity provider issued no
+  refresh token, or no ID token on refresh while groups or roles are checked.
+- *"The sign-in did not complete"*: more than 10 minutes passed, the sign-in was
+  opened twice, or the browser blocked the `pdb_oidc` cookie (check that you use the
+  `PUBLIC_URL` address).
+- *"Cross-site request blocked"* behind a reverse proxy over plain HTTP: set
+  `PUBLIC_URL`.
+
+The protection works on your network; it does not replace TLS. Do not expose the
+port to the internet. For access from outside use a VPN or an HTTPS reverse proxy,
+and set `PUBLIC_URL`.
 
 ## Quick start
 
@@ -490,8 +767,9 @@ web UI, and applies a change within a second, also to a running backup. The
 
 **Display → Text size** scales the whole interface. It is stored per browser.
 
-**Security → Web password** turns the optional password on or off, changes it,
-and signs this browser out. See [Web password](#web-password-optional).
+**Security → Web access** sets the optional password and single sign-on, or shows
+them read-only when the container configuration sets them. See
+[Web access](#web-access-password-and-single-sign-on).
 
 **System** shows the app, image and SDK versions, whether a newer release is
 available, the timezone and the mount paths.
@@ -523,7 +801,7 @@ thumbnails** for a set (thumbnails decode each image, one at a time).
 | `PROTON_DRIVE_CACHE_DIR` | `/data/proton` | Holds the session file `auth-session.json`; must persist |
 | `HOME` | `/data/proton` | Kept on the writable `/data` volume so a read-only root and a non-root user both work |
 | `PUID` / `PGID` | unset | If set and the container starts as root, chown `/data` and drop to this user and group |
-| `WEB_PASSWORD` | unset | Password for the web UI and API. If set, it takes precedence over the password set in Settings, and the UI cannot change it. See [Web password](#web-password-optional) |
+| `AUTH_METHODS`, `WEB_PASSWORD`, `PUBLIC_URL`, `OIDC_*`, `WEB_SESSION_*` | unset | Password and single sign-on for the web UI and API. See [Web access](#web-access-environment-variables) |
 | `GITHUB_REPO` | `traktuner/docker-proton-drive-backup` | Repository for the update check; change it if you run a fork |
 | `PROTON_DRIVE_BASE_URL` | SDK default | Proton API host. Do not change |
 | `UV_THREADPOOL_SIZE` | `16` | Parallel `stat()` calls, which helps NFS and SMB sources |
@@ -618,9 +896,9 @@ version. The 0.x releases were tagged `<cliVersion>-<revision>`, for example
 
 ## API
 
-Without a [web password](#web-password-optional), all routes are unauthenticated.
-With one, every route except `/api/health` and the sign-in routes needs the session
-cookie or HTTP Basic auth.
+Without [web access protection](#web-access-password-and-single-sign-on), all
+routes are unauthenticated. With it, every route except `/api/health` and the
+sign-in routes needs the session cookie (or HTTP Basic auth with the password).
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -665,10 +943,14 @@ cookie or HTTP Basic auth.
 | GET | `/api/version` | App, image and SDK version |
 | GET | `/api/diagnostics` | Memory, request and cache counters (no secrets) |
 | GET | `/api/health` | Health check used by the image (always open) |
-| GET | `/api/web-auth` | `{ enabled, managedByEnv, signedIn }` (always open) |
+| GET | `/api/web-auth` | `{ methods, password, sso, signedIn, user, configError }` (always open) |
 | POST | `/api/web-auth/login` | Sign in with `{ password }`; sets the session cookie (always open) |
-| POST | `/api/web-auth/logout` | Sign this browser out |
-| POST/DELETE | `/api/web-auth/password` | Set or change the password `{ password, current }`, or turn it off `{ current }` |
+| POST | `/api/web-auth/logout` | Sign this browser out; answers `{ redirect }` with the identity provider's sign-out URL for SSO (always open) |
+| GET | `/api/auth/oidc/login` · `/callback` · `/logout` | Single sign-on start, redirect URI, sign-out at the identity provider (always open) |
+| GET | `/api/web-auth/access` | Web access status for Settings (never contains the client secret) |
+| POST/DELETE | `/api/web-auth/password` | Set or change the Settings password `{ password, current }`, or turn it off `{ current }`. 403 when env decides |
+| POST/DELETE | `/api/web-auth/config` | Save `{ methods, oidc, sessions, currentPassword }`, or discard a staged change. 403 when env decides |
+| POST | `/api/web-auth/config/test` · `/reauth` · `/oidc/discover` | Start the test sign-in or an SSO confirmation; test the connection to an issuer |
 
 ## Troubleshooting
 

@@ -6,14 +6,16 @@ import { recoveryFileFor } from '@/server/archive/runner';
 import { recoveryFileName } from '@/server/archive/download-names';
 import { clientAddress, loginRetryAfterMs, recordLoginResult } from '@/server/web-auth';
 
+import type { NextRequest } from 'next/server';
+
 export const dynamic = 'force-dynamic';
 
 /**
- * Show the recovery key or download the recovery file (§10): { password } when a
- * web password is set, else { setName }. ?file=1 returns the recovery file.
- * Wrong answers count toward the sign-in back-off.
+ * Show the recovery key or download the recovery file (§10): { password }, or a
+ * sign-in at most 5 minutes old, when web access is protected; else { setName }.
+ * ?file=1 returns the recovery file. Wrong answers count toward the sign-in back-off.
  */
-export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const id = (await params).id;
   const set = archiveSets.get(id);
   if (!set) return Response.json({ error: 'not found' }, { status: 404 });
@@ -24,9 +26,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const body = ct.includes('application/x-www-form-urlencoded')
     ? Object.fromEntries(new URLSearchParams(await req.text()))
     : ((await req.json().catch(() => ({}))) as Record<string, unknown>);
-  const ok = keyAccessAllowed(body, set.name);
-  recordLoginResult(client, ok.ok);
-  if (!ok.ok) return Response.json({ error: ok.error }, { status: 403 });
+  const ok = keyAccessAllowed(body, set.name, req);
+  if (ok.ok || ok.attempt) recordLoginResult(client, ok.ok);
+  if (!ok.ok) return Response.json({ error: ok.error, ...(ok.stepUp && { code: 'step_up' }) }, { status: 403 });
   if (new URL(req.url).searchParams.get('file') === '1') {
     const text = recoveryFileFor(set);
     if (!text) return Response.json({ error: 'The recovery key of this set is not on this installation.' }, { status: 404 });

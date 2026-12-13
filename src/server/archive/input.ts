@@ -1,6 +1,9 @@
 import type { Schedule } from '../db';
 import { resolveLocal } from '../local';
-import { webAuthState, checkPassword } from '../web-auth';
+import { checkPassword } from '../web-auth';
+import { authConfig } from '../auth-config';
+import { currentSession } from '../web-access';
+import { STEP_UP_MS } from '../web-access-admin';
 import type { CreateArchiveSet, Retention, Protection } from './sets';
 
 /** Validation of request bodies for Versioned sets (create, edit). */
@@ -85,12 +88,31 @@ export function parseSetInput(body: Record<string, unknown>, partial: boolean): 
 }
 
 /**
- * "Show recovery key" (§10): with a web password, that password; without one,
- * the set name (and the UI says anyone with access to the page can read it).
+ * "Show recovery key" (§10).
+ * - Web access protected: the current web password, or an interactive sign-in at most
+ *   5 minutes old (a password typed at sign-in, or an SSO re-authentication with
+ *   prompt=login), the same step-up as for security changes in Settings.
+ * - No protection: the set name (and the UI says anyone with access to the page can read it).
+ * `attempt` tells the caller whether a credential was tried (for the sign-in back-off).
  */
-export function keyAccessAllowed(body: Record<string, unknown>, setName: string): { ok: true } | { ok: false; error: string } {
-  if (webAuthState().enabled) {
-    return typeof body.password === 'string' && checkPassword(body.password) ? { ok: true } : { ok: false, error: 'Wrong password.' };
+export function keyAccessAllowed(
+  body: Record<string, unknown>,
+  setName: string,
+  req: Parameters<typeof currentSession>[0],
+  now = Date.now(),
+): { ok: true } | { ok: false; error: string; stepUp?: boolean; attempt: boolean } {
+  const config = authConfig();
+  if (config.status !== 'ok') return { ok: false, error: 'Web access is not configured correctly.', attempt: false };
+  if (config.methods.length === 0) {
+    if (typeof body.setName === 'string' && body.setName.trim() === setName) return { ok: true };
+    return { ok: false, error: 'Type the name of the backup set.', attempt: typeof body.setName === 'string' && body.setName !== '' };
   }
-  return typeof body.setName === 'string' && body.setName.trim() === setName ? { ok: true } : { ok: false, error: 'Type the name of the backup set.' };
+  const hasPassword = config.methods.includes('password');
+  if (hasPassword && typeof body.password === 'string' && body.password !== '') {
+    return checkPassword(config, body.password) ? { ok: true } : { ok: false, error: 'Wrong password.', attempt: true };
+  }
+  const caller = currentSession(req, config, now);
+  if (caller && now - caller.authAt < STEP_UP_MS) return { ok: true };
+  if (caller?.method === 'oidc') return { ok: false, error: 'Confirm it is you: sign in again with single sign-on.', stepUp: true, attempt: false };
+  return { ok: false, error: hasPassword ? 'Enter the web password.' : 'Confirm it is you: sign in again with single sign-on.', stepUp: !hasPassword, attempt: false };
 }

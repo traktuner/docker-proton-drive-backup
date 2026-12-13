@@ -1,40 +1,18 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import type { AuthConfig, AuthConfigOk } from './auth-config';
 
 /**
- * Optional password for the web interface (one password, no users).
+ * Password sign-in for the web interface (one password, no users) and the cookie
+ * helpers shared by both sign-in methods.
  *
- * Off by default. It is turned on either in Settings → Security (scrypt hash in
- * <data>/web-auth.json) or with the WEB_PASSWORD environment variable, which wins
- * and cannot be changed in the UI.
- *
- * A browser that signs in gets an HttpOnly cookie `<expiry>.<mac>`, stateless: the
- * MAC key is derived from a random secret (also in web-auth.json) and the current
- * password, so changing or removing the password ends every session at once.
- * Scripts can send `Authorization: Basic base64(any-user:password)` instead.
- *
- * Imported by src/proxy.ts and the API routes, which Next may load as separate
- * module instances: all state is in the file, re-read when its mtime changes.
- * Forgot the password: delete web-auth.json (takes effect at once, no restart).
+ * Where the password comes from is decided by src/server/auth-config.ts: from
+ * WEB_PASSWORD (env) or from the scrypt hash in web-auth.json (Settings). Sessions
+ * live server-side in src/server/web-session.ts. Scripts can send
+ * `Authorization: Basic base64(any-user:password)` while the password method is on.
  */
 
-export const COOKIE = 'pdb_session';
-export const SESSION_DAYS = 30;
-const SESSION_MS = SESSION_DAYS * 86_400_000;
 export const MIN_PASSWORD_LENGTH = 8;
-const MAX_PASSWORD_LENGTH = 1024;
-
-const dataDir = () => path.dirname(process.env.DB_PATH || '/data/backup.db');
-export const authFile = () => path.join(dataDir(), 'web-auth.json');
-
-interface StoredAuth {
-  v: 1;
-  /** Random key material for session MACs; kept when the password changes. */
-  secret: string;
-  /** `scrypt$N$r$p$salt$hash` (base64url), or null when protection is off. */
-  hash: string | null;
-}
+export const MAX_PASSWORD_LENGTH = 1024;
 
 /* ---------------- password hashing ---------------- */
 
@@ -50,13 +28,14 @@ export function hashPassword(password: string): string {
 export function verifyHash(password: string, stored: string): boolean {
   const [alg, n, r, p, salt, key] = stored.split('$');
   if (alg !== 'scrypt' || !salt || !key) return false;
+  const N = Number(n);
+  const R = Number(r);
+  const P = Number(p);
+  // Only parameters this code writes (a tampered file must not make scrypt run for minutes).
+  if (N !== SCRYPT.N || R !== SCRYPT.r || P !== SCRYPT.p) return false;
   const want = Buffer.from(key, 'base64url');
-  const got = crypto.scryptSync(password.normalize('NFC'), Buffer.from(salt, 'base64url'), want.length, {
-    N: Number(n),
-    r: Number(r),
-    p: Number(p),
-    maxmem: 64 * 1024 * 1024,
-  });
+  if (want.length !== 32) return false;
+  const got = crypto.scryptSync(password.normalize('NFC'), Buffer.from(salt, 'base64url'), want.length, { N, r: R, p: P, maxmem: 64 * 1024 * 1024 });
   return crypto.timingSafeEqual(want, got);
 }
 
@@ -66,171 +45,19 @@ const sameString = (a: string, b: string) => {
   return crypto.timingSafeEqual(ha, hb);
 };
 
-/* ---------------- stored state ---------------- */
-
-type Stored = StoredAuth | 'damaged' | null;
-// Keyed by inode too: every write is an atomic rename (new inode), so a change is
-// seen even on file systems with coarse modification times.
-let cache: { ino: number; mtimeMs: number; size: number; value: Stored } | null = null;
-
-/** null = no file (protection off); 'damaged' = unreadable file (everything locked). */
-function readStored(): Stored {
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(authFile());
-  } catch {
-    cache = null;
-    return null;
-  }
-  if (cache && cache.ino === st.ino && cache.mtimeMs === st.mtimeMs && cache.size === st.size) return cache.value;
-  let value: Stored = 'damaged';
-  try {
-    const raw = JSON.parse(fs.readFileSync(authFile(), 'utf8')) as Partial<StoredAuth>;
-    if (typeof raw.secret === 'string' && raw.secret.length >= 32 && (raw.hash === null || typeof raw.hash === 'string')) {
-      value = { v: 1, secret: raw.secret, hash: raw.hash };
-    }
-  } catch {
-    /* damaged below */
-  }
-  // Fail closed: a damaged file could have held a password, so nothing is let in
-  // until the owner deletes it (the sign-in page says so).
-  if (value === 'damaged') console.error(`[web-auth] ${authFile()} is damaged: the web interface stays locked until the file is deleted`);
-  cache = { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size, value };
-  return value;
-}
-
-function writeStored(next: StoredAuth) {
-  const file = authFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
-  cache = null;
-  basicCache.clear();
-}
-
-/** The secret, created on first use (also when only WEB_PASSWORD is used). */
-function secret(): string {
-  const s = readStored();
-  if (s === 'damaged') throw new WebAuthError(DAMAGED, 500);
-  if (s) return s.secret;
-  const created: StoredAuth = { v: 1, secret: b64(crypto.randomBytes(32)), hash: null };
-  writeStored(created);
-  return created.secret;
-}
-
-const envPassword = () => {
-  const p = process.env.WEB_PASSWORD;
-  return p && p.length > 0 ? p : null;
-};
-
-export interface WebAuthState {
-  enabled: boolean;
-  /** Set by WEB_PASSWORD: the UI cannot change or remove it. */
-  managedByEnv: boolean;
-  /** web-auth.json cannot be read: locked until it is deleted. */
-  damaged: boolean;
-}
-
-const DAMAGED = 'The password file is damaged. See “Web password” in the README to reset it.';
-
-export function webAuthState(): WebAuthState {
-  if (envPassword()) return { enabled: true, managedByEnv: true, damaged: false };
-  const s = readStored();
-  if (s === 'damaged') return { enabled: true, managedByEnv: false, damaged: true };
-  return { enabled: !!s?.hash, managedByEnv: false, damaged: false };
-}
-
-/** Identifies the current password without revealing it (part of the MAC key). */
-function passwordId(): string | null {
-  const env = envPassword();
-  if (env) return 'env:' + crypto.createHash('sha256').update(env).digest('base64url');
-  const s = readStored();
-  return s && s !== 'damaged' && s.hash ? 'file:' + s.hash : null;
-}
-
-export function checkPassword(password: string): boolean {
+/** Whether `password` is the active password (constant time). False when the method is off. */
+export function checkPassword(config: AuthConfig, password: unknown): boolean {
+  if (config.status !== 'ok' || !config.methods.includes('password') || !config.password) return false;
   if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) return false;
-  const env = envPassword();
-  if (env) return sameString(password, env);
-  const s = readStored();
-  return s && s !== 'damaged' && s.hash ? verifyHash(password, s.hash) : false;
+  return config.password.kind === 'env' ? sameString(password, config.password.value) : verifyHash(password, config.password.hash);
 }
-
-/* ---------------- sessions ---------------- */
-
-function macKey(): Buffer | null {
-  const id = passwordId();
-  if (!id) return null;
-  return crypto.createHmac('sha256', secret()).update(`pdb-web-session-v1|${id}`).digest();
-}
-
-/** A fresh session token, or null when protection is off. */
-export function issueSession(now = Date.now()): { token: string; expires: Date } | null {
-  const key = macKey();
-  if (!key) return null;
-  const exp = now + SESSION_MS;
-  const mac = crypto.createHmac('sha256', key).update(String(exp)).digest('base64url');
-  return { token: `${exp}.${mac}`, expires: new Date(exp) };
-}
-
-/** Milliseconds the session has left, or 0 when the token is not valid (any more). */
-export function sessionRemainingMs(token: string | undefined, now = Date.now()): number {
-  if (!token) return 0;
-  const key = macKey();
-  if (!key) return 0;
-  const dot = token.indexOf('.');
-  if (dot <= 0) return 0;
-  const expStr = token.slice(0, dot);
-  const exp = Number(expStr);
-  if (!Number.isSafeInteger(exp) || exp <= now || exp > now + SESSION_MS + 60_000) return 0;
-  const want = crypto.createHmac('sha256', key).update(expStr).digest();
-  let got: Buffer;
-  try {
-    got = Buffer.from(token.slice(dot + 1), 'base64url');
-  } catch {
-    return 0;
-  }
-  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return 0;
-  return exp - now;
-}
-
-// Verified Basic credentials, keyed by a hash of the header, so a script polling
-// the API does not pay for scrypt on every request. Cleared on password changes.
-const basicCache = new Map<string, number>();
-const BASIC_TTL = 5 * 60_000;
-
-export function checkBasicHeader(header: string | null, now = Date.now()): boolean {
-  if (!header || !/^basic /i.test(header)) return false;
-  const id = passwordId();
-  if (!id) return false;
-  const cacheKey = crypto.createHash('sha256').update(`${id}|${header}`).digest('base64url');
-  const until = basicCache.get(cacheKey);
-  if (until && until > now) return true;
-  let decoded: string;
-  try {
-    decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
-  } catch {
-    return false;
-  }
-  const colon = decoded.indexOf(':');
-  if (colon < 0 || !checkPassword(decoded.slice(colon + 1))) return false;
-  if (basicCache.size > 100) basicCache.clear();
-  basicCache.set(cacheKey, now + BASIC_TTL);
-  return true;
-}
-
-/* ---------------- changes (Settings) ---------------- */
 
 export class WebAuthError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** Machine-readable reason for the UI, e.g. 'step_up'. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -244,77 +71,133 @@ export function validateNewPassword(password: unknown): string {
   return password;
 }
 
-/** Turn protection on, or change the password (then `current` must match). */
-export function setPassword(password: unknown, current: unknown) {
-  const state = webAuthState();
-  if (state.managedByEnv) throw new WebAuthError('The password is set by WEB_PASSWORD in the container configuration.', 409);
-  if (state.damaged) throw new WebAuthError(DAMAGED, 409);
-  if (state.enabled && !checkPassword(String(current ?? ''))) throw new WebAuthError('The current password is not correct.', 403);
-  const next = validateNewPassword(password);
-  writeStored({ v: 1, secret: secret(), hash: hashPassword(next) });
-}
-
-/** Turn protection off (`current` must match). */
-export function removePassword(current: unknown) {
-  const state = webAuthState();
-  if (state.managedByEnv) throw new WebAuthError('The password is set by WEB_PASSWORD in the container configuration.', 409);
-  if (state.damaged) throw new WebAuthError(DAMAGED, 409);
-  if (!state.enabled) return;
-  if (!checkPassword(String(current ?? ''))) throw new WebAuthError('The password is not correct.', 403);
-  writeStored({ v: 1, secret: secret(), hash: null });
-}
-
 /* ---------------- sign-in throttling ---------------- */
 
 // Per client address 5 free attempts, then a doubling wait (2 s … 5 min). The
 // address comes from X-Forwarded-For when present, which a client can fake, so all
-// failures together also count: 20 free attempts, then the same doubling wait.
-const failures = new Map<string, { count: number; until: number }>();
+// failures together also count: 20 free attempts, then a doubling wait capped at
+// 30 s. A stranger who keeps failing can therefore hold the sign-in form at about one
+// try per 30 s (single sign-on is not affected). Separate bucket families: HTTP Basic
+// ("basic:" keys), so a script with an old password cannot block the form, and the
+// "current password" checks of signed-in users ("session:<id>"), which strangers
+// cannot reach.
+const g = globalThis as unknown as {
+  __pdbLoginFailures?: Map<string, { count: number; until: number }>;
+  __pdbBasicOk?: Map<string, number>;
+  __pdbBasicBad?: Map<string, number>;
+};
+const failures = () => (g.__pdbLoginFailures ??= new Map());
 const ALL = '*';
-const FREE = (key: string) => (key === ALL ? 20 : 5);
+/** The global bucket of a key's family: the sign-in form ("*"), HTTP Basic, or signed-in step-up checks. */
+const familyOf = (key: string) => (key.startsWith('basic:') ? 'basic:*' : key.startsWith('session:') ? 'session:*' : ALL);
+const isGlobal = (key: string) => key === ALL || key === 'basic:*' || key === 'session:*';
+const FREE = (key: string) => (isGlobal(key) ? 20 : 5);
+const CAP = (key: string) => (isGlobal(key) ? 30_000 : 300_000);
 
 export function loginRetryAfterMs(client: string, now = Date.now()): number {
   let wait = 0;
-  for (const key of [client, ALL]) {
-    const f = failures.get(key);
+  for (const key of [client, familyOf(client)]) {
+    const f = failures().get(key);
     if (f && f.until > now) wait = Math.max(wait, f.until - now);
   }
   return wait;
 }
 
 export function recordLoginResult(client: string, ok: boolean, now = Date.now()) {
+  const f = failures();
+  const all = familyOf(client);
   if (ok) {
-    failures.delete(client);
-    failures.delete(ALL);
+    f.delete(client);
+    f.delete(all);
     return;
   }
-  if (failures.size > 1000) failures.clear();
-  for (const key of [client, ALL]) {
-    const count = (failures.get(key)?.count ?? 0) + 1;
+  if (f.size > 1000) for (const k of f.keys()) if (!isGlobal(k) && f.size > 500) f.delete(k);
+  for (const key of [client, all]) {
+    const count = (f.get(key)?.count ?? 0) + 1;
     const over = count - FREE(key);
-    failures.set(key, { count, until: over > 0 ? now + Math.min(300_000, 2_000 * 2 ** (over - 1)) : 0 });
+    f.set(key, { count, until: over > 0 ? now + Math.min(CAP(key), 2_000 * 2 ** Math.min(over - 1, 20)) : 0 });
   }
 }
 
-/** Cookie options for a token: Secure only over HTTPS (plain-HTTP LAN setups stay usable). */
-export function cookieOptions(secure: boolean, expires?: Date) {
-  return {
-    httpOnly: true,
-    sameSite: 'lax' as const,
-    secure,
-    path: '/',
-    ...(expires ? { expires } : { maxAge: 0 }),
-  };
+/** Test helper. */
+export function resetThrottle() {
+  failures().clear();
+  basicOk().clear();
+  basicBad().clear();
 }
 
-/** Whether the browser reached the app over HTTPS (directly or via a reverse proxy). */
-export function isHttps(req: Request): boolean {
+// Verified Basic credentials, keyed by a hash of the credential fingerprint and the
+// header, so a script polling the API does not pay for scrypt on every request.
+const basicOk = () => (g.__pdbBasicOk ??= new Map());
+// Recently rejected headers: a script repeating the same wrong password is answered
+// at once and not counted again.
+const basicBad = () => (g.__pdbBasicBad ??= new Map());
+const BASIC_TTL = 5 * 60_000;
+
+/**
+ * `Authorization: Basic` with the password (any user name). Throttled like the
+ * sign-in form: while a wait is active, no hash is computed.
+ */
+export function checkBasicHeader(config: AuthConfig, header: string | null, client: string, cred: string | null, now = Date.now()): boolean {
+  if (!header || !/^basic /i.test(header) || !cred) return false;
+  if (config.status !== 'ok' || !config.methods.includes('password')) return false;
+  const cacheKey = crypto.createHash('sha256').update(`${cred}|${header}`).digest('base64url');
+  const until = basicOk().get(cacheKey);
+  if (until && until > now) return true;
+  const bad = basicBad().get(cacheKey);
+  if (bad && bad > now) return false;
+  const bucket = `basic:${client}`;
+  if (loginRetryAfterMs(bucket, now) > 0) return false;
+  const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
+  const colon = decoded.indexOf(':');
+  const ok = colon >= 0 && checkPassword(config, decoded.slice(colon + 1));
+  recordLoginResult(bucket, ok, now);
+  if (!ok) {
+    if (basicBad().size > 1000) basicBad().clear();
+    basicBad().set(cacheKey, now + BASIC_TTL);
+    return false;
+  }
+  if (basicOk().size > 100) basicOk().clear();
+  basicOk().set(cacheKey, now + BASIC_TTL);
+  return true;
+}
+
+/* ---------------- cookies and request facts ---------------- */
+
+/**
+ * Whether the browser reaches the app over HTTPS. With PUBLIC_URL (always set for
+ * SSO) only PUBLIC_URL decides; without it (password-only installs) the reverse
+ * proxy's X-Forwarded-Proto is used, which can only switch the Secure flag.
+ */
+export function isSecure(req: Request, config: AuthConfig): boolean {
+  const pub = config.publicUrl;
+  if (pub) return pub.startsWith('https:');
   const xf = req.headers.get('x-forwarded-proto');
   if (xf) return xf.split(',')[0].trim().toLowerCase() === 'https';
   return new URL(req.url).protocol === 'https:';
 }
 
+/** `__Host-` names need Secure; over plain HTTP the bare name is used. */
+export const sessionCookieName = (secure: boolean) => (secure ? '__Host-pdb_session' : 'pdb_session');
+export const pendingCookieName = (secure: boolean) => (secure ? '__Host-pdb_oidc' : 'pdb_oidc');
+
+export function cookieOptions(secure: boolean, maxAgeMs: number | 0) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure,
+    path: '/',
+    maxAge: Math.floor(maxAgeMs / 1000),
+  };
+}
+
 /** The address used for sign-in throttling. */
 export function clientAddress(req: Request): string {
-  return req.headers.get('x-forwarded-for')?.split(',')[0].trim() || req.headers.get('x-real-ip') || 'direct';
+  const raw = req.headers.get('x-forwarded-for')?.split(',')[0].trim() || req.headers.get('x-real-ip')?.trim() || '';
+  // Only address-shaped values: a forged "session:x" or "basic:x" must not reach
+  // another bucket family.
+  return /^[0-9A-Fa-f:.]{1,64}$/.test(raw) ? `ip:${raw}` : 'direct';
 }
+
+/** The active config, narrowed (helper for routes). */
+export const isOk = (c: AuthConfig): c is AuthConfigOk => c.status === 'ok';

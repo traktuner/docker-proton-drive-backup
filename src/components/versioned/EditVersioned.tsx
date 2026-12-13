@@ -30,7 +30,10 @@ export default function EditVersioned({ open, s, onClose, onSaved, returnFocus }
   const [keyOnDrive, setKeyOnDrive] = useState(s.keyOnDrive);
   const [saving, setSaving] = useState(false);
   // Show recovery key / download recovery file.
-  const [webAuth, setWebAuth] = useState<boolean | null>(null);
+  // How the recovery key is unlocked: 'open' (type the set name), 'password' (web
+  // password), 'sso' (single sign-on only: a fresh SSO confirmation), null (loading).
+  const [keyMode, setKeyMode] = useState<'open' | 'password' | 'sso' | null>(null);
+  const [needSso, setNeedSso] = useState(false);
   const [answer, setAnswer] = useState('');
   const [shownKey, setShownKey] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
@@ -59,8 +62,12 @@ export default function EditVersioned({ open, s, onClose, onSaved, returnFocus }
     setKeyError(null);
     fetch('/api/web-auth')
       .then((r) => r.json())
-      .then((d) => setWebAuth(!!d.enabled))
-      .catch(() => setWebAuth(false));
+      .then((d: { methods?: string[] }) => {
+        const m = Array.isArray(d.methods) ? d.methods : [];
+        setKeyMode(m.length === 0 ? 'open' : m.includes('password') ? 'password' : 'sso');
+      })
+      .catch(() => setKeyMode('password'));
+    setNeedSso(false);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const save = async () => {
@@ -99,12 +106,25 @@ export default function EditVersioned({ open, s, onClose, onSaved, returnFocus }
     }
   };
 
-  const credentials = () => (webAuth ? { password: answer } : { setName: answer });
+  const credentials = () => (keyMode === 'open' ? { setName: answer } : keyMode === 'password' ? { password: answer } : {});
+  const confirmSso = async () => {
+    try {
+      const res = await fetch('/api/web-auth/reauth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || typeof d.url !== 'string' || !/^https?:\/\//.test(d.url)) throw new Error(d.error || 'Could not start the sign-in.');
+      window.location.assign(d.url);
+    } catch (e) {
+      setKeyError(e instanceof Error ? e.message : String(e));
+    }
+  };
   const showKey = async () => {
     setKeyError(null);
     const res = await fetch(`/api/versioned-sets/${s.id}/recovery-key`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials()) });
     const d = await res.json().catch(() => ({}));
-    if (!res.ok) return setKeyError(d.error || 'Not allowed');
+    if (!res.ok) {
+      if (d.code === 'step_up') setNeedSso(true);
+      return setKeyError(d.error || 'Not allowed');
+    }
     setShownKey(d.key);
     setTimeout(() => keyField.current?.select(), 0);
   };
@@ -244,20 +264,31 @@ export default function EditVersioned({ open, s, onClose, onSaved, returnFocus }
             </label>
             <div className="space-y-2 rounded-lg border border-[color:var(--border)] p-3">
               <p className="text-[0.8125rem] font-medium">Recovery key</p>
-              {webAuth === false && <p className="text-xs" style={{ color: 'var(--signal-warning)' }}>There is no web password: anyone who can open this page can read the key.</p>}
-              <label htmlFor={`ka-${s.id}`} className="block text-xs text-[color:var(--muted)]">
-                {webAuth ? 'Web password' : 'Type the name of the backup set'}
-              </label>
-              <input id={`ka-${s.id}`} type={webAuth ? 'password' : 'text'} value={answer} onChange={(e) => setAnswer(e.target.value)} className="w-full pfield px-2 py-1" autoComplete={webAuth ? 'current-password' : 'off'} />
+              {keyMode === 'open' && <p className="text-xs" style={{ color: 'var(--signal-warning)' }}>Web access is not protected: anyone who can open this page can read the key.</p>}
+              {keyMode === 'sso' ? (
+                <p className="text-xs text-[color:var(--muted)]">Showing the key needs a sign-in from the last 5 minutes. If it is older, confirm with single sign-on first.</p>
+              ) : (
+                <>
+                  <label htmlFor={`ka-${s.id}`} className="block text-xs text-[color:var(--muted)]">
+                    {keyMode === 'password' ? 'Web password' : 'Type the name of the backup set'}
+                  </label>
+                  <input id={`ka-${s.id}`} type={keyMode === 'password' ? 'password' : 'text'} value={answer} onChange={(e) => setAnswer(e.target.value)} className="w-full pfield px-2 py-1" autoComplete={keyMode === 'password' ? 'current-password' : 'off'} />
+                </>
+              )}
               {keyError && <p className="text-xs" style={{ color: 'var(--signal-danger)' }}>{keyError}</p>}
+              {needSso && (
+                <button onClick={confirmSso} className="pbtn pbtn--ghost px-3 py-1.5 text-[0.8125rem]">
+                  Confirm with single sign-on
+                </button>
+              )}
               <div className="flex flex-wrap gap-2">
-                <button onClick={showKey} disabled={!answer} className="pbtn pbtn--ghost px-3 py-1.5 text-[0.8125rem]">
+                <button onClick={showKey} disabled={!answer && keyMode !== 'sso'} className="pbtn pbtn--ghost px-3 py-1.5 text-[0.8125rem]">
                   Show recovery key
                 </button>
                 {/* A form POST, so the browser saves the file directly (no key in a URL). */}
                 <form ref={fileForm} method="post" action={`/api/versioned-sets/${s.id}/recovery-key?file=1`} target="_blank">
-                  <input type="hidden" name={webAuth ? 'password' : 'setName'} value={answer} />
-                  <button type="submit" disabled={!answer} className="pbtn pbtn--ghost px-3 py-1.5 text-[0.8125rem]">
+                  {keyMode !== 'sso' && <input type="hidden" name={keyMode === 'password' ? 'password' : 'setName'} value={answer} />}
+                  <button type="submit" disabled={!answer && keyMode !== 'sso'} className="pbtn pbtn--ghost px-3 py-1.5 text-[0.8125rem]">
                     Download recovery file
                   </button>
                 </form>

@@ -4,7 +4,7 @@ import type { UploadConfig } from '@/server/upload-config';
 import { useCallback, useEffect, useState } from 'react';
 import Modal from './Modal';
 import { formatBytes } from '@/lib/format';
-import WebPassword from './WebPassword';
+import WebAccess from './WebAccess';
 import { TEXT_SIZES, TEXT_SIZE_KEY, DEFAULT_TEXT_SIZE, applyTextSize, type TextSize } from '@/lib/text-size';
 
 interface Info {
@@ -111,7 +111,7 @@ const TABS = [
   { id: 'backup', label: 'Backup', hint: 'Uploads, Mirror safety' },
   { id: 'display', label: 'Display', hint: 'Text size' },
   { id: 'account', label: 'Account', hint: 'Sign-in, storage' },
-  { id: 'security', label: 'Security', hint: 'Web password' },
+  { id: 'security', label: 'Security', hint: 'Web access' },
   { id: 'system', label: 'System', hint: 'Updates, paths, about' },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
@@ -178,6 +178,13 @@ export default function Settings() {
       });
   };
 
+  // Back from a web access test sign-in (?webAccess=…): show its result in Security.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has('webAccess')) {
+      setTab('security');
+      setOpen(true);
+    }
+  }, []);
 
   const loadSettings = useCallback(() => {
     fetch('/api/settings')
@@ -476,8 +483,8 @@ export default function Settings() {
                     </>
                   )}
                   {tab === 'security' && (
-                    <Section title="Web password">
-                      <WebPassword />
+                    <Section title="Web access">
+                      <WebAccess />
                     </Section>
                   )}
                   {tab === 'system' && (

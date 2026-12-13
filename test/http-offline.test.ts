@@ -177,13 +177,18 @@ describe('connectivity failures are waited out (bounded)', () => {
       let done = false;
       const t0 = Date.now();
       const p = inRun(() => client.fetchBlob({ url: `${base}/storage/blocks`, method: 'POST', body: block(), headers: sdkHeaders(), timeoutMs: 30_000 })).finally(() => (done = true));
+      // Handled at once: the request fails while the loop below is still running.
+      const outcome = p.then(
+        () => undefined,
+        (e: unknown) => e as Error,
+      );
       // The API host keeps answering meanwhile (event poll, listings).
       while (!done && Date.now() - t0 < 4_000) {
         await inRun(() => client.fetchJson({ url: `${otherBase}/drive/events`, method: 'GET', headers: sdkHeaders(), timeoutMs: 30_000 }));
         await new Promise((r) => setTimeout(r, 30));
       }
-      const err = await p.catch((e) => e);
-      expect(err.message).toMatch(/Proton unreachable/);
+      const err = await outcome;
+      expect(err?.message).toMatch(/Proton unreachable/);
       expect(Date.now() - t0).toBeLessThan(3_000);
     } finally {
       other.closeAllConnections();

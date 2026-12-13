@@ -192,6 +192,24 @@ purpose, so it also runs for users who already have a Keycloak session from anot
 app. "Condition - user role" sees roles inherited from groups. If your Keycloak
 version offers a group condition, you can use it instead of the role.
 
+*Passkeys with the deny gate.* Keycloak 26 (checked on 26.8.2; older 26.x releases
+may not have the switch) puts passkey login into the normal Username Password Form,
+so the `pdb browser` flow stays as above:
+
+- *Authentication → Policies → Webauthn Passwordless Policy*: **Enable Passkeys on**
+  (keep User verification requirement **required**). The sign-in page then shows
+  "Sign in with Passkey" and offers saved passkeys when the user clicks the username
+  field. Users add a passkey in the account console (*Signing in → Passkey*), or you
+  give them the required action **Webauthn Register Passwordless**.
+- If you use OTP for password sign-ins, add to `Forms`, after Username Password Form, a
+  sub-flow `Conditional 2FA` (**Conditional**) with **Condition - user configured**
+  (**Required**), **Condition - credential** (**Required**; Credentials
+  `webauthn-passwordless`, Included **off**) and **OTP Form** (**Alternative**), the
+  same as in the built-in browser flow. Passkey sign-ins then skip OTP, and password
+  sign-ins still ask for it.
+- Leave `Deny non-members` outside `Authenticate`. It runs after any successful
+  sign-in: password, passkey or Keycloak session cookie.
+
 *c) Both (recommended).* Use b) and also set `OIDC_ALLOWED_GROUPS=proton-backup_users`
 (the group mapper from a) must be on the client). It
 costs one variable and catches a broken Keycloak flow, and a user who is removed

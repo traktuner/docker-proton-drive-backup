@@ -99,6 +99,9 @@ export interface StatTuning {
   probeWindow?: number;
   /** Files between probe windows (default 4096). */
   probeEvery?: number;
+  /** Mean stat latency above which a share counts as slow, µs (default 150), and below which, in two windows in a row, a local disk again (default 75). */
+  slowUs?: number;
+  fastUs?: number;
   /** TEST HOOK: artificial stat latency, [from file index (0-based), µs]; the last entry whose index has been reached applies. */
   delayUs?: [number, number][];
 }
@@ -143,7 +146,7 @@ const reason = (e) => (e && e.code) || 'unreadable';
 // (cold cache, a busy NAS). Hysteresis: serial -> parallel above SLOW_NS, back only
 // below FAST_NS in two windows in a row, so a source near the threshold does not
 // flip-flop.
-const PROBES = T.probeWindow || 64, REPROBE = T.probeEvery || 4096, SLOW_NS = 150000, FAST_NS = 75000, PARALLEL = 32;
+const PROBES = T.probeWindow || 64, REPROBE = T.probeEvery || 4096, SLOW_NS = (T.slowUs || 150) * 1000, FAST_NS = (T.fastUs || 75) * 1000, PARALLEL = 32;
 const forced = T.mode === 'serial' || T.mode === 'parallel' || !!workerData.forceParallel;
 let parallel = T.mode === 'parallel' || !!workerData.forceParallel;
 let fastRun = 0, probeLeft = forced ? 0 : PROBES, probeNs = 0, statted = 0, nextProbe = REPROBE, windows = 0, switches = 0, probeUs = 0;

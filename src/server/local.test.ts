@@ -347,7 +347,10 @@ describe('walkSourceStream — stat strategy is re-probed during the walk (netwo
   const FOLDERS = 20;
   const PER = 100;
   let root = '';
-  const tuning = { probeWindow: 10, probeEvery: 100 };
+  // Thresholds far above what a busy test machine adds to a stat (scheduling, cold cache),
+  // so only the artificial latency decides: slow = 4 ms per stat, fast = whatever the disk does.
+  const tuning = { probeWindow: 10, probeEvery: 100, slowUs: 2000, fastUs: 1000 };
+  const SLOW = 4000;
 
   beforeAll(async () => {
     const fsn = await import('node:fs');
@@ -372,23 +375,23 @@ describe('walkSourceStream — stat strategy is re-probed during the walk (netwo
   const F = false;
 
   it('a share that slows down mid-walk switches to parallel stats, and back after two fast windows', async () => {
-    // fast until file 150, 1 ms per stat until file 950, fast again
-    const r = await scan({ delayUs: [[0, 0], [150, 1000], [950, 0]] });
+    // fast until file 150, slow until file 950, fast again
+    const r = await scan({ delayUs: [[0, 0], [150, SLOW], [950, 0]] });
     expect(r.windows).toEqual([F, F, T, T, T, T, T, T, T, T, T, F, F, F, F, F, F, F, F, F]);
     const last = r.reports[r.reports.length - 1];
     expect(last).toMatchObject({ parallel: false, switches: 2, windows: 20, files: FOLDERS * PER });
-    expect(last.probeUs).toBeLessThan(75);
+    expect(last.probeUs).toBeLessThan(1000);
   });
 
   it('one fast window in a slow stretch does not switch back (no flip-flop)', async () => {
     // slow from file 150; fast only for files 1000-1099 (one window); slow again
-    const r = await scan({ delayUs: [[150, 1000], [1000, 0], [1100, 1000]] });
+    const r = await scan({ delayUs: [[150, SLOW], [1000, 0], [1100, SLOW]] });
     expect(r.windows).toEqual([F, F, ...Array(18).fill(T)]);
     expect(r.reports[r.reports.length - 1]).toMatchObject({ parallel: true, switches: 1 });
   });
 
   it('a share that is slow from the first file starts parallel and stays there', async () => {
-    const r = await scan({ delayUs: [[0, 1000]] });
+    const r = await scan({ delayUs: [[0, SLOW]] });
     expect(r.windows).toEqual(Array(20).fill(T));
     expect(r.reports[r.reports.length - 1].switches).toBe(1); // the first window decided: serial -> parallel
   });
@@ -402,7 +405,7 @@ describe('walkSourceStream — stat strategy is re-probed during the walk (netwo
   it('gives exactly the same files, sizes and folder events in serial, parallel and the switching mode', async () => {
     const serial = await scan({ mode: 'serial' });
     const parallel = await scan({ mode: 'parallel' });
-    const switching = await scan({ delayUs: [[0, 0], [150, 1000], [950, 0]] });
+    const switching = await scan({ delayUs: [[0, 0], [150, SLOW], [950, 0]] });
     expect(serial.reports[serial.reports.length - 1]).toMatchObject({ parallel: false, windows: 0 });
     expect(parallel.reports[parallel.reports.length - 1]).toMatchObject({ parallel: true, windows: 0 });
     const files = (e: string[]) => e.filter((l) => l.startsWith('F')).sort();

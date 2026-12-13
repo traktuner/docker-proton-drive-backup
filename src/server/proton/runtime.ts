@@ -17,6 +17,7 @@
  *     from its dist path.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash, type Hash } from 'node:crypto';
 import { CryptoProxy, updateServerTime } from '@protontech/crypto';
 import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
@@ -316,11 +317,54 @@ export function cryptoKeyCount(): number {
   return endpoint?.keyCount ?? 0;
 }
 
+/**
+ * Node metadata is loaded in batches of 30 uids per request (the SDK's
+ * BATCH_LOADING_SIZE in nodes/nodesAccess.ts). iterateNodes() batches the uids it
+ * must fetch within ONE call, so a call with a size that is not a multiple of 30
+ * ends in a part-empty request (100 uids = 30+30+30+10 = 4 requests; 90 = 3).
+ * A multiple of 30 also costs one batch of node objects in memory (≈ 300 at most).
+ * test/proton-runtime.test.ts pins the constant against the SDK's.
+ */
+export const SDK_NODE_BATCH = 30;
+export const LISTING_BATCH = 3 * SDK_NODE_BATCH;
+
+/** The slice of the SDK client that listChildren needs (a fake in tests). */
+export interface ListingClient {
+  iterateFolderChildrenNodeUids(folderUid: string, filter: undefined, signal?: AbortSignal): AsyncIterable<string>;
+  iterateNodes(uids: string[], signal?: AbortSignal): AsyncIterable<unknown>;
+}
+
+/**
+ * Child uids page by page, node metadata in batches (served from the entity cache
+ * when fresh): memory stays bounded by one batch for huge folders.
+ */
+export async function* listChildren(sdk: ListingClient, folderUid: string, signal?: AbortSignal): AsyncGenerator<RemoteNode> {
+  let batch: string[] = [];
+  const flush = async function* () {
+    const uids = batch;
+    batch = [];
+    for await (const n of sdk.iterateNodes(uids, signal)) {
+      if (typeof n === 'object' && n !== null && 'missingUid' in n) continue; // removed between listing and loading
+      const r = toRemote(n as NodeEntity);
+      if (!r.trashed) yield r;
+    }
+  };
+  for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
+    batch.push(uid);
+    if (batch.length >= LISTING_BATCH) yield* flush();
+  }
+  if (batch.length) yield* flush();
+}
+
 /** For test/crypto-keystore.test.ts: drives the real endpoint the SDK uses. */
 export { CryptoProxy };
 /** For the build-patch test (PATCHES.md #10): the classes the patched peak check uses. */
 export { SDKDiagnosticBase as DiagnosticBaseForTests } from '@protontech/drive-sdk/dist/diagnostic/sdkDiagnosticBase';
 export { BufferedSeekableStream as SeekableStreamForTests } from '@protontech/drive-sdk/dist/internal/download/seekableStream';
+/** For the build-patch test (PATCHES.md #12): the SDK's upload digest class. */
+export { UploadDigests as UploadDigestsForTests } from '@protontech/drive-sdk/dist/internal/upload/digests';
+export { IntegrityVerificationStream as IntegrityStreamForTests } from '@protontech/drive-sdk/dist/diagnostic/integrityVerificationStream';
+export { StreamUploader as StreamUploaderForTests } from '@protontech/drive-sdk/dist/internal/upload/streamUploader';
 
 /** EXIF lives in the file header for every format the SDK parses; never read whole images into RAM. */
 const EXIF_HEADER_BYTES = 256 * 1024;
@@ -340,7 +384,7 @@ async function headerBlob(abs: string, size: number, mtimeMs: number) {
 const THUMB_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/tiff', 'image/webp']);
 
 /** Same sizes/limits as the official CLI (cli/src/commands/fileSystem/generateThumbnails.ts). */
-async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
+export async function makeThumbnails(abs: string, mediaType: string): Promise<Thumbnail[]> {
   if (!THUMB_TYPES.has(mediaType)) return [];
   const sharp = (await import('sharp')).default;
   // No libvips operation cache: every image is decoded once and never reused, the
@@ -473,6 +517,26 @@ function semaphore(n: number) {
       waiters.shift()?.();
     }
   };
+}
+
+/**
+ * Thumbnails decoded at the same time. Measured on 24 MP JPEGs (test/bench/perf/
+ * thumbnails.mjs, 8 cores): one decode is single-threaded (1.06 cores, ~0.9 s,
+ * ~35 MiB RSS); 2/4 at a time give 2.0×/3.5–4× the images per second, 6 give no
+ * more than 4. So: one decode per core except one left for the encryption and
+ * request work, at most THUMBNAIL_CAP. The uploads running at the same time are
+ * the only callers (one thumbnail each, before its upload starts), so the number of
+ * parallel uploads (1–5) bounds it from the other side without a second setting.
+ */
+export const THUMBNAIL_CAP = 4;
+export function thumbnailConcurrencyFor(cores: number): number {
+  return Math.min(THUMBNAIL_CAP, Math.max(1, Math.floor(cores) - 1));
+}
+
+/** makeThumbnails behind a gate of `n` concurrent decodes (memory bound). */
+export function gatedThumbnails(n: number, make: (abs: string, mediaType: string) => Promise<Thumbnail[]> = makeThumbnails) {
+  const gate = semaphore(Math.max(1, n));
+  return (abs: string, mediaType: string) => gate(() => make(abs, mediaType));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1019,7 +1083,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   };
 
   /* ---------------- drive service ---------------- */
-  const thumbGate = semaphore(Math.max(1, opts.thumbnailConcurrency ?? 1));
+  const thumbnails = gatedThumbnails(opts.thumbnailConcurrency ?? thumbnailConcurrencyFor(os.availableParallelism()));
   const guard = async <T>(fn: () => Promise<T>, fallback?: DriveErrorCode): Promise<T> => {
     if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
     try {
@@ -1053,7 +1117,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
   const thumbnailsFor = async (file: LocalFile, o: UploadOptions): Promise<Thumbnail[]> => {
     if (!o.thumbnails) return [];
     try {
-      return await thumbGate(() => makeThumbnails(file.abs, o.mediaType));
+      return await thumbnails(file.abs, o.mediaType);
     } catch (e) {
       log('debug', `thumbnail skipped for ${file.abs}: ${e instanceof Error ? e.message : e}`);
       return []; // a broken image still gets backed up, just without a preview
@@ -1073,6 +1137,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     // (with its buffers) stayed reachable until the run ended — a live heap growing
     // ~4 MB/min in production. Unlinked here, each upload is collectable when done.
     const local = scopedSignal(o.signal);
+    // The app hashes the bytes it reads ITSELF, apart from the SDK's digest of the
+    // same bytes (PATCHES.md #12): see there why this second hash must stay.
     const hash = createHash('sha1');
     const { stream, close } = fileStream(file.abs, o, hash);
     try {
@@ -1100,25 +1166,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
     },
     async *children(folderUid, signal) {
       if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
-      // Child uids page by page, node metadata in batches (served from the entity
-      // cache when fresh) — memory stays bounded by one batch for huge folders.
-      const BATCH = 100;
-      let batch: string[] = [];
-      const flush = async function* () {
-        const uids = batch;
-        batch = [];
-        for await (const n of sdk.iterateNodes(uids, signal)) {
-          if ('missingUid' in n) continue; // removed between listing and loading
-          const r = toRemote(n as NodeEntity);
-          if (!r.trashed) yield r;
-        }
-      };
       try {
-        for await (const uid of sdk.iterateFolderChildrenNodeUids(folderUid, undefined, signal)) {
-          batch.push(uid);
-          if (batch.length >= BATCH) yield* flush();
-        }
-        if (batch.length) yield* flush();
+        yield* listChildren(sdk, folderUid, signal);
       } catch (e) {
         throw mapError(e);
       }

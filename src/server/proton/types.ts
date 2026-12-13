@@ -115,6 +115,11 @@ export interface DriveService {
   root(): Promise<RemoteNode>;
   /** Fresh node metadata, or null if Drive confirms the node does not exist. */
   getNode(uid: string): Promise<RemoteNode | null>;
+  /**
+   * getNode for many uids in few requests: uid → node, or null where Drive confirms
+   * it does not exist. A uid missing from the map is unknown (never "gone").
+   */
+  getNodes?(uids: string[]): Promise<Map<string, RemoteNode | null>>;
   /** Children of a folder (not trashed), streamed page by page. */
   children(folderUid: string, signal?: AbortSignal): AsyncIterable<RemoteNode>;
   /**

@@ -628,8 +628,11 @@ shown, when any of these is true:
   below it, so a vanished nested share or a moved top-level folder counts as most
   of the set, not as one entry.
 
-Before trashing an item, the app reads it again from Drive. It must still be the
-node this backup uploaded, in the same place and under the same name. A folder
+Before trashing an item, the app reads it again from Drive, 50 items at a time,
+right before they go to the trash. It must still be the node this backup
+uploaded, in the same place and under the same name. If more than 30 seconds pass
+between that read and the trash request, the items are read again first. An item
+Drive does not return is kept and checked again on the next run. A folder
 that also holds anything this backup did not upload is kept; only the backup's
 own files inside it are trashed. **Preview** runs the same scan with the same
 rules and shows what the next run would upload and delete, without changing

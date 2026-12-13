@@ -2,7 +2,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FakeDrive } from '../../test/fake-drive';
-import { runSet, relBaseFor, engineActivity, type RunSpec } from '@/server/engine';
+import { runSet, previewSet, relBaseFor, engineActivity, type RunSpec } from '@/server/engine';
+import { catalog } from '@/server/catalog';
 import { setUploadConfig } from '@/server/upload-config';
 import { backupSets, getDb } from '@/server/db';
 import { setMirrorSafetyConfig } from '@/server/mirror-safety';
@@ -32,7 +33,7 @@ function makeSet(mode: 'add' | 'backup' | 'mirror', extra: Partial<RunSpec> = {}
 /** Remote path of a local file of the set (relative to the Drive root). */
 const remote = (spec: RunSpec, rel: string) => `${relBaseFor(spec.subfolder, src)}/${rel}`;
 
-const ENV = ['PDB_NETWORK_TICK_MS'];
+const ENV = ['PDB_NETWORK_TICK_MS', 'PDB_IDENTITY_WINDOW_MS'];
 beforeEach(() => {
   n++;
   src = path.join(LOCAL_ROOT, `perf${n}`);
@@ -182,5 +183,156 @@ describe('F4: folders this backup created count as listed in later runs', () => 
     expect(theirs.revisions.map((x) => x.content.toString())).toEqual(['their version', 'my version']);
     const sub = drive.at(remote(spec, 'sub'))!;
     expect([...drive.nodes.values()].filter((x) => x.parentUid === sub.uid && x.name === 'new.txt')).toHaveLength(1);
+  });
+});
+
+describe('F5: Mirror deletions and moves read nodes in batches', () => {
+  /** n files uploaded by a Mirror run (Mirror safety off unless asked), then removed locally. */
+  const removedSet = async (count: number, opts: { keep?: number; safety?: boolean } = {}) => {
+    setMirrorSafetyConfig({ enabled: !!opts.safety, deleteSafetyPct: 0.3 });
+    for (let i = 0; i < count; i++) write(`d/f${String(i).padStart(3, '0')}.txt`, `content ${i}`);
+    for (let i = 0; i < (opts.keep ?? 1); i++) write(`keep${i}.txt`, `keep ${i}`);
+    const spec = makeSet('mirror');
+    expect((await runSet(drive, spec)).ok).toBe(true);
+    for (let i = 0; i < count; i++) fs.rmSync(path.join(src, `d/f${String(i).padStart(3, '0')}.txt`));
+    drive.reset();
+    return spec;
+  };
+  const rel = (spec: RunSpec, i: number) => remote(spec, `d/f${String(i).padStart(3, '0')}.txt`);
+  const trashCalls = () => {
+    const calls: string[][] = [];
+    const orig = drive.trash.bind(drive);
+    drive.trash = async (uids: string[]) => {
+      calls.push([...uids]);
+      return orig(uids);
+    };
+    return calls;
+  };
+
+  for (const count of [49, 50, 51]) {
+    it(`${count} removed files: ${Math.ceil(count / 50)} batched read(s), one per trash call, each read before its trash`, async () => {
+      const spec = await removedSet(count);
+      const order: string[] = [];
+      const origGet = drive.getNodes.bind(drive);
+      drive.getNodes = async (uids: string[]) => {
+        order.push(`read ${uids.length}`);
+        return origGet(uids);
+      };
+      const origTrash = drive.trash.bind(drive);
+      drive.trash = async (uids: string[]) => {
+        order.push(`trash ${uids.length}`);
+        return origTrash(uids);
+      };
+      const r = await runSet(drive, spec);
+      expect(r.ok).toBe(true);
+      expect(r.deletedCount).toBe(count);
+      const expected = count <= 50 ? [`read ${count}`, `trash ${count}`] : ['read 50', 'trash 50', `read ${count - 50}`, `trash ${count - 50}`];
+      expect(order).toEqual(expected);
+      expect(drive.calls.getNode).toBe(1); // only the set folder's identity check (before: 1 + one per removed file)
+      for (let i = 0; i < count; i++) expect(drive.at(rel(spec, i))).toBeUndefined(); // in the trash (at() skips trashed)
+    });
+  }
+
+  it('a node Drive does not return (unknown) is never trashed and its row is kept; one reported missing is forgotten', async () => {
+    const spec = await removedSet(5);
+    const unknown = drive.at(rel(spec, 1))!;
+    const gone = drive.at(rel(spec, 3))!;
+    drive.hideFromGetNodes.add(unknown.uid);
+    drive.nodes.delete(gone.uid); // deleted on Drive meanwhile: Drive answers "missing"
+    const logs: string[] = [];
+    const r = await runSet(drive, spec, { log: (m) => logs.push(m) });
+    expect(r.deletedCount).toBe(3);
+    expect(unknown.trashed).toBe(false);
+    expect(catalog.getFile(spec.setId, `${relBaseFor(spec.subfolder, src)}/d/f001.txt`)).toBeTruthy(); // checked again next run
+    expect(catalog.getFile(spec.setId, `${relBaseFor(spec.subfolder, src)}/d/f003.txt`)).toBeFalsy();
+    expect(logs.some((l) => l.includes('f001.txt: Drive did not return it'))).toBe(true);
+  });
+
+  it('a node renamed or moved on Drive is kept, not trashed; the order of the batch result does not matter', async () => {
+    const spec = await removedSet(6);
+    const renamed = drive.at(rel(spec, 2))!;
+    const moved = drive.at(rel(spec, 4))!;
+    drive.nodes.get(renamed.uid)!.name = 'renamed by someone.txt';
+    drive.nodes.get(moved.uid)!.parentUid = drive.mkdirp(remote(spec, 'elsewhere')).uid;
+    const origGet = drive.getNodes.bind(drive);
+    drive.getNodes = async (uids: string[]) => new Map([...(await origGet(uids))].reverse()); // any order
+    const calls = trashCalls();
+    const r = await runSet(drive, spec);
+    expect(r.deletedCount).toBe(4);
+    expect(renamed.trashed).toBe(false);
+    expect(moved.trashed).toBe(false);
+    // Trashed in the order of the removed entries, without the two that changed.
+    const expected = [0, 1, 3, 5].map((i) => [...drive.nodes.values()].find((x) => x.name === `f00${i}.txt`)!.uid);
+    expect(calls).toEqual([expected]);
+  });
+
+  it('the Mirror safety gate still counts the removed files and stops before any read', async () => {
+    const spec = await removedSet(4, { keep: 6, safety: true }); // 4 of 11 entries (dir + files) > 30 %
+    const r = await runSet(drive, spec);
+    expect(r.deletionSkipped).toMatch(/would be removed/);
+    expect(drive.calls.getNodes + drive.calls.trash).toBe(0);
+  });
+
+  it('the dry run counts the same deletions with batched reads', async () => {
+    const spec = await removedSet(51);
+    const pv = await previewSet(drive, spec);
+    expect(pv.wouldDeleteCount).toBe(51);
+    expect(drive.calls.getNodes).toBe(2);
+    expect(drive.calls.getNode).toBe(0);
+    expect(drive.calls.trash).toBe(0);
+  });
+
+  it('a check older than the identity window is read again before the trash call; a change in between is caught', async () => {
+    process.env.PDB_IDENTITY_WINDOW_MS = '1';
+    const spec = await removedSet(3);
+    const target = drive.at(rel(spec, 1))!;
+    let reads = 0;
+    drive.afterGetNodes = () => {
+      if (++reads === 1) {
+        drive.nodes.get(target.uid)!.name = 'changed after the first read.txt';
+        const until = Date.now() + 5;
+        while (Date.now() < until); // the window (1 ms) passes
+      }
+    };
+    const r = await runSet(drive, spec);
+    expect(reads).toBe(2);
+    expect(target.trashed).toBe(false);
+    expect(r.deletedCount).toBe(2);
+  });
+
+  it('within the window there is no second read', async () => {
+    const spec = await removedSet(3);
+    await runSet(drive, spec);
+    expect(drive.calls.getNodes).toBe(1);
+  });
+
+  it('if Drive is too slow to confirm within the window, nothing of the batch is trashed this run', async () => {
+    process.env.PDB_IDENTITY_WINDOW_MS = '40';
+    const spec = await removedSet(3);
+    const origGet = drive.getNodes.bind(drive);
+    drive.getNodes = async (uids: string[]) => {
+      await new Promise((res) => setTimeout(res, 60));
+      return origGet(uids);
+    };
+    const r = await runSet(drive, spec);
+    expect(r.deletedCount).toBe(0);
+    expect(drive.calls.trash).toBe(0);
+    expect(catalog.getFile(spec.setId, `${relBaseFor(spec.subfolder, src)}/d/f000.txt`)).toBeTruthy();
+  });
+
+  it('Mirror moves read the moved nodes in batches too', async () => {
+    setMirrorSafetyConfig({ enabled: false, deleteSafetyPct: 0.3 });
+    // Distinct sizes: move detection only considers a few candidates of one size and time.
+    for (let i = 0; i < 60; i++) write(`m/a${String(i).padStart(2, '0')}.bin`, Buffer.alloc(2_000 + i, i));
+    const spec = makeSet('mirror');
+    await runSet(drive, spec);
+    for (let i = 0; i < 60; i++) fs.renameSync(path.join(src, `m/a${String(i).padStart(2, '0')}.bin`), path.join(src, `m/b${String(i).padStart(2, '0')}.bin`));
+    drive.reset();
+    const r = await runSet(drive, spec);
+    expect(r.ok).toBe(true);
+    expect(drive.calls.uploadNew).toBe(0);
+    expect(drive.calls.rename).toBe(60);
+    expect(drive.calls.getNodes).toBe(2); // 50 + 10 (before: one getNode per moved file)
+    expect(drive.calls.getNode).toBe(1);
   });
 });

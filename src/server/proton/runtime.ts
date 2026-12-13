@@ -1025,6 +1025,22 @@ export async function createRuntime(opts: RuntimeOptions): Promise<ProtonRuntime
         return null;
       });
     },
+    /**
+     * Many nodes at once (the SDK loads 30 per request, fresh cache entries without
+     * one), each as getNode would return it. A uid Drive reports as missing maps to
+     * null; a uid that came back neither way is absent from the map (unknown).
+     */
+    async getNodes(uids) {
+      return guard(async () => {
+        const out = new Map<string, RemoteNode | null>();
+        if (!uids.length) return out;
+        for await (const n of sdk.iterateNodes(uids)) {
+          if ('missingUid' in n) out.set(n.missingUid, null);
+          else out.set(n.uid, toRemote(n as NodeEntity));
+        }
+        return out;
+      });
+    },
     async *children(folderUid, signal) {
       if (!credentials.isLoggedIn()) throw new DriveError('UNAUTHENTICATED', 'Proton login required');
       // Child uids page by page, node metadata in batches (served from the entity

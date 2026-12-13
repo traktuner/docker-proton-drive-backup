@@ -784,16 +784,77 @@ interface DeletionOutcome {
   sessionDead: boolean;
 }
 
+/** Nodes read per batch before a trash (or move) step: the SDK loads 30 per request. */
+const READ_BATCH = 50;
+/**
+ * A node read is relied on for at most this long: a trash or move call is never sent
+ * on an identity check older than this (read again, or not sent this run).
+ */
+const identityWindowMs = () => Number(process.env.PDB_IDENTITY_WINDOW_MS) || 30_000;
+
+/** Nodes by uid, in few requests where the service can (getNodes). A uid absent from the map is unknown. */
+async function readNodes(drive: DriveService, uids: string[]): Promise<Map<string, RemoteNode | null>> {
+  if (drive.getNodes) return drive.getNodes(uids);
+  const out = new Map<string, RemoteNode | null>();
+  for (const uid of uids) out.set(uid, await drive.getNode(uid));
+  return out;
+}
+
 async function planAndDelete(ctx: RunContext, stale: CatalogEntry[], cancelled: () => boolean, log: (m: string) => void): Promise<DeletionOutcome> {
   const out: DeletionOutcome = { deleted: 0, wouldDelete: [], wouldDeleteCount: 0, kept: [], failed: 0, sessionDead: false };
   const { spec, drive } = ctx;
   const dropRows = (rel: string) => {
     if (ctx.write) catalog.removeTree(spec.setId, rel);
   };
-  const batch: { uid: string; rel: string }[] = [];
+  const keep = (rel: string, reason: string, line: string) => {
+    out.kept.push({ rel, reason });
+    log(line);
+  };
+  /** One node to trash: `main` is the removed item itself, the others its continuation folders. */
+  interface Item {
+    uid: string;
+    rel: string;
+    main: boolean;
+    /** The identity check it passed (still ours, at the expected place). */
+    ok: (n: RemoteNode) => boolean;
+  }
+  let batch: Item[] = [];
+  let readAt = Infinity; // when the oldest read the batch relies on started
+
+  /** Trash the batch, unless its identity checks are older than the window: then check again first. */
   const flush = async () => {
     if (batch.length === 0) return;
-    const items = batch.splice(0);
+    let items = batch;
+    const at = readAt;
+    batch = [];
+    readAt = Infinity;
+    if (Date.now() - at > identityWindowMs()) {
+      const t0 = Date.now();
+      const fresh = await readNodes(drive, items.map((i) => i.uid));
+      if (Date.now() - t0 > identityWindowMs()) {
+        // Drive too slow to confirm in time: nothing of this batch is trashed now.
+        for (const i of items) if (i.main) keep(i.rel, 'could not be checked again in time', `  not trashed this run: ${i.rel} (Drive was too slow to confirm it; the next run tries again)`);
+        return;
+      }
+      const dropRel = new Set<string>();
+      for (const i of items) {
+        const n = fresh.get(i.uid);
+        if (n !== undefined && n !== null && !n.trashed && i.ok(n)) continue;
+        if (!i.main) {
+          dropRel.add(`${i.rel}\u0000${i.uid}`); // a continuation folder that changed: just not this one
+          continue;
+        }
+        dropRel.add(i.rel);
+        if (n === undefined) keep(i.rel, 'could not be read from Drive', `  kept ${i.rel}: Drive did not return it; the next run checks again`);
+        else if (n === null || n.trashed) dropRows(i.rel); // already gone — nothing to do
+        else {
+          keep(i.rel, 'changed on Drive by someone else', `  kept ${i.rel}: it was moved, renamed or replaced on Drive`);
+          dropRows(i.rel); // no longer ours to manage
+        }
+      }
+      items = items.filter((i) => !dropRel.has(i.rel) && !dropRel.has(`${i.rel}\u0000${i.uid}`));
+      if (!items.length) return;
+    }
     const res = await drive.trash(items.map((b) => b.uid));
     for (const r of res) {
       const item = items.find((b) => b.uid === r.uid);
@@ -826,60 +887,91 @@ async function planAndDelete(ctx: RunContext, stale: CatalogEntry[], cancelled: 
     return false;
   };
 
-  const visit = async (e: CatalogEntry): Promise<void> => {
-    if (cancelled() || out.sessionDead) return;
-    if (e.rel === spec.subfolder) return; // never the set folder itself
-    const parentRel0 = path.posix.dirname(e.rel);
-    const parentRel = parentRel0 === '.' ? spec.subfolder : parentRel0;
-    const parentFolders = await ctx.folders(parentRel, false);
-    const name = path.posix.basename(e.rel);
-    if (!parentFolders.length) {
-      dropRows(e.rel); // the parent is already gone on Drive
-      return;
-    }
-    const uid = e.nodeUid ?? (await ctx.findIn(parentRel, name))?.uid ?? null;
-    const node = uid ? await drive.getNode(uid) : null;
-    if (!node || node.trashed) {
-      dropRows(e.rel); // already gone — nothing to do
-      return;
-    }
-    if (!parentFolders.includes(node.parentUid ?? '') || node.name !== name || (node.kind === 'folder') !== (e.kind === 'dir')) {
-      out.kept.push({ rel: e.rel, reason: 'changed on Drive by someone else' });
-      log(`  kept ${e.rel}: it was moved, renamed or replaced on Drive`);
-      dropRows(e.rel); // no longer ours to manage
-      return;
-    }
-    const parts = e.kind === 'dir' ? ctx.partUids(e.rel) : [];
-    if (e.kind === 'dir' && (await hasForeign(e.rel, [node.uid, ...parts]))) {
-      out.kept.push({ rel: e.rel, reason: 'contains files this backup did not upload' });
-      log(`  kept folder ${e.rel}: it contains items this backup did not upload; trashing only ours`);
-      // Only the items we uploaded go, one by one. The removed folder's own
-      // catalog children ARE what this backup uploaded there.
-      for (const child of catalog.children(spec.setId, e.rel)) await visit({ rel: child.rel, kind: child.kind, nodeUid: child.nodeUid });
-      if (ctx.write) catalog.upsertDir(spec.setId, e.rel, ctx.seenAt, node.uid); // the folder stays
-      return;
-    }
-    out.wouldDeleteCount++;
-    if (out.wouldDelete.length < 500) out.wouldDelete.push(e.rel);
-    if (!ctx.write) return;
-    // A removed folder's continuation folders go with it, each identity-checked
-    // (still where it was created, still named "<name> · part N").
-    for (const { part, nodeUid: partUid } of e.kind === 'dir' ? catalog.parts(spec.setId, e.rel) : []) {
-      const pn = await drive.getNode(partUid);
-      if (pn && !pn.trashed && parentFolders.includes(pn.parentUid ?? '') && pn.name === partName(name, part)) {
-        batch.push({ uid: partUid, rel: e.rel });
+  /**
+   * Entries in chunks of READ_BATCH: find each one's node uid, read the chunk's nodes
+   * in one batch, decide each exactly as before (identity, foreign content), then
+   * trash the chunk right away. The items of a folder that holds foreign content are
+   * visited after the chunk, the same way.
+   */
+  const visitAll = async (entries: CatalogEntry[]): Promise<void> => {
+    for (let i = 0; i < entries.length; i += READ_BATCH) {
+      if (cancelled() || out.sessionDead) return;
+      const plans: { e: CatalogEntry; name: string; parentFolders: string[]; uid: string }[] = [];
+      for (const e of entries.slice(i, i + READ_BATCH)) {
+        if (cancelled() || out.sessionDead) return;
+        if (e.rel === spec.subfolder) continue; // never the set folder itself
+        const parentRel0 = path.posix.dirname(e.rel);
+        const parentRel = parentRel0 === '.' ? spec.subfolder : parentRel0;
+        const parentFolders = await ctx.folders(parentRel, false);
+        const name = path.posix.basename(e.rel);
+        if (!parentFolders.length) {
+          dropRows(e.rel); // the parent is already gone on Drive
+          continue;
+        }
+        const uid = e.nodeUid ?? (await ctx.findIn(parentRel, name))?.uid ?? null;
+        if (!uid) {
+          dropRows(e.rel); // already gone — nothing to do
+          continue;
+        }
+        plans.push({ e, name, parentFolders, uid });
       }
+      if (!plans.length) continue;
+      const at = Date.now();
+      const nodes = await readNodes(drive, plans.map((p) => p.uid));
+      const later: CatalogEntry[][] = [];
+      for (const { e, name, parentFolders, uid } of plans) {
+        if (cancelled() || out.sessionDead) return;
+        const node = nodes.get(uid);
+        if (node === undefined) {
+          // Neither returned nor reported missing: unknown, so never trashed and never forgotten.
+          keep(e.rel, 'could not be read from Drive', `  kept ${e.rel}: Drive did not return it; the next run checks again`);
+          continue;
+        }
+        if (!node || node.trashed) {
+          dropRows(e.rel); // already gone — nothing to do
+          continue;
+        }
+        const isOurs = (n: RemoteNode) => parentFolders.includes(n.parentUid ?? '') && n.name === name && (n.kind === 'folder') === (e.kind === 'dir');
+        if (!isOurs(node)) {
+          keep(e.rel, 'changed on Drive by someone else', `  kept ${e.rel}: it was moved, renamed or replaced on Drive`);
+          dropRows(e.rel); // no longer ours to manage
+          continue;
+        }
+        const parts = e.kind === 'dir' ? ctx.partUids(e.rel) : [];
+        if (e.kind === 'dir' && (await hasForeign(e.rel, [node.uid, ...parts]))) {
+          keep(e.rel, 'contains files this backup did not upload', `  kept folder ${e.rel}: it contains items this backup did not upload; trashing only ours`);
+          // Only the items we uploaded go, one by one. The removed folder's own
+          // catalog children ARE what this backup uploaded there.
+          later.push(catalog.children(spec.setId, e.rel).map((c) => ({ rel: c.rel, kind: c.kind, nodeUid: c.nodeUid })));
+          if (ctx.write) catalog.upsertDir(spec.setId, e.rel, ctx.seenAt, node.uid); // the folder stays
+          continue;
+        }
+        out.wouldDeleteCount++;
+        if (out.wouldDelete.length < 500) out.wouldDelete.push(e.rel);
+        if (!ctx.write) continue;
+        // A removed folder's continuation folders go with it, each identity-checked
+        // (still where it was created, still named "<name> · part N").
+        const partRows = e.kind === 'dir' ? catalog.parts(spec.setId, e.rel) : [];
+        if (partRows.length) {
+          readAt = Math.min(readAt, Date.now());
+          const pns = await readNodes(drive, partRows.map((x) => x.nodeUid));
+          for (const { part, nodeUid: partUid } of partRows) {
+            const partOk = (pn: RemoteNode) => parentFolders.includes(pn.parentUid ?? '') && pn.name === partName(name, part);
+            const pn = pns.get(partUid);
+            if (pn && !pn.trashed && partOk(pn)) batch.push({ uid: partUid, rel: e.rel, main: false, ok: partOk });
+          }
+        }
+        batch.push({ uid: node.uid, rel: e.rel, main: true, ok: isOurs });
+        readAt = Math.min(readAt, at);
+      }
+      if (cancelled() || out.sessionDead) return;
+      await flush();
+      for (const l of later) await visitAll(l);
     }
-    batch.push({ uid: node.uid, rel: e.rel });
-    if (batch.length >= 50) await flush();
   };
 
   try {
-    for (const e of topMost(stale)) {
-      if (cancelled() || out.sessionDead) break;
-      await visit(e);
-    }
-    if (!cancelled() && !out.sessionDead) await flush();
+    await visitAll(topMost(stale));
   } catch (err) {
     if (driveErrorCode(err) === 'UNAUTHENTICATED') out.sessionDead = true;
     else throw err;
@@ -1436,8 +1528,9 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
     return { rel: match[0].rel, nodeUid: match[0].nodeUid, sha1: match[0].sha1 };
   };
   /** A's node is still what the catalog says: same place, name, kind, size and SHA-1, not trashed. */
-  const nodeIsRecorded = async (from: PendingMove['from'], size: number): Promise<RemoteNode | null> => {
-    const node = await drive.getNode(from.nodeUid);
+  /** `read`: the node from a batched read (undefined: read it now). */
+  const nodeIsRecorded = async (from: PendingMove['from'], size: number, read?: RemoteNode | null): Promise<RemoteNode | null> => {
+    const node = read !== undefined ? read : await drive.getNode(from.nodeUid);
     if (!node || node.trashed || node.kind !== 'file' || node.name !== path.posix.basename(from.rel) || node.size !== size) return null;
     if (node.sha1 && node.sha1 !== from.sha1) return null;
     const parents = await ctx.folders(path.posix.dirname(from.rel), false);
@@ -1579,16 +1672,25 @@ async function runSetImpl(drive: DriveService, specIn: RunSpec, hooks: RunHooks,
       moved += files.length;
       logf(`  ${d.rel} → ${to}: moved on Drive as a whole`);
     }
-    // Single files.
+    // Single files. Their nodes are read READ_BATCH at a time, again once a read is
+    // older than the identity window (a move never relies on an older check).
     const movedRels = new Set<string>();
-    for (const m of byFrom.values()) {
+    const singles = [...byFrom.values()];
+    let pre = new Map<string, RemoteNode | null>();
+    let preAt = 0;
+    for (let i = 0; i < singles.length; i++) {
+      const m = singles[i];
       if (dead || stopped || shouldCancel()) {
         stopped ||= !dead;
         if (dead) fallback.push(m.file);
         continue;
       }
       try {
-        const node = await nodeIsRecorded(m.from, m.file.size);
+        if (!pre.has(m.from.nodeUid) || Date.now() - preAt > identityWindowMs()) {
+          preAt = Date.now();
+          pre = await readNodes(drive, singles.slice(i, i + READ_BATCH).map((x) => x.from.nodeUid));
+        }
+        const node = await nodeIsRecorded(m.from, m.file.size, pre.get(m.from.nodeUid));
         if (!node) {
           fallback.push(m.file);
           continue;

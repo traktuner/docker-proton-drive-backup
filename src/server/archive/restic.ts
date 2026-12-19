@@ -98,6 +98,7 @@ export function runRestic(args: string[], o: ResticOptions): Promise<ResticResul
     let last: Record<string, unknown> | null = null;
     let buf = '';
     let killed = false;
+    let consumerFailed = false;
     let pending: Promise<void> = Promise.resolve();
     const onAbort = () => {
       killed = true;
@@ -111,10 +112,20 @@ export function runRestic(args: string[], o: ResticOptions): Promise<ResticResul
     child.stdout.on('data', (chunk: Buffer) => {
       if (o.onStdout) {
         child.stdout.pause();
-        pending = pending.then(async () => {
-          await o.onStdout!(chunk);
-          child.stdout.resume();
-        });
+        // A throwing consumer (e.g. the client closed a download) must still resume the pipe,
+        // otherwise stdout never ends, 'close' never fires and this promise hangs forever.
+        pending = pending
+          .then(async () => {
+            if (consumerFailed) return;
+            await o.onStdout!(chunk);
+          })
+          .catch(() => {
+            if (!consumerFailed) {
+              consumerFailed = true;
+              onAbort();
+            }
+          })
+          .finally(() => child.stdout.resume());
         return;
       }
       buf += chunk.toString('utf8');

@@ -44,6 +44,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         sent = true;
         resolveStart(new Response(stream, { headers }));
       }
+      if (ctrl.signal.aborted) return; // client went away; drop the chunk, restic is being stopped
       controller.enqueue(new Uint8Array(chunk));
       while ((controller.desiredSize ?? 1) <= 0 && !ctrl.signal.aborted) await new Promise((r) => setTimeout(r, 10));
     },
